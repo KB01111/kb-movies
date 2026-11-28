@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KB Movies</title>
+  <link rel="stylesheet" href="/ui.css">
+  <script defer src="/hls.js"></script>
+  <script type="module" src="/ui.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="KB Movies home">
+        <div class="mark" aria-hidden="true">▰</div>
+        <span>KB<span class="brand-light">Movies</span></span>
+      </a>
+      <nav aria-label="Library">
+        <button data-page="popular" aria-current="page"><span aria-hidden="true">◈</span> Discover</button>
+        <button data-page="new"><span aria-hidden="true">✦</span> New releases</button>
+        <button data-page="saved"><span aria-hidden="true">▱</span> Watchlist</button>
+        <button data-page="sources"><span aria-hidden="true">⊞</span> Sources</button>
+      </nav>
+      <div class="sidebar-footer"><i></i> Ad blocking enabled</div>
+    </aside>
+    <main>
+      <header class="topbar">
+        <form id="search-form" role="search">
+          <span aria-hidden="true">⌕</span>
+          <input id="search" type="search" maxlength="120" autocomplete="off" placeholder="Search movies" aria-label="Search movies">
+          <kbd>Ctrl K</kbd>
+        </form>
+      </header>
+      <div id="content" class="content" aria-busy="true"></div>
+    </main>
+  </div>
+  <dialog id="details" aria-labelledby="details-title">
+    <article class="detail-card">
+      <img id="details-image" alt="">
+      <button class="close control" id="details-close" aria-label="Close movie details">×</button>
+      <div class="detail-body">
+        <p id="details-meta" class="meta"></p>
+        <h2 id="details-title"></h2>
+        <p id="details-desc" class="description"></p>
+        <div class="actions">
+          <button id="details-play" class="primary">▶ <span>Play movie</span></button>
+          <button id="details-save" class="control">＋ Watchlist</button>
+        </div>
+      </div>
+    </article>
+  </dialog>
+  <dialog id="player" aria-labelledby="player-title">
+    <div class="player-header">
+      <div><h2 id="player-title"></h2><p id="player-status" role="status"></p></div>
+      <button id="player-close" class="control" aria-label="Close player">×</button>
+    </div>
+    <div id="screen">
+      <video id="video" controls playsinline crossorigin="anonymous" hidden></video>
+      <div id="player-message" role="status"></div>
+    </div>
+    <div class="player-controls">
+      <label>Source <select id="source-select" disabled></select></label>
+      <label>Quality <select id="quality-select" disabled><option value="-1">Auto</option></select></label>
+      <span id="blocked">Ad blocking enabled</span>
+    </div>
+  </dialog>
+  <template id="movie-card">
+    <button class="movie-card">
+      <span class="poster"><img loading="lazy" alt=""><span class="poster-fallback" aria-hidden="true">KB</span></span>
+      <span class="movie-title"></span>
+      <span class="movie-meta"></span>
+      <span class="progress" hidden><span></span></span>
+    </button>
+  </template>
+</body>
+</html>

@@ -1,0 +1,50 @@
+{
+  "name": "kb-movies",
+  "version": "0.1.1",
+  "description": "A local Windows movie catalog and streaming player",
+  "author": "KB Movies",
+  "private": true,
+  "type": "module",
+  "main": "src/main.cjs",
+  "scripts": {
+    "prepare:app": "node scripts/prepare.mjs",
+    "start": "npm run prepare:app && node scripts/run-electron.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "smoke": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test",
+    "smoke:live": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test --live",
+    "dist": "npm run prepare:app && electron-builder --win portable --x64 --publish never"
+  },
+  "dependencies": {
+    "@ghostery/adblocker": "2.20.3",
+    "hls.js": "1.7.4"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "express": "5.3.0",
+    "fmhy-webstream": "https://codeload.github.com/RisPNG/fmhywebstremio/tar.gz/7d430e58bcd71211ce5a1dd06c9e607f48a454e4"
+  },
+  "overrides": {
+    "@movie-web/providers": {
+      "cookie": "0.7.2"
+    }
+  },
+  "build": {
+    "appId": "com.kb01111.movies",
+    "productName": "KB Movies",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "app-build/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "signAndEditExecutable": false,
+      "artifactName": "KB-Movies-${version}-${arch}.${ext}"
+    }
+  }
+}
