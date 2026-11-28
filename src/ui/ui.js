@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
 const api = window.movies;
+const main = $('main');
 const content = $('content');
 const search = $('search');
 const details = $('details');
@@ -8,6 +9,8 @@ const video = $('video');
 const screen = $('screen');
 const sources = $('source-select');
 const qualities = $('quality-select');
+const METAHUB = 'https://images.metahub.space';
+const IMDB = /^tt\d{7,12}$/;
 let page = 'popular';
 let viewRevision = 0;
 let query = '';
@@ -29,25 +32,67 @@ function element(tag, text = '', className = '') {
   return node;
 }
 
-function button(text, action, className = 'control') {
-  const node = element('button', text, className);
+function icon(name, className = 'icon') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', className);
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+function button(text, action, className = 'control', iconName = '') {
+  const node = element('button', '', className);
+  if (iconName) node.append(icon(iconName));
+  if (text) node.append(iconName ? element('span', text) : document.createTextNode(text));
   node.addEventListener('click', action);
   return node;
 }
 
-function image(node, url) {
-  node.hidden = !url;
-  if (!url) {
-    node.removeAttribute('src');
-    return;
+// Loads the first image that succeeds. Cinemeta artwork is served from images.metahub.space,
+// which redirects many titles to live.metahub.space, so each list falls back by IMDb ID.
+function artwork(node, urls) {
+  const list = [...new Set(urls.filter(Boolean))];
+  let index = 0;
+  node.classList.remove('loaded');
+  node.onload = () => node.classList.add('loaded');
+  node.onerror = () => next();
+  function next() {
+    if (index >= list.length) {
+      node.hidden = true;
+      node.removeAttribute('src');
+      return;
+    }
+    node.hidden = false;
+    node.src = list[index++];
   }
-  node.onerror = () => { node.hidden = true; };
-  node.src = url;
+  next();
 }
+
+const metahub = (kind, movie, size = 'medium') => IMDB.test(movie?.id ?? '') ? `${METAHUB}/${kind}/${size}/${movie.id}/img` : '';
+const sized = url => url?.replace(/\/poster\/small\//, '/poster/medium/');
+const posterUrls = movie => [sized(movie.poster), metahub('poster', movie), movie.poster];
+const backdropUrls = movie => [movie.backdrop, metahub('background', movie), metahub('background', movie, 'large'), ...posterUrls(movie)];
 
 function movieMeta(movie) {
   return [movie.year, movie.type === 'series' ? 'Series' : '', movie.runtime, ...movie.genres.slice(0, 2),
     movie.rating ? `★ ${movie.rating.toFixed(1)}` : ''].filter(Boolean).join(' · ');
+}
+
+function metaRow(node, movie, genres = true) {
+  const parts = [movie.year, movie.type === 'series' ? 'Series' : '', movie.runtime, ...(genres ? movie.genres.slice(0, 2) : [])].filter(Boolean);
+  node.replaceChildren();
+  if (movie.rating) {
+    const rating = element('span', '', 'rating');
+    rating.append(icon('star'), document.createTextNode(movie.rating.toFixed(1)));
+    node.append(rating);
+  }
+  for (const part of parts) {
+    if (node.childNodes.length) node.append(element('i', '', 'dot'));
+    node.append(element('span', part));
+  }
+  node.setAttribute('aria-label', movieMeta(movie));
 }
 
 function episodeNumber(episode) {
@@ -61,28 +106,118 @@ function heading(title, action, tag = 'h2') {
   return row;
 }
 
-function hero(movie) {
-  const row = element('section', '', 'hero');
-  const art = element('img');
-  art.alt = '';
-  image(art, movie.backdrop);
-  const copy = element('div', '', 'hero-copy');
-  const actions = element('div', '', 'actions');
-  actions.append(button('▶  Play movie', () => play(movie), 'primary'), button('Movie details', () => showDetails(movie)));
-  copy.append(element('p', movieMeta(movie), 'meta'), element('h1', movie.title), element('p', movie.description, 'description'), actions);
-  row.append(art, copy);
-  return row;
+function empty(iconName, title, text) {
+  const node = element('div', '', 'empty');
+  node.append(icon(iconName), element('strong', title), element('p', text));
+  return node;
+}
+
+function skeleton(withHero) {
+  const fragment = document.createDocumentFragment();
+  if (withHero) fragment.append(element('div', '', 'skeleton-hero'));
+  const grid = element('div', '', 'movies-grid');
+  for (let index = 0; index < 18; index += 1) {
+    const card = element('div', '', 'movie-card skeleton');
+    card.append(element('span', '', 'poster'), element('span', '', 'skeleton-line'), element('span', '', 'skeleton-line short'));
+    grid.append(card);
+  }
+  fragment.append(grid);
+  return fragment;
+}
+
+function hero(items, type) {
+  const root = element('section', '', 'hero');
+  root.setAttribute('aria-roledescription', 'carousel');
+  root.setAttribute('aria-label', type === 'series' ? 'Featured series' : 'Featured movies');
+  const dots = element('div', '', 'hero-dots');
+  const slides = items.map((movie, index) => {
+    const slide = element('article', '', 'hero-slide');
+    slide.setAttribute('aria-roledescription', 'slide');
+    const art = element('img', '', 'hero-art');
+    art.alt = '';
+    artwork(art, backdropUrls(movie));
+    const copy = element('div', '', 'hero-copy');
+    const eyebrow = element('p', '', 'eyebrow');
+    eyebrow.append(icon('new'), document.createTextNode(type === 'series' ? 'Trending series' : 'Trending now'));
+    const title = element('h2', movie.title, 'hero-title');
+    const logo = element('img', '', 'hero-logo');
+    logo.alt = movie.title;
+    logo.hidden = true;
+    logo.onload = () => {
+      if (logo.naturalWidth < 40) return;
+      logo.hidden = false;
+      title.hidden = true;
+    };
+    logo.onerror = () => { logo.remove(); };
+    logo.src = movie.logo || metahub('logo', movie);
+    const meta = element('p', '', 'meta');
+    metaRow(meta, movie);
+    const actions = element('div', '', 'actions');
+    if (type === 'series') {
+      actions.append(button('View episodes', () => showDetails(movie), 'primary', 'play'),
+        button('Details', () => showDetails(movie), 'control', 'info'));
+    } else {
+      actions.append(button('Play movie', () => play(movie), 'primary', 'play'),
+        button('Movie details', () => showDetails(movie), 'control', 'info'));
+    }
+    copy.append(eyebrow, element('div'), meta, element('p', movie.description, 'description'), actions);
+    copy.children[1].append(logo, title);
+    slide.append(art, copy);
+    if (items.length > 1) {
+      const dot = element('button');
+      dot.setAttribute('aria-label', `Show ${movie.title}`);
+      dot.addEventListener('click', () => { show(index); restart(); });
+      dots.append(dot);
+    }
+    return slide;
+  });
+  let current = 0;
+  let timer;
+  function show(index) {
+    current = (index + slides.length) % slides.length;
+    slides.forEach((slide, position) => {
+      slide.classList.toggle('active', position === current);
+      slide.inert = position !== current;
+    });
+    [...dots.children].forEach((dot, position) => {
+      if (position === current) dot.setAttribute('aria-current', 'true');
+      else dot.removeAttribute('aria-current');
+    });
+  }
+  function restart() {
+    clearInterval(timer);
+    if (slides.length < 2) return;
+    timer = setInterval(() => {
+      if (!root.isConnected) { clearInterval(timer); return; }
+      if (!root.matches(':hover, :focus-within') && !document.hidden && !player.open && !details.open) show(current + 1);
+    }, 8000);
+  }
+  root.append(...slides);
+  if (items.length > 1) root.append(dots);
+  show(0);
+  restart();
+  return root;
 }
 
 function appendCards(container, movies) {
+  let index = container.childElementCount;
   for (const movie of movies) {
     const card = $('movie-card').content.firstElementChild.cloneNode(true);
-    image(card.querySelector('img'), movie.poster);
+    card.style.setProperty('--i', String(Math.min(index++ % 50, 24)));
+    artwork(card.querySelector('img'), posterUrls(movie));
+    card.querySelector('.poster-fallback strong').textContent = movie.title;
+    card.querySelector('.poster-fallback small').textContent = movie.year ?? '';
     card.querySelector('.movie-title').textContent = movie.title;
     card.querySelector('.movie-meta').textContent = [
       movie.year, movie.resumeEpisode ? episodeNumber(movie.resumeEpisode) : movie.type === 'series' ? 'Series' : movie.genres[0],
     ].filter(Boolean).join(' · ');
+    if (movie.rating) {
+      const badge = card.querySelector('.badge');
+      badge.hidden = false;
+      badge.append(icon('star'), document.createTextNode(movie.rating.toFixed(1)));
+    }
     card.title = movie.title;
+    card.setAttribute('aria-label', `${movie.title}${movie.year ? `, ${movie.year}` : ''}`);
     if (movie.duration) {
       card.querySelector('.progress').hidden = false;
       card.querySelector('.progress span').style.width = `${movie.seconds / movie.duration * 100}%`;
@@ -98,18 +233,25 @@ function showDirectory(directory) {
   const count = new Set(rows.map(site => site.listing ?? site.domain)).size;
   const supported = new Set(rows.filter(site => ['direct', 'embed'].includes(site.mode)).map(site => site.domain)).size;
   const controls = element('div', '', 'actions');
-  controls.append(button('Refresh', () => showPage('sources', '', true)), button('FMHY directory ↗', () => api.sourceDirectory()));
+  controls.style.marginTop = '0';
+  controls.append(button('Refresh', () => showPage('sources', '', true), 'control', 'refresh'),
+    button('FMHY directory', () => api.sourceDirectory(), 'control', 'external'));
   const filter = element('input', '', 'source-filter');
   filter.type = 'search';
   filter.value = sourceQuery;
   filter.placeholder = 'Filter by site, domain or category';
   filter.setAttribute('aria-label', 'Filter streaming sources');
   const list = element('div');
-  const summary = `${count} listings · ${rows.length} links · ${supported} playback hosts`;
+  const stats = element('div', '', 'stats');
+  for (const [value, label] of [[count, 'Listings'], [rows.length, 'Links'], [supported, 'Playback hosts']]) {
+    const stat = element('div', '', 'stat');
+    stat.append(element('strong', value.toLocaleString()), element('span', label));
+    stats.append(stat);
+  }
   const date = new Date(directory.checked || directory.refreshed).toLocaleString();
-  content.replaceChildren(heading('Streaming sources', controls, 'h1'),
-    element('p', `${summary} · ${directory.stale ? 'Cached directory' : 'Checked ' + date}`, 'notice'),
-    filter, list);
+  const toolbar = element('div', '', 'source-toolbar');
+  toolbar.append(filter, element('p', directory.stale ? 'Cached directory' : `Checked ${date}`, 'notice'));
+  content.replaceChildren(heading('Streaming sources', controls, 'h1'), stats, toolbar, list);
 
   function filterRows() {
     sourceQuery = filter.value;
@@ -122,18 +264,20 @@ function showDirectory(directory) {
       if (site.group !== previousGroup) {
         previousGroup = site.group;
         groupList = element('div', '', 'source-list');
-        fragment.append(heading(site.group), groupList);
+        fragment.append(heading(site.group, null, 'h3'), groupList);
       }
       const row = element('div', '', 'source-row');
       const name = element('div', '', 'source-name');
       name.append(element('strong', site.name),
         element('span', site.mirrorReference ? `Mirror link for ${site.listingName}`
           : site.mirror ? `Mirror of ${site.listingName}` : site.serverCount ? `${site.serverCount} listed servers` : ''));
-      const open = button(site.domain + ' ↗', () => {
+      const open = button(site.domain, () => {
         void api.openSource(site.url).catch(() => { open.textContent = 'Refresh sources'; });
       }, 'source-link');
+      open.append(icon('external'));
       open.title = site.url;
-      const status = element('span', modes[site.mode], ['direct', 'embed'].includes(site.mode) ? 'integrated' : '');
+      const status = element('span', modes[site.mode],
+        ['direct', 'embed'].includes(site.mode) ? 'integrated' : site.mode === 'pending' ? 'pending' : '');
       row.append(name, open, status);
       groupList.append(row);
     }
@@ -147,7 +291,8 @@ function titleGrid(section, filter, type, result, revision) {
   const block = element('section');
   if (result.stale) block.append(element('p', 'Showing cached titles.', 'notice'));
   if (!result.items.length) {
-    block.append(element('p', filter ? 'No matches.' : 'No titles are available in this section.', 'notice'));
+    block.append(filter ? element('p', 'No matches.', 'notice')
+      : empty('film', 'Nothing here yet', 'No titles are available in this section.'));
     return block;
   }
   const grid = element('div', '', 'movies-grid');
@@ -181,6 +326,17 @@ function titleGrid(section, filter, type, result, revision) {
   return block;
 }
 
+function segmented(options) {
+  const group = element('div', '', 'segmented');
+  group.setAttribute('role', 'group');
+  for (const [label, active, action] of options) {
+    const node = button(label, active ? () => {} : action, '');
+    node.setAttribute('aria-pressed', String(active));
+    group.append(node);
+  }
+  return group;
+}
+
 async function showPage(next = page, filter = '', force = false) {
   const revision = ++viewRevision;
   page = next;
@@ -189,9 +345,10 @@ async function showPage(next = page, filter = '', force = false) {
     if ((node.dataset.page === next || node.dataset.page === 'series' && next === 'series-new') && !filter) node.setAttribute('aria-current', 'page');
     else node.removeAttribute('aria-current');
   });
-  content.replaceChildren(element('p', 'Loading…', 'notice'));
+  content.replaceChildren(next === 'sources' ? element('p', 'Loading sources…', 'notice')
+    : skeleton(!filter && (next === 'popular' || next === 'series')));
   content.setAttribute('aria-busy', 'true');
-  window.scrollTo(0, 0);
+  main.scrollTo({ top: 0, behavior: 'instant' });
   try {
     if (page === 'sources') {
       const directory = await api.sources(force);
@@ -205,8 +362,9 @@ async function showPage(next = page, filter = '', force = false) {
       if (revision !== viewRevision) return;
       const grid = element('div', '', 'movies-grid');
       appendCards(grid, library.saved);
-      content.replaceChildren(heading('Watchlist', null, 'h1'),
-        library.saved.length ? grid : element('p', 'Save a movie or series from its details to see it here.', 'notice'));
+      const count = library.saved.length ? element('p', `${library.saved.length} ${library.saved.length === 1 ? 'title' : 'titles'}`) : null;
+      content.replaceChildren(heading('Watchlist', count, 'h1'),
+        library.saved.length ? grid : empty('saved', 'Your watchlist is empty', 'Save a movie or series from its details to see it here.'));
       return;
     }
 
@@ -232,23 +390,29 @@ async function showPage(next = page, filter = '', force = false) {
     const [result, latestLibrary] = await Promise.all([api.browse(section, '', 0, type), api.library()]);
     if (revision !== viewRevision) return;
     library = latestLibrary;
-    const featured = next === 'popular' ? result.items.find(movie => movie.backdrop && movie.description && movie.tmdbId) : null;
+    const featured = next === 'popular' || next === 'series'
+      ? result.items.filter(movie => movie.backdrop && movie.description && (type === 'series' || movie.tmdbId)).slice(0, 6)
+      : [];
     content.replaceChildren();
-    if (featured) content.append(hero(featured));
-    if (next === 'popular' && library.recent.length) {
-      const recent = element('div', '', 'movies-grid');
-      appendCards(recent, library.recent);
-      content.append(heading('Continue watching'), recent);
+    if (featured.length) content.append(hero(featured, type));
+    const recent = library.recent.filter(item => next === 'popular' || item.type === type);
+    if ((next === 'popular' || next === 'series') && recent.length) {
+      const rail = element('div', '', 'rail');
+      appendCards(rail, recent);
+      content.append(heading('Continue watching'), rail);
     }
     const switchSeries = type === 'series'
-      ? button(section === 'new' ? 'Popular series' : 'New series', () => showPage(section === 'new' ? 'series' : 'series-new'))
+      ? segmented([
+        ['Popular', section === 'popular', () => showPage('series')],
+        ['New', section === 'new', () => showPage('series-new')],
+      ])
       : null;
     const title = section === 'new' ? (type === 'series' ? 'New series' : 'New movies') : type === 'series' ? 'Popular series' : 'Popular movies';
-    content.append(heading(title, switchSeries, featured ? 'h2' : 'h1'), titleGrid(section, '', type, result, revision));
+    content.append(heading(title, switchSeries, 'h1'), titleGrid(section, '', type, result, revision));
   } catch {
     if (revision !== viewRevision) return;
-    content.replaceChildren(element('p', 'Could not load this page. Check your connection and try again.', 'notice'),
-      button('Try again', () => showPage(next, filter, force)));
+    content.replaceChildren(empty('info', 'Could not load this page', 'Check your connection and try again.'),
+      button('Try again', () => showPage(next, filter, force), 'control load-more', 'refresh'));
   } finally {
     if (revision === viewRevision) content.setAttribute('aria-busy', 'false');
   }
@@ -256,8 +420,9 @@ async function showPage(next = page, filter = '', force = false) {
 
 function savedButton() {
   const saved = library.saved.some(item => item.id === selected?.id);
-  $('details-save').textContent = saved ? '✓ In watchlist' : '＋ Watchlist';
-  $('details-save').setAttribute('aria-pressed', saved);
+  const node = $('details-save');
+  node.replaceChildren(icon(saved ? 'check' : 'plus'), element('span', saved ? 'In watchlist' : 'Watchlist'));
+  node.setAttribute('aria-pressed', String(saved));
 }
 
 function setEpisodeChoice(episode) {
@@ -285,13 +450,13 @@ function renderSeason(season, preferredKey) {
     const art = element('img');
     art.alt = '';
     art.loading = 'lazy';
-    image(art, episode.thumbnail);
-    preview.append(art);
+    artwork(art, [episode.thumbnail]);
+    preview.append(art, icon('play'));
     const text = element('span', '', 'episode-copy');
     const caption = episode.watched ? 'Watched' : !episode.playable ? `Airs ${new Date(episode.aired).toLocaleDateString()}`
       : episode.position?.seconds >= 10 ? 'In progress' : '';
     text.append(element('strong', `${episode.episode}. ${episode.title}`), element('span', episode.description));
-    if (caption) text.append(element('span', caption));
+    if (caption) text.append(element('span', caption, 'tag'));
     if (episode.position?.seconds >= 10 && !episode.watched) {
       const progress = element('progress');
       progress.max = episode.position.duration;
@@ -304,6 +469,10 @@ function renderSeason(season, preferredKey) {
   }
 }
 
+function genreChips(movie) {
+  $('details-genres').replaceChildren(...movie.genres.slice(0, 5).map(genre => element('span', genre, 'chip')));
+}
+
 async function loadEpisodes(movie) {
   const list = $('episode-list');
   list.replaceChildren(element('p', 'Loading episodes…', 'notice'));
@@ -311,7 +480,8 @@ async function loadEpisodes(movie) {
     const result = await api.seriesDetails(movie.id);
     if (selected !== movie || !details.open) return;
     episodeDetails = result;
-    $('details-meta').textContent = movieMeta(result.title);
+    metaRow($('details-meta'), result.title, false);
+    genreChips(result.title);
     $('details-desc').textContent = result.title.description;
     const seasons = [...new Set(result.episodes.map(episode => episode.season))];
     if (!seasons.length) {
@@ -338,20 +508,24 @@ function showDetails(movie) {
   $('episodes').hidden = movie.type !== 'series';
   $('season-select').hidden = true;
   $('details-title').textContent = movie.title;
-  $('details-meta').textContent = movieMeta(movie);
+  metaRow($('details-meta'), movie, false);
+  genreChips(movie);
   $('details-desc').textContent = movie.description;
   $('details-play').disabled = movie.type === 'series';
   $('details-play').querySelector('span').textContent = movie.type === 'series' ? 'Select an episode' : movie.seconds ? 'Resume movie' : 'Play movie';
-  image($('details-image'), movie.backdrop || movie.poster);
+  artwork($('details-image'), backdropUrls(movie));
+  artwork($('details-poster'), posterUrls(movie));
   savedButton();
+  details.scrollTop = 0;
   details.showModal();
   if (movie.type === 'series') void loadEpisodes(movie);
 }
 
-function playerStatus(text, message = '') {
+function playerStatus(text, message = '', busy = true) {
   $('player-status').textContent = text;
   $('player-message').textContent = message;
   $('player-message').hidden = !message;
+  $('player-message').classList.toggle('idle', !busy);
 }
 
 function resetVideo() {
@@ -384,7 +558,7 @@ function advance(state, index) {
     void api.close();
     state.exhausted = true;
     sources.disabled = true;
-    playerStatus('No source started playback', 'The available sources did not respond. Close the player and try again.');
+    playerStatus('No source started playback', 'The available sources did not respond. Close the player and try again.', false);
   }
 }
 
@@ -446,7 +620,7 @@ async function play(movie, episode = null) {
   $('next-episode').hidden = true;
   $('next-episode').disabled = false;
   $('autoplay-next-label').hidden = true;
-  $('blocked').textContent = 'Ad blocking enabled';
+  $('blocked').replaceChildren(icon('shield'), document.createTextNode('Ad blocking enabled'));
   sources.replaceChildren(new Option('Finding sources…', ''));
   sources.disabled = true;
   resetVideo();
@@ -462,7 +636,7 @@ async function play(movie, episode = null) {
       $('autoplay-next-label').hidden = false;
     }
     if (!result.sources.length) {
-      playerStatus('No sources found', 'No integrated source returned a playable candidate for this title.');
+      playerStatus('No sources found', 'No integrated source returned a playable candidate for this title.', false);
       return;
     }
     state.candidates = result.sources;
@@ -472,7 +646,7 @@ async function play(movie, episode = null) {
     sources.disabled = false;
     await selectSource(state, 0);
   } catch {
-    if (playback === state) playerStatus('Unable to look up sources', 'Close the player and try again.');
+    if (playback === state) playerStatus('Unable to look up sources', 'Close the player and try again.', false);
   }
 }
 
@@ -495,7 +669,7 @@ function finishPlayback() {
   void saveVideoPosition(state);
   resetVideo();
   void api.close();
-  if (page === 'popular' && !query && state?.started) void showPage('popular');
+  if ((page === 'popular' || page === 'series') && !query && state?.started) void showPage(page);
 }
 
 document.querySelector('.brand').addEventListener('click', event => {
@@ -522,6 +696,13 @@ search.addEventListener('input', () => {
   clearTimeout(searchDelay);
   searchDelay = setTimeout(searchMovies, 320);
 });
+search.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && search.value) {
+    search.value = '';
+    clearTimeout(searchDelay);
+    searchMovies();
+  }
+});
 window.addEventListener('keydown', event => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !player.open && !details.open) {
     event.preventDefault();
@@ -530,6 +711,7 @@ window.addEventListener('keydown', event => {
   }
 });
 $('details-close').addEventListener('click', () => details.close());
+details.addEventListener('click', event => { if (event.target === details) details.close(); });
 $('details-play').addEventListener('click', () => play(selected, selectedEpisode));
 $('season-select').addEventListener('change', event => renderSeason(Number(event.target.value)));
 $('details-save').addEventListener('click', async () => {
@@ -547,8 +729,10 @@ $('details-save').addEventListener('click', async () => {
 $('player-close').addEventListener('click', () => player.close());
 $('next-episode').addEventListener('click', () => playNext(playback));
 const autoplayNext = $('autoplay-next');
-autoplayNext.checked = localStorage.getItem('autoplay-next') === 'true';
-autoplayNext.addEventListener('change', () => localStorage.setItem('autoplay-next', String(autoplayNext.checked)));
+try { autoplayNext.checked = localStorage.getItem('autoplay-next') === 'true'; } catch { /* storage unavailable */ }
+autoplayNext.addEventListener('change', () => {
+  try { localStorage.setItem('autoplay-next', String(autoplayNext.checked)); } catch { /* storage unavailable */ }
+});
 player.addEventListener('close', finishPlayback);
 sources.addEventListener('change', () => {
   if (playback && !playback.exhausted) void selectSource(playback, Number(sources.value));
@@ -558,6 +742,7 @@ qualities.addEventListener('change', () => {
 });
 new ResizeObserver(() => { void bounds(); }).observe(screen);
 window.addEventListener('resize', () => { void bounds(); });
+player.addEventListener('animationend', () => { void bounds(); });
 video.addEventListener('loadedmetadata', () => {
   const seconds = playback?.resume?.seconds;
   if (seconds > 10 && seconds < video.duration - 30) video.currentTime = seconds;
@@ -602,7 +787,7 @@ video.addEventListener('ended', () => {
 api.onStatus(status => {
   if (!playback || status.id !== playback.key) return;
   const candidate = playback.candidates[playback.index];
-  if (status.blocked) $('blocked').textContent = `${status.blocked} blocked`;
+  if (status.blocked) $('blocked').replaceChildren(icon('shield'), document.createTextNode(`${status.blocked} blocked`));
   if (candidate?.type !== 'embed') return;
   if (status.ended && autoplayNext.checked) void playNext(playback);
   if (status.failed) advance(playback, playback.index);
