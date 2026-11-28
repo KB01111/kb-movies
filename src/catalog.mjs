@@ -22,7 +22,7 @@ function toTitle(item, type) {
   return {
     id, type, title: item.name, year: String(item.year ?? item.releaseInfo ?? '').slice(0, 4),
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
-    poster: httpsUrl(item.poster), backdrop: httpsUrl(item.background),
+    poster: httpsUrl(item.poster), backdrop: httpsUrl(item.background), logo: httpsUrl(item.logo),
     description: item.description ?? '', runtime: item.runtime ?? '',
     genres: Array.isArray(item.genres) ? item.genres.slice(0, 6) : [],
     rating: Number(item.imdbRating) || null,

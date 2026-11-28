@@ -1,14 +1,17 @@
-const { app, BrowserWindow, WebContentsView, protocol, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, nativeTheme, protocol, ipcMain, session, shell } = require('electron');
 const { FiltersEngine, Request } = require('@ghostery/adblocker');
 const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { join } = require('node:path');
-const { tmpdir } = require('node:os');
+const { release, tmpdir } = require('node:os');
 const { isIP } = require('node:net');
 
 const APP_URL = 'kb-app://library/';
 const isSmoke = process.argv.includes('--smoke-test');
 const liveSmoke = process.argv.includes('--live');
 const seriesSmoke = process.argv.includes('--series');
+// Mica needs Windows 11 (build 22000 or later). Older systems keep an opaque frame colour.
+const mica = process.platform === 'win32' && Number(release().split('.')[2]) >= 22000;
+const TITLEBAR_HEIGHT = 44;
 protocol.registerSchemesAsPrivileged([{
   scheme: 'kb-app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
 }]);
@@ -111,12 +114,16 @@ async function launch() {
   playerSession.setDevicePermissionHandler(() => false);
   playerSession.on('will-download', event => { event.preventDefault(); blockCount(); });
 
-  const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://episodes.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
+  const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://live.metahub.space https://episodes.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
     const item = url.hostname === 'library' && staticFiles.get(url.pathname);
     if (!item) return new Response(null, { status: 404 });
-    return new Response(await readFile(join(__dirname, '..', item[0])), {
+    let body = await readFile(join(__dirname, '..', item[0]));
+    if (url.pathname === '/') {
+      body = body.toString('utf8').replace('<html lang="en">', `<html lang="en" class="${mica ? 'mica' : 'opaque'}">`);
+    }
+    return new Response(body, {
       headers: { 'Content-Type': item[1], 'Content-Security-Policy': csp, 'X-Content-Type-Options': 'nosniff' },
     });
   });
@@ -273,10 +280,14 @@ async function launch() {
     active = null;
   });
 
+  nativeTheme.themeSource = 'dark';
   win = new BrowserWindow({
-    width: 1320, height: 890, minWidth: 800, minHeight: 570,
-    backgroundColor: '#10141b', show: !isSmoke, title: 'KB Movies',
+    width: 1360, height: 900, minWidth: 820, minHeight: 580,
+    backgroundColor: mica ? '#00000000' : '#0d1016', show: !isSmoke, title: 'KB Movies',
     autoHideMenuBar: true,
+    ...(mica ? { backgroundMaterial: 'mica' } : {}),
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#00000000', symbolColor: '#e9ebef', height: TITLEBAR_HEIGHT },
     webPreferences: {
       sandbox: true, contextIsolation: true, nodeIntegration: false,
       preload: join(__dirname, 'preload.cjs'), autoplayPolicy: 'no-user-gesture-required',

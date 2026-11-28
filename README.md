@@ -19,6 +19,8 @@ If Electron reports that the workspace ACL prevents its sandbox from reading the
 icacls node_modules\electron\dist /grant '*S-1-15-2-1:(OI)(CI)(RX)'
 ```
 
+On Windows 11 the window uses a translucent Mica title bar and sidebar with native caption buttons. Windows 10 falls back to an opaque dark frame.
+
 ## Catalog and playback
 
 - Cinemeta supplies title metadata, artwork, and episode listings. SQLite keeps one title record per IMDb ID, caches discovery and search, and stores the watchlist and per-title or per-episode playback positions on this device.
