@@ -17,6 +17,7 @@
       </a>
       <nav aria-label="Library">
         <button data-page="popular" aria-current="page"><span aria-hidden="true">◈</span> Discover</button>
+        <button data-page="series"><span aria-hidden="true">▤</span> Series</button>
         <button data-page="new"><span aria-hidden="true">✦</span> New releases</button>
         <button data-page="saved"><span aria-hidden="true">▱</span> Watchlist</button>
         <button data-page="sources"><span aria-hidden="true">⊞</span> Sources</button>
@@ -27,7 +28,7 @@
       <header class="topbar">
         <form id="search-form" role="search">
           <span aria-hidden="true">⌕</span>
-          <input id="search" type="search" maxlength="120" autocomplete="off" placeholder="Search movies" aria-label="Search movies">
+          <input id="search" type="search" maxlength="120" autocomplete="off" placeholder="Search movies and series" aria-label="Search movies and series">
           <kbd>Ctrl K</kbd>
         </form>
       </header>
@@ -37,7 +38,7 @@
   <dialog id="details" aria-labelledby="details-title">
     <article class="detail-card">
       <img id="details-image" alt="">
-      <button class="close control" id="details-close" aria-label="Close movie details">×</button>
+      <button class="close control" id="details-close" aria-label="Close title details">×</button>
       <div class="detail-body">
         <p id="details-meta" class="meta"></p>
         <h2 id="details-title"></h2>
@@ -46,13 +47,23 @@
           <button id="details-play" class="primary">▶ <span>Play movie</span></button>
           <button id="details-save" class="control">＋ Watchlist</button>
         </div>
+        <section id="episodes" hidden aria-labelledby="episodes-heading">
+          <div class="section-heading">
+            <h3 id="episodes-heading">Episodes</h3>
+            <select id="season-select" aria-label="Season" hidden></select>
+          </div>
+          <div id="episode-list"></div>
+        </section>
       </div>
     </article>
   </dialog>
   <dialog id="player" aria-labelledby="player-title">
     <div class="player-header">
       <div><h2 id="player-title"></h2><p id="player-status" role="status"></p></div>
-      <button id="player-close" class="control" aria-label="Close player">×</button>
+      <div class="player-actions">
+        <button id="next-episode" class="control" hidden>Next episode</button>
+        <button id="player-close" class="control" aria-label="Close player">×</button>
+      </div>
     </div>
     <div id="screen">
       <video id="video" controls playsinline crossorigin="anonymous" hidden></video>
@@ -61,6 +72,7 @@
     <div class="player-controls">
       <label>Source <select id="source-select" disabled></select></label>
       <label>Quality <select id="quality-select" disabled><option value="-1">Auto</option></select></label>
+      <label id="autoplay-next-label" hidden><input id="autoplay-next" type="checkbox"> Autoplay next</label>
       <span id="blocked">Ad blocking enabled</span>
     </div>
   </dialog>

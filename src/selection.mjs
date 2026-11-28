@@ -34,8 +34,13 @@ export function playbackRecords(sites, seeds, probes, families) {
   return { entries: [...byDomain.values()], compatible };
 }
 
-export function embedSources(directory, tmdbId) {
+export function embedSources(directory, tmdbId, episode) {
   if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return [];
+  const query = new URLSearchParams({ type: episode ? 'tv' : 'movie', id: tmdbId });
+  if (episode) {
+    query.set('season', episode.season);
+    query.set('episode', episode.episode);
+  }
   const rows = new Map(directory.filter(row => row.url.startsWith('https:')).map(row => [row.domain, row]));
   const discovered = directory.filter(row => row.group === 'Stream Aggregators' &&
     row.listingName?.toLowerCase() === 'rive' && !row.mirrorReference);
@@ -47,7 +52,7 @@ export function embedSources(directory, tmdbId) {
     candidates.push({
       type: 'embed', host, domain, height: 0,
       source: domain.includes('corsflix') ? 'CorsFlix' : rows.get(domain).name,
-      url: `https://${host}/embed?type=movie&id=${tmdbId}`,
+      url: `https://${host}/embed?${query}`,
     });
   }
   return candidates;

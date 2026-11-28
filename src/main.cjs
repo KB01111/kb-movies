@@ -8,6 +8,7 @@ const { isIP } = require('node:net');
 const APP_URL = 'kb-app://library/';
 const isSmoke = process.argv.includes('--smoke-test');
 const liveSmoke = process.argv.includes('--live');
+const seriesSmoke = process.argv.includes('--series');
 protocol.registerSchemesAsPrivileged([{
   scheme: 'kb-app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
 }]);
@@ -23,11 +24,12 @@ const staticFiles = new Map([
 const mediaProbe = `(() => {
   const videos = [...document.querySelectorAll('video')].filter(v => v.readyState >= 2 && v.videoHeight > 0 && v.duration > 0);
   const v = videos.sort((a, b) => Number(a.paused) - Number(b.paused) || b.videoWidth - a.videoWidth)[0];
-  return v ? { height: v.videoHeight, seconds: v.currentTime, duration: v.duration, paused: v.paused } : null;
+  return v ? { height: v.videoHeight, seconds: v.currentTime, duration: v.duration, paused: v.paused, ended: v.ended } : null;
 })()`;
 
 async function launch() {
-  const { Catalog, imdbId } = await import('./catalog.mjs');
+  const { Catalog } = await import('./catalog.mjs');
+  const { imdbId, playbackKey, watched } = await import('./episodes.mjs');
   const { FMHY_PAGE } = await import('./fmhy-directory.mjs');
   const { canCheckAdapter, embedSources, rankSources } = await import('./selection.mjs');
   const { createResolver } = require('../app-build/resolver.cjs');
@@ -68,6 +70,7 @@ async function launch() {
     const old = embed;
     embed = null;
     clearInterval(old.interval);
+    if (old.lastPosition) catalog.progress(old.id, old.lastPosition.seconds, old.lastPosition.duration);
     if (win && !win.isDestroyed()) win.contentView.removeChildView(old.view);
     if (!old.view.webContents.isDestroyed()) old.view.webContents.close({ waitForBeforeUnload: false });
   }
@@ -108,7 +111,7 @@ async function launch() {
   playerSession.setDevicePermissionHandler(() => false);
   playerSession.on('will-download', event => { event.preventDefault(); blockCount(); });
 
-  const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
+  const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://episodes.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
     const item = url.hostname === 'library' && staticFiles.get(url.pathname);
@@ -124,7 +127,7 @@ async function launch() {
       session: playerSession, sandbox: true, contextIsolation: true, nodeIntegration: false,
       devTools: false, autoplayPolicy: 'no-user-gesture-required',
     } });
-    const state = { source, view, interval: null, probing: false, ready: false };
+    const state = { source, view, id: viewing.id, interval: null, probing: false, ready: false };
     embed = state;
     win.contentView.addChildView(view);
     resizeEmbed(viewing.bounds);
@@ -161,9 +164,20 @@ async function launch() {
             }
           }
           state.ready = true;
-          if (!media.paused && (state.savedAt ?? 0) < Date.now() - 5000) {
-            catalog.progress(viewing.id, media.seconds, media.duration);
-            state.savedAt = Date.now();
+          if (Number.isFinite(media.seconds) && Number.isFinite(media.duration) && media.duration > 0) {
+            if (!media.paused && media.seconds > 0) {
+              state.lastPosition = media;
+              if ((state.savedAt ?? 0) < Date.now() - 5000) {
+                catalog.progress(viewing.id, media.seconds, media.duration);
+                state.savedAt = Date.now();
+              }
+            } else if (viewing.episode && media.ended && state.lastPosition && !state.ended &&
+                media.duration === state.lastPosition.duration && watched(media)) {
+              state.ended = true;
+              state.lastPosition = { ...media, seconds: media.duration };
+              catalog.progress(viewing.id, media.duration, media.duration);
+              sendStatus({ ended: true });
+            }
           }
         }
       } catch {
@@ -189,10 +203,14 @@ async function launch() {
     });
   }
 
-  handle('browse', (section, query, offset) => {
+  handle('browse', (section, query, offset, type = 'movie') => {
     if (!['popular', 'new'].includes(section) || typeof query !== 'string' || query.length > 120 ||
-        !Number.isInteger(offset) || offset < 0 || offset > 2000) throw new Error('Invalid catalog query');
-    return catalog.browse(section, query.trim(), offset);
+        !['movie', 'series'].includes(type) || !Number.isInteger(offset) || offset < 0 || offset > 2000) throw new Error('Invalid catalog query');
+    return catalog.browse(section, query.trim(), offset, type);
+  });
+  handle('series:details', id => {
+    if (!imdbId(id)) throw new Error('Invalid series');
+    return catalog.seriesDetails(id);
   });
   handle('library', () => catalog.library());
   handle('library:save', (id, enabled) => {
@@ -217,17 +235,23 @@ async function launch() {
     return shell.openExternal(url);
   });
   handle('play:find', async id => {
-    if (!imdbId(id)) throw new Error('Invalid movie');
+    if (!playbackKey(id)) throw new Error('Invalid title or episode');
     requestSequence += 1;
     const sequence = requestSequence;
     dropEmbed();
     active = null;
-    const [movie, directory] = await Promise.all([catalog.movie(id), catalog.sources.read()]);
-    const direct = await resolver.find(movie, directory.items, catalog.probes()).catch(() => []);
-    const sources = rankSources([...direct, ...embedSources(directory.items, movie.tmdbId)]);
+    const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
     if (sequence !== requestSequence) return null;
-    active = { id, blocked: 0, sources, resume: catalog.position(id), bounds: null };
-    return { sources: sources.map(({ host, ...item }) => item.type === 'embed' ? { source: item.source, domain: item.domain, type: item.type, height: 0 } : item), resume: active.resume };
+    const direct = await resolver.find(media, directory.items, catalog.probes()).catch(() => []);
+    const sources = rankSources([...direct, ...embedSources(directory.items, media.title.tmdbId, media.episode)]);
+    if (sequence !== requestSequence) return null;
+    const position = catalog.position(id);
+    active = { id, episode: media.episode, blocked: 0, sources,
+      resume: media.episode && watched(position) ? null : position, bounds: null };
+    return {
+      sources: sources.map(({ host, ...item }) => item.type === 'embed' ? { source: item.source, domain: item.domain, type: item.type, height: 0 } : item),
+      resume: active.resume, next: media.next,
+    };
   });
   handle('play:select', (id, index) => {
     if (active?.id !== id || !Number.isInteger(index) || !active.sources[index]) return false;
@@ -277,7 +301,7 @@ async function launch() {
   if (isSmoke) {
     try {
       await require('./smoke.cjs').smokeTest({
-        contents: win.webContents, catalog, resolver, live: liveSmoke, matchesFilter,
+        contents: win.webContents, catalog, resolver, live: liveSmoke, series: seriesSmoke, matchesFilter,
       });
     } finally {
       win.destroy();
