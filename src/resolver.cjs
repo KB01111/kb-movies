@@ -44,8 +44,8 @@ async function createResolver() {
     base,
     inspect: createAdapterChecks(),
     compatible: (sites, probes) => adaptersFor(sites, probes).compatible,
-    async find(movie, sites, probes) {
-      if (!movie.tmdbId) return [];
+    async find({ title, episode, episodes }, sites, probes) {
+      if (!title.tmdbId) return [];
       const { records, health } = adaptersFor(sites, probes);
       // Each request uses the latest directory snapshot. Fresh stream validation still
       // runs for both known adapters and newly recognized providers.
@@ -55,8 +55,12 @@ async function createResolver() {
         families, extraction, transport,
       );
       const result = await engine.findStreams({
-        type: 'movie', tmdbId: movie.tmdbId, imdbId: movie.id, canonicalId: `tmdb:${movie.tmdbId}`,
-        title: movie.title, year: Number(movie.year) || undefined,
+        type: episode ? 'episode' : 'movie', tmdbId: title.tmdbId, imdbId: title.id,
+        canonicalId: `tmdb:${title.tmdbId}`, title: title.title, year: Number(title.year) || undefined,
+        ...(episode && {
+          season: episode.season, episode: episode.episode,
+          episodes: episodes.map(({ season, episode, title }) => ({ season, episode, title })),
+        }),
       }, {
         deadlineMs: 22_000,
         sourceConcurrency: 6,

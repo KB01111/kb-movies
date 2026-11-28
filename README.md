@@ -1,6 +1,6 @@
 # KB Movies
 
-Windows desktop app for finding and streaming movies from a single library. The Windows x64 portable executable is built into `release/`.
+Windows desktop app for finding and streaming movies and series from a single library. The Windows x64 portable executable is built into `release/`.
 
 ## Run from source
 
@@ -11,7 +11,7 @@ npm ci
 npm start
 ```
 
-`npm run dist` builds the portable Windows x64 executable. `npm test` checks directory parsing, source ranking, and local persistence. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` additionally checks the live directory, sustained playback and seeking across three movies, automatic source fallback, and resume.
+`npm run dist` builds the portable Windows x64 executable. `npm test` checks directory parsing, source ranking, and local persistence. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` checks live movies, source fallback, and resume. `npm run smoke:series` checks series discovery, season selection, episode playback, seeking, resume, and playback of the next episode.
 
 If Electron reports that the workspace ACL prevents its sandbox from reading the development binary, grant read and execute access on that directory.
 
@@ -21,10 +21,11 @@ icacls node_modules\electron\dist /grant '*S-1-15-2-1:(OI)(CI)(RX)'
 
 ## Catalog and playback
 
-- Cinemeta supplies movie metadata and artwork. SQLite keeps one movie record per IMDb ID, caches discovery and search, and stores the watchlist and playback positions on this device.
+- Cinemeta supplies title metadata, artwork, and episode listings. SQLite keeps one title record per IMDb ID, caches discovery and search, and stores the watchlist and per-title or per-episode playback positions on this device.
+- Series has popular and new releases views. Search checks both catalogues. Use the season selector to play episodes, and use Next episode or turn on Autoplay next in the player. Continue watching suggests the latest in-progress episode or the next released episode after a completed one.
 - The app syncs FMHY’s official Streaming Sites document in the background on launch and rechecks it every six hours while running. Conditional requests skip unchanged downloads, and an outage leaves the last successful snapshot available. The Sources page has a manual refresh and groups the complete listings by category, including mirrors and distinct paths on the same domain.
 - Background compatibility checks reuse the pinned MIT-licensed FMHY WebStream engine. The app checks at most 16 on-demand hosts per batch, with four concurrent requests and cached results. Newly recognized hosts and mirrors are eligible for lookup while their entries remain in FMHY. The remaining listings can be opened in the default browser from Sources.
-- The app validates each discovered stream for the selected movie and ranks playable direct links by measured resolution. Rive and its FMHY-listed mirrors provide an embedded fallback. Adaptive HLS adjusts to bandwidth during playback.
+- The app validates each discovered stream for the selected movie or episode and ranks playable direct links by measured resolution. Rive and its FMHY-listed mirrors provide an embedded fallback. Adaptive HLS adjusts to bandwidth during playback.
 - Embedded players run in a sandboxed Electron session with bundled Ghostery ad and tracker filters. Popups, downloads, and unrelated top-level navigation are blocked. Ads delivered within the same video stream can still play.
 
 Provider coverage and the resolution available for a title depend on current upstream availability. The catalog loads on demand and does not use a remote KB Movies service.

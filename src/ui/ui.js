@@ -14,6 +14,8 @@ let query = '';
 let searchDelay;
 let sourceQuery = '';
 let selected;
+let selectedEpisode;
+let episodeDetails;
 let library = { saved: [], recent: [] };
 let playback;
 let hls;
@@ -44,7 +46,12 @@ function image(node, url) {
 }
 
 function movieMeta(movie) {
-  return [movie.year, movie.runtime, ...movie.genres.slice(0, 2), movie.rating ? `★ ${movie.rating.toFixed(1)}` : ''].filter(Boolean).join(' · ');
+  return [movie.year, movie.type === 'series' ? 'Series' : '', movie.runtime, ...movie.genres.slice(0, 2),
+    movie.rating ? `★ ${movie.rating.toFixed(1)}` : ''].filter(Boolean).join(' · ');
+}
+
+function episodeNumber(episode) {
+  return `S${String(episode.season).padStart(2, '0')}E${String(episode.episode).padStart(2, '0')}`;
 }
 
 function heading(title, action, tag = 'h2') {
@@ -72,7 +79,9 @@ function appendCards(container, movies) {
     const card = $('movie-card').content.firstElementChild.cloneNode(true);
     image(card.querySelector('img'), movie.poster);
     card.querySelector('.movie-title').textContent = movie.title;
-    card.querySelector('.movie-meta').textContent = [movie.year, movie.genres[0]].filter(Boolean).join(' · ');
+    card.querySelector('.movie-meta').textContent = [
+      movie.year, movie.resumeEpisode ? episodeNumber(movie.resumeEpisode) : movie.type === 'series' ? 'Series' : movie.genres[0],
+    ].filter(Boolean).join(' · ');
     card.title = movie.title;
     if (movie.duration) {
       card.querySelector('.progress').hidden = false;
@@ -134,12 +143,50 @@ function showDirectory(directory) {
   filterRows();
 }
 
+function titleGrid(section, filter, type, result, revision) {
+  const block = element('section');
+  if (result.stale) block.append(element('p', 'Showing cached titles.', 'notice'));
+  if (!result.items.length) {
+    block.append(element('p', filter ? 'No matches.' : 'No titles are available in this section.', 'notice'));
+    return block;
+  }
+  const grid = element('div', '', 'movies-grid');
+  const rendered = new Set();
+  const add = items => {
+    const fresh = items.filter(item => !rendered.has(item.id));
+    fresh.forEach(item => rendered.add(item.id));
+    appendCards(grid, fresh);
+    return fresh.length;
+  };
+  add(result.items);
+  block.append(grid);
+  if (result.stale) return block;
+  let offset = result.items.length;
+  const more = button('Load more', async () => {
+    more.disabled = true;
+    more.textContent = 'Loading…';
+    try {
+      const result = await api.browse(section, filter, offset, type);
+      if (revision !== viewRevision) return;
+      offset += result.items.length;
+      more.hidden = !add(result.items) || offset > 2000;
+      more.textContent = 'Load more';
+    } catch {
+      more.textContent = 'Retry loading more';
+    } finally {
+      more.disabled = false;
+    }
+  }, 'control load-more');
+  block.append(more);
+  return block;
+}
+
 async function showPage(next = page, filter = '', force = false) {
   const revision = ++viewRevision;
   page = next;
   query = filter;
   document.querySelectorAll('[data-page]').forEach(node => {
-    if (node.dataset.page === next && !filter) node.setAttribute('aria-current', 'page');
+    if ((node.dataset.page === next || node.dataset.page === 'series' && next === 'series-new') && !filter) node.setAttribute('aria-current', 'page');
     else node.removeAttribute('aria-current');
   });
   content.replaceChildren(element('p', 'Loading…', 'notice'));
@@ -159,57 +206,45 @@ async function showPage(next = page, filter = '', force = false) {
       const grid = element('div', '', 'movies-grid');
       appendCards(grid, library.saved);
       content.replaceChildren(heading('Watchlist', null, 'h1'),
-        library.saved.length ? grid : element('p', 'Save a movie from its details to see it here.', 'notice'));
+        library.saved.length ? grid : element('p', 'Save a movie or series from its details to see it here.', 'notice'));
       return;
     }
 
-    const [result, latestLibrary] = await Promise.all([api.browse(next, filter, 0), api.library()]);
+    if (filter) {
+      const [results, latestLibrary] = await Promise.all([
+        Promise.allSettled(['movie', 'series'].map(type => api.browse('popular', filter, 0, type))),
+        api.library(),
+      ]);
+      if (revision !== viewRevision) return;
+      library = latestLibrary;
+      content.replaceChildren(heading(`Results for “${filter}”`, null, 'h1'));
+      results.forEach((result, index) => {
+        const type = index ? 'series' : 'movie';
+        content.append(heading(index ? 'Series' : 'Movies'),
+          result.status === 'fulfilled' ? titleGrid('popular', filter, type, result.value, revision)
+            : button('Retry', () => showPage('popular', filter)));
+      });
+      return;
+    }
+
+    const type = next.startsWith('series') ? 'series' : 'movie';
+    const section = next === 'new' || next === 'series-new' ? 'new' : 'popular';
+    const [result, latestLibrary] = await Promise.all([api.browse(section, '', 0, type), api.library()]);
     if (revision !== viewRevision) return;
     library = latestLibrary;
-    const { items } = result;
-    const grid = element('div', '', 'movies-grid');
-    const rendered = new Set();
-    const add = movies => {
-      const fresh = movies.filter(movie => !rendered.has(movie.id));
-      fresh.forEach(movie => rendered.add(movie.id));
-      appendCards(grid, fresh);
-      return fresh.length;
-    };
-    const featured = next === 'popular' && !filter ? items.find(movie => movie.backdrop && movie.description && movie.tmdbId) : null;
-    const title = filter ? `Results for “${filter}”` : next === 'new' ? 'New releases' : 'Popular movies';
+    const featured = next === 'popular' ? result.items.find(movie => movie.backdrop && movie.description && movie.tmdbId) : null;
     content.replaceChildren();
     if (featured) content.append(hero(featured));
-    if (featured && library.recent.length) {
+    if (next === 'popular' && library.recent.length) {
       const recent = element('div', '', 'movies-grid');
       appendCards(recent, library.recent);
       content.append(heading('Continue watching'), recent);
     }
-    content.append(heading(title, null, featured ? 'h2' : 'h1'));
-    if (result.stale) content.append(element('p', 'Showing cached movies.', 'notice'));
-    if (!items.length) {
-      content.append(element('p', filter ? 'No movies matched your search.' : 'No movies are available in this section.', 'notice'));
-      return;
-    }
-    add(items);
-    content.append(grid);
-    if (result.stale) return;
-    let offset = items.length;
-    const more = button('Load more', async () => {
-      more.disabled = true;
-      more.textContent = 'Loading…';
-      try {
-        const result = await api.browse(next, filter, offset);
-        if (revision !== viewRevision) return;
-        offset += result.items.length;
-        more.hidden = !add(result.items) || offset > 2000;
-        more.textContent = 'Load more';
-      } catch {
-        more.textContent = 'Retry loading more';
-      } finally {
-        more.disabled = false;
-      }
-    }, 'control load-more');
-    content.append(more);
+    const switchSeries = type === 'series'
+      ? button(section === 'new' ? 'Popular series' : 'New series', () => showPage(section === 'new' ? 'series' : 'series-new'))
+      : null;
+    const title = section === 'new' ? (type === 'series' ? 'New series' : 'New movies') : type === 'series' ? 'Popular series' : 'Popular movies';
+    content.append(heading(title, switchSeries, featured ? 'h2' : 'h1'), titleGrid(section, '', type, result, revision));
   } catch {
     if (revision !== viewRevision) return;
     content.replaceChildren(element('p', 'Could not load this page. Check your connection and try again.', 'notice'),
@@ -225,15 +260,92 @@ function savedButton() {
   $('details-save').setAttribute('aria-pressed', saved);
 }
 
+function setEpisodeChoice(episode) {
+  selectedEpisode = episode;
+  const playButton = $('details-play');
+  playButton.disabled = !episode?.playable;
+  playButton.querySelector('span').textContent = episode
+    ? `${episode.position?.seconds >= 10 && !episode.watched ? 'Resume' : 'Play'} ${episodeNumber(episode)}`
+    : 'Select an episode';
+}
+
+function renderSeason(season, preferredKey) {
+  const episodes = episodeDetails.episodes.filter(item => item.season === season);
+  const preferred = episodes.find(item => item.key === preferredKey && item.playable)
+    ?? episodes.find(item => item.playable && !item.watched) ?? episodes.find(item => item.playable);
+  setEpisodeChoice(preferred);
+  const list = $('episode-list');
+  list.replaceChildren();
+  for (const episode of episodes) {
+    const row = button('', () => play(selected, episode), 'episode');
+    row.disabled = !episode.playable;
+    row.dataset.episode = episode.key;
+    if (episode === preferred) row.setAttribute('aria-current', 'true');
+    const preview = element('span', episodeNumber(episode), 'episode-thumb');
+    const art = element('img');
+    art.alt = '';
+    art.loading = 'lazy';
+    image(art, episode.thumbnail);
+    preview.append(art);
+    const text = element('span', '', 'episode-copy');
+    const caption = episode.watched ? 'Watched' : !episode.playable ? `Airs ${new Date(episode.aired).toLocaleDateString()}`
+      : episode.position?.seconds >= 10 ? 'In progress' : '';
+    text.append(element('strong', `${episode.episode}. ${episode.title}`), element('span', episode.description));
+    if (caption) text.append(element('span', caption));
+    if (episode.position?.seconds >= 10 && !episode.watched) {
+      const progress = element('progress');
+      progress.max = episode.position.duration;
+      progress.value = episode.position.seconds;
+      progress.setAttribute('aria-label', 'Episode progress');
+      text.append(progress);
+    }
+    row.append(preview, text);
+    list.append(row);
+  }
+}
+
+async function loadEpisodes(movie) {
+  const list = $('episode-list');
+  list.replaceChildren(element('p', 'Loading episodes…', 'notice'));
+  try {
+    const result = await api.seriesDetails(movie.id);
+    if (selected !== movie || !details.open) return;
+    episodeDetails = result;
+    $('details-meta').textContent = movieMeta(result.title);
+    $('details-desc').textContent = result.title.description;
+    const seasons = [...new Set(result.episodes.map(episode => episode.season))];
+    if (!seasons.length) {
+      list.replaceChildren(element('p', 'Episode listings are unavailable.', 'notice'), button('Retry', () => loadEpisodes(movie)));
+      return;
+    }
+    const select = $('season-select');
+    select.replaceChildren(...seasons.map(season => new Option(season ? `Season ${season}` : 'Specials', season)));
+    const key = movie.resumeEpisode?.key ?? result.suggestedKey;
+    select.value = String(result.episodes.find(episode => episode.key === key)?.season ?? seasons[0]);
+    select.hidden = false;
+    renderSeason(Number(select.value), key);
+  } catch {
+    if (selected === movie && details.open) {
+      list.replaceChildren(element('p', 'Could not load episodes.', 'notice'), button('Retry', () => loadEpisodes(movie)));
+    }
+  }
+}
+
 function showDetails(movie) {
   selected = movie;
+  selectedEpisode = null;
+  episodeDetails = null;
+  $('episodes').hidden = movie.type !== 'series';
+  $('season-select').hidden = true;
   $('details-title').textContent = movie.title;
   $('details-meta').textContent = movieMeta(movie);
   $('details-desc').textContent = movie.description;
-  $('details-play').querySelector('span').textContent = movie.seconds ? 'Resume movie' : 'Play movie';
+  $('details-play').disabled = movie.type === 'series';
+  $('details-play').querySelector('span').textContent = movie.type === 'series' ? 'Select an episode' : movie.seconds ? 'Resume movie' : 'Play movie';
   image($('details-image'), movie.backdrop || movie.poster);
   savedButton();
   details.showModal();
+  if (movie.type === 'series') void loadEpisodes(movie);
 }
 
 function playerStatus(text, message = '') {
@@ -258,7 +370,7 @@ function resetVideo() {
 function bounds() {
   if (!playback || !player.open) return Promise.resolve();
   const rect = screen.getBoundingClientRect();
-  return api.bounds(playback.movie.id, { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
+  return api.bounds(playback.key, { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
 }
 
 function advance(state, index) {
@@ -287,7 +399,7 @@ async function selectSource(state, index) {
   try {
     await bounds();
     if (playback !== state || state.index !== index) return;
-    if (!await api.select(state.movie.id, index)) throw new Error('Playback session ended.');
+    if (!await api.select(state.key, index)) throw new Error('Playback session ended.');
     if (playback !== state || state.index !== index) return;
     deadline = setTimeout(() => advance(state, index), candidate.type === 'embed' ? 23_000 : 16_000);
     if (candidate.type === 'embed') return;
@@ -322,12 +434,18 @@ async function selectSource(state, index) {
   }
 }
 
-async function play(movie) {
+async function play(movie, episode = null) {
   if (details.open) details.close();
-  const state = { movie, index: -1, candidates: [], failed: new Set(), started: false, resume: null };
+  const state = {
+    movie, episode, key: episode?.key ?? movie.id,
+    index: -1, candidates: [], failed: new Set(), started: false, resume: null, next: null,
+  };
   playback = state;
   lastProgress = 0;
-  $('player-title').textContent = movie.title;
+  $('player-title').textContent = episode ? `${movie.title} · ${episodeNumber(episode)} · ${episode.title}` : movie.title;
+  $('next-episode').hidden = true;
+  $('next-episode').disabled = false;
+  $('autoplay-next-label').hidden = true;
   $('blocked').textContent = 'Ad blocking enabled';
   sources.replaceChildren(new Option('Finding sources…', ''));
   sources.disabled = true;
@@ -335,8 +453,14 @@ async function play(movie) {
   playerStatus('Checking FMHY sources', 'Looking up streams and available resolutions…');
   if (!player.open) player.showModal();
   try {
-    const result = await api.find(movie.id);
+    const result = await api.find(state.key);
     if (playback !== state || !result) return;
+    state.next = result.next;
+    if (state.next) {
+      $('next-episode').hidden = false;
+      $('next-episode').title = `${episodeNumber(state.next)} · ${state.next.title}`;
+      $('autoplay-next-label').hidden = false;
+    }
     if (!result.sources.length) {
       playerStatus('No sources found', 'No integrated source returned a playable candidate for this title.');
       return;
@@ -352,10 +476,23 @@ async function play(movie) {
   }
 }
 
+function saveVideoPosition(state) {
+  if (!state || video.hidden || !(video.currentTime > 0)) return Promise.resolve();
+  return api.progress(state.key, video.currentTime, video.duration).catch(() => {});
+}
+
+async function playNext(state) {
+  if (!state?.next || playback !== state || state.advancing) return;
+  state.advancing = true;
+  $('next-episode').disabled = true;
+  await saveVideoPosition(state);
+  if (playback === state && player.open) await play(state.movie, state.next);
+}
+
 function finishPlayback() {
   const state = playback;
   playback = null;
-  if (state && !video.hidden && video.currentTime > 0) void api.progress(state.movie.id, video.currentTime, video.duration);
+  void saveVideoPosition(state);
   resetVideo();
   void api.close();
   if (page === 'popular' && !query && state?.started) void showPage('popular');
@@ -393,7 +530,8 @@ window.addEventListener('keydown', event => {
   }
 });
 $('details-close').addEventListener('click', () => details.close());
-$('details-play').addEventListener('click', () => play(selected));
+$('details-play').addEventListener('click', () => play(selected, selectedEpisode));
+$('season-select').addEventListener('change', event => renderSeason(Number(event.target.value)));
 $('details-save').addEventListener('click', async () => {
   $('details-save').disabled = true;
   try {
@@ -407,6 +545,10 @@ $('details-save').addEventListener('click', async () => {
   }
 });
 $('player-close').addEventListener('click', () => player.close());
+$('next-episode').addEventListener('click', () => playNext(playback));
+const autoplayNext = $('autoplay-next');
+autoplayNext.checked = localStorage.getItem('autoplay-next') === 'true';
+autoplayNext.addEventListener('change', () => localStorage.setItem('autoplay-next', String(autoplayNext.checked)));
 player.addEventListener('close', finishPlayback);
 sources.addEventListener('change', () => {
   if (playback && !playback.exhausted) void selectSource(playback, Number(sources.value));
@@ -446,15 +588,23 @@ video.addEventListener('error', () => {
 });
 video.addEventListener('timeupdate', () => {
   if (!playback?.started || video.hidden || Date.now() - lastProgress < 5000) return;
+  if (video.seeking) return;
   lastProgress = Date.now();
   playback.resume = { seconds: video.currentTime, duration: video.duration };
-  void api.progress(playback.movie.id, video.currentTime, video.duration);
+  void saveVideoPosition(playback);
+});
+video.addEventListener('ended', () => {
+  const state = playback;
+  if (!state?.episode || video.hidden) return;
+  if (autoplayNext.checked && state.next) void playNext(state);
+  else void saveVideoPosition(state);
 });
 api.onStatus(status => {
-  if (!playback || status.id !== playback.movie.id) return;
+  if (!playback || status.id !== playback.key) return;
   const candidate = playback.candidates[playback.index];
   if (status.blocked) $('blocked').textContent = `${status.blocked} blocked`;
   if (candidate?.type !== 'embed') return;
+  if (status.ended && autoplayNext.checked) void playNext(playback);
   if (status.failed) advance(playback, playback.index);
   else if (status.ready) {
     playback.started = true;

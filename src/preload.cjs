@@ -1,7 +1,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('movies', {
-  browse: (section, query, offset) => ipcRenderer.invoke('browse', section, query, offset),
+  browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
+  seriesDetails: id => ipcRenderer.invoke('series:details', id),
   library: () => ipcRenderer.invoke('library'),
   save: (id, enabled) => ipcRenderer.invoke('library:save', id, enabled),
   sources: force => ipcRenderer.invoke('sources', force),

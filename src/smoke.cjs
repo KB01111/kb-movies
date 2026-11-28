@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 
-async function smokeTest({ contents, catalog, resolver, live, matchesFilter }) {
+async function smokeTest({ contents, catalog, resolver, live, series, matchesFilter }) {
   const evaluate = script => contents.executeJavaScript(script);
   assert.equal(await evaluate('typeof window.movies?.browse'), 'function');
   assert.equal(await evaluate('typeof require'), 'undefined');
@@ -10,11 +10,11 @@ async function smokeTest({ contents, catalog, resolver, live, matchesFilter }) {
     referrer: 'https://example.org',
     resourceType: 'script',
   }), true);
-  if (live) await livePlayback(evaluate, contents.session.webRequest, catalog, resolver);
+  if (live || series) await livePlayback(evaluate, contents.session.webRequest, catalog, resolver, series);
   console.log('Electron renderer, preload sandbox, media player, and bundled ad filter passed.');
 }
 
-async function livePlayback(evaluate, webRequest, catalog, resolver) {
+async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
   const directory = await catalog.sources.sync();
   assert.ok(directory.items.length > 100);
   assert.ok(directory.items.some(item => item.group === 'Stream Aggregators' && item.mirror));
@@ -54,7 +54,7 @@ async function livePlayback(evaluate, webRequest, catalog, resolver) {
     callback({ cancel: blockFirst && request.url === blockedUrl });
   });
 
-  async function open(title, id, resume = false) {
+  async function openDetails(title, id, type = 'movie') {
     const selector = `.movie-card[title=${JSON.stringify(title)}]`;
     await evaluate(`{
       const input = document.querySelector('#search');
@@ -62,11 +62,16 @@ async function livePlayback(evaluate, webRequest, catalog, resolver) {
       document.querySelector('#search-form').requestSubmit();
     }`);
     await until(`Boolean(document.querySelector(${JSON.stringify(selector)}))`, 12_000, `Search for ${title}`);
-    assert.ok((await catalog.browse('popular', title)).items.some(movie => movie.id === id));
+    assert.ok((await catalog.browse('popular', title, 0, type)).items.some(movie => movie.id === id));
+    await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  }
+
+  async function open(title, id, resume = false) {
+    await openDetails(title, id);
     if (resume) {
       assert.ok(catalog.position(id)?.seconds >= 120, 'Seek position was not saved');
     }
-    await evaluate(`document.querySelector(${JSON.stringify(selector)}).click(); document.querySelector('#details-play').click();`);
+    await evaluate("document.querySelector('#details-play').click()");
   }
 
   function playing(seconds, label, timeout = 95_000) {
@@ -84,6 +89,44 @@ async function livePlayback(evaluate, webRequest, catalog, resolver) {
   async function close() {
     await evaluate("document.querySelector('#player-close').click()");
     await until("document.querySelector('#video').hidden && !document.querySelector('#player').open", 3000, 'Close player');
+  }
+
+  if (series) {
+    await evaluate("document.querySelector('[data-page=series]').click()");
+    await until("document.querySelector('#content h1')?.textContent === 'Popular series' && document.querySelector('.movie-card')", 12_000, 'Series catalog');
+    const title = 'Breaking Bad';
+    const id = 'tt0903747';
+    const first = `${id}:2:1`;
+    const second = `${id}:2:2`;
+    await openDetails(title, id, 'series');
+    await until("!document.querySelector('#season-select').hidden", 12_000, 'List seasons');
+    await evaluate(`{
+      const season = document.querySelector('#season-select');
+      season.value = '2';
+      season.dispatchEvent(new Event('change'));
+      document.querySelector('#details-save').click();
+    }`);
+    await until("document.querySelector('#details-save').getAttribute('aria-pressed') === 'true'", 12_000, 'Save series');
+    assert.ok(catalog.library().saved.some(item => item.id === id && item.type === 'series'));
+    await evaluate(`document.querySelector('[data-episode="${first}"]').click()`);
+    const playback = await playing(6, 'Play Breaking Bad S02E01');
+    await evaluate("document.querySelector('#video').currentTime = 120");
+    await playing(123, 'Seek in Breaking Bad S02E01', 40_000);
+    await close();
+    assert.ok(catalog.position(first)?.seconds >= 120);
+    assert.equal(catalog.position(second), null);
+    await openDetails(title, id, 'series');
+    await until(`document.querySelector('[data-episode="${first}"][aria-current]') !== null`, 12_000, 'Show saved episode');
+    await evaluate("document.querySelector('#details-play').click()");
+    const resumed = await playing(124, 'Resume Breaking Bad S02E01');
+    await evaluate("document.querySelector('#next-episode').click()");
+    await until("document.querySelector('#player-title').textContent.includes('S02E02')", 3000, 'Switch to next episode');
+    const next = await playing(6, 'Play Breaking Bad S02E02');
+    assert.ok(next.seconds < 25, 'The new episode used the previous episode position');
+    await close();
+    console.log(`Breaking Bad S02E01: ${playback.height}p, sought to 123s and reopened at ${resumed.seconds.toFixed(1)}s.`);
+    console.log(`Breaking Bad S02E02: ${next.height}p, next-episode playback started from its own position.`);
+    return;
   }
 
   const titles = [
