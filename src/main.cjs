@@ -694,7 +694,7 @@ async function launch() {
     resolver.close();
   });
   await win.loadURL(APP_URL);
-  if (!isSmoke) maintainSources();
+  if (!isSmoke) { maintainSources(); require('./updater.cjs').startAutoUpdate(); }
 
   if (isSmoke) {
     try {

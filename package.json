@@ -1,6 +1,6 @@
 {
   "name": "kb-movies",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A local Windows movie catalog and streaming player",
   "author": "KB Movies",
   "private": true,
@@ -13,10 +13,11 @@
     "smoke": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test",
     "smoke:live": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test --live",
     "smoke:series": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test --series",
-    "dist": "npm run prepare:app && electron-builder --win portable --x64 --publish never"
+    "dist": "npm run prepare:app && electron-builder --win nsis --x64 --publish never"
   },
   "dependencies": {
     "@ghostery/adblocker": "2.20.3",
+    "electron-updater": "^6.8.11",
     "hls.js": "1.7.4"
   },
   "devDependencies": {
@@ -45,7 +46,17 @@
     ],
     "win": {
       "signAndEditExecutable": false,
-      "artifactName": "KB-Movies-${version}-${arch}.${ext}"
+      "artifactName": "KB-Movies-${version}-${arch}.${ext}",
+      "target": "nsis"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "KB01111",
+      "repo": "kb-movies"
+    },
+    "nsis": {
+      "oneClick": "true",
+      "perMachine": "false"
     }
   }
 }
