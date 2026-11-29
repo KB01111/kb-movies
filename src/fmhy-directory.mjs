@@ -52,6 +52,13 @@ export function parseDirectory(markdown) {
         destinations.push({ name: primary.name, url: new URL(reference.url), mirrorReference: true });
       }
     }
+    const superstar = entry.includes('🌟');
+    const starred = superstar || entry.includes('⭐');
+    const tags = notes
+      .split(/\s*\/\s*/)
+      .map(part => part.replace(links, '').replace(/[\p{S}\p{M}\p{Cf}*_]/gu, '').trim())
+      .filter(part => part && part.length <= 36 && !/^\d+\s+Sources?$/i.test(part) && !/^(?:4K|2160p|1080p|720p|480p)$/i.test(part))
+      .slice(0, 6);
     destinations.forEach(({ name, url, mirrorReference = false }, index) => {
       const key = `${listing}:${url.href}`;
       if (!sites.has(key)) sites.set(key, {
@@ -60,6 +67,7 @@ export function parseDirectory(markdown) {
         url: url.href, domain: url.hostname, group,
         quality: notes.match(/\b(?:4K|2160p|1080p|720p|480p)\b/i)?.[0] ?? '',
         serverCount: Number(notes.match(/\b(\d+)\s+Sources?\b/i)?.[1]) || null,
+        starred, superstar, tags,
         references: index === 0 ? references : [],
       });
     });

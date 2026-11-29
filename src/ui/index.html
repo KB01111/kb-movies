@@ -27,6 +27,11 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4.5V11h-6.5"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><path class="fill" d="M12 3.5 13.9 9l5.6.4-4.3 3.6 1.4 5.5L12 15.5l-4.6 3 1.4-5.5-4.3-3.6L10.1 9z"/></symbol>
     <symbol id="i-film" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/><path d="M7.5 3.5v17M16.5 3.5v17M3.5 8h4M3.5 12h4M3.5 16h4M16.5 8h4M16.5 12h4M16.5 16h4"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-compress" viewBox="0 0 24 24"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></symbol>
   </svg>
 
   <header class="titlebar">
@@ -36,7 +41,7 @@
     </a>
     <form id="search-form" role="search">
       <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-      <input id="search" type="search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Search movies and series" aria-label="Search movies and series">
+      <input id="search" type="search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Search movies and series across catalogs" aria-label="Search movies and series">
       <kbd>Ctrl K</kbd>
     </form>
     <div class="titlebar-spacer" aria-hidden="true"></div>
@@ -79,6 +84,7 @@
         <div class="actions">
           <button id="details-play" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Play movie</span></button>
           <button id="details-save" class="control" aria-pressed="false">Watchlist</button>
+          <button id="details-watch-site" class="control" hidden><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span>Open on site</span></button>
         </div>
         <section id="episodes" hidden aria-labelledby="episodes-heading">
           <div class="section-heading">
@@ -96,6 +102,7 @@
       <div class="player-heading"><h2 id="player-title"></h2><p id="player-status" role="status"></p></div>
       <div class="player-actions">
         <button id="next-episode" class="control" hidden><svg class="icon" aria-hidden="true"><use href="#i-next"/></svg> Next episode</button>
+        <button id="player-fullscreen" class="icon-button" aria-label="Toggle fullscreen" title="Fullscreen (F)"><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg></button>
         <button id="player-close" class="icon-button" aria-label="Close player"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
     </div>
@@ -106,9 +113,31 @@
     <div class="player-controls">
       <label>Source <select id="source-select" disabled></select></label>
       <label>Quality <select id="quality-select" disabled><option value="-1">Auto</option></select></label>
+      <label id="audio-label" hidden>Audio <select id="audio-select"></select></label>
       <label id="autoplay-next-label" class="toggle" hidden><input id="autoplay-next" type="checkbox"> Autoplay next</label>
       <span id="blocked">Ad blocking enabled</span>
     </div>
+  </dialog>
+
+  <dialog id="site-browser" aria-labelledby="site-title">
+    <div class="site-toolbar">
+      <div class="site-nav">
+        <button id="site-back" class="icon-button" aria-label="Back" title="Back" disabled><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg></button>
+        <button id="site-forward" class="icon-button" aria-label="Forward" title="Forward" disabled><svg class="icon" aria-hidden="true"><use href="#i-forward"/></svg></button>
+        <button id="site-reload" class="icon-button" aria-label="Reload" title="Reload"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      </div>
+      <div class="site-info">
+        <strong id="site-title">Site</strong>
+        <span id="site-url"></span>
+      </div>
+      <div class="site-actions">
+        <span id="site-blocked" class="site-badge"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> <span>Ad block on</span></span>
+        <button id="site-fullscreen" class="icon-button" aria-label="Toggle site fullscreen" title="Fullscreen (F11)"><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg></button>
+        <button id="site-external" class="icon-button" aria-label="Open in external browser" title="Open in browser"><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg></button>
+        <button id="site-close" class="icon-button" aria-label="Close site browser"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+    </div>
+    <div id="site-stage"></div>
   </dialog>
 
   <template id="movie-card">
@@ -117,6 +146,7 @@
         <span class="poster-fallback" aria-hidden="true"><svg class="icon" aria-hidden="true"><use href="#i-film"/></svg><strong></strong><small></small></span>
         <img loading="lazy" decoding="async" alt="">
         <span class="badge" hidden></span>
+        <span class="quality-badge" hidden></span>
         <span class="poster-play" aria-hidden="true"><svg class="icon"><use href="#i-play"/></svg></span>
         <span class="progress" hidden><span></span></span>
       </span>

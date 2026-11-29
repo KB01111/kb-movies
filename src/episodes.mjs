@@ -1,9 +1,27 @@
 export const imdbId = value => typeof value === 'string' && /^tt\d{7,12}$/.test(value);
+export const providerTitleId = value => typeof value === 'string' && /^src~[a-z0-9-]+~[A-Za-z0-9._-]+$/.test(value);
+export const titleId = value => imdbId(value) || providerTitleId(value);
+
+export function parseProviderTitleId(value) {
+  if (!providerTitleId(value)) return null;
+  const [, provider, externalId] = value.split('~');
+  return { provider, externalId };
+}
 
 export function playbackKey(value) {
-  if (imdbId(value)) return { type: 'movie', id: value };
-  const match = typeof value === 'string' && /^(tt\d{7,12}):(0|[1-9]\d{0,3}):([1-9]\d{0,4})$/.exec(value);
+  if (titleId(value)) return { type: 'movie', id: value };
+  const match = typeof value === 'string' && /^((?:tt\d{7,12}|src~[a-z0-9-]+~[A-Za-z0-9._-]+)):(0|[1-9]\d{0,3}):([1-9]\d{0,4})$/.exec(value);
   return match ? { type: 'series', id: match[1], season: Number(match[2]), episode: Number(match[3]) } : null;
+}
+
+function safeHttpsThumb(raw) {
+  if (typeof raw !== 'string' || !raw.startsWith('https://')) return '';
+  try {
+    const url = new URL(raw);
+    return url.username || url.password ? '' : url.href;
+  } catch {
+    return '';
+  }
 }
 
 export function normalizeEpisodes(id, videos) {
@@ -18,7 +36,7 @@ export function normalizeEpisodes(id, videos) {
     episodes.set(key, {
       key, season, episode, title: video.title || video.name || `Episode ${episode}`,
       description: video.overview ?? video.description ?? '',
-      thumbnail: /^https:\/\/episodes\.metahub\.space\//.test(video.thumbnail ?? '') ? video.thumbnail : '',
+      thumbnail: safeHttpsThumb(video.thumbnail ?? ''),
       aired: Number.isFinite(aired) ? aired : null,
     });
   }

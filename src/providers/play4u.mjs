@@ -1,0 +1,209 @@
+import { BROWSER_UA, fetchJson, fetchText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+
+const ORIGIN = 'https://play4u.org';
+const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
+
+export function unsealPlay4u(raw, sealKey = 'pa4u-stream-seal-v1') {
+  if (typeof raw !== 'string') return '';
+  if (raw.startsWith('https://')) return publicHttpsUrl(raw);
+  if (!raw.startsWith('pa!~')) return '';
+  try {
+    const b64 = raw.slice(4).replace(/-/g, '+').replace(/_/g, '/');
+    const buf = Buffer.from(b64, 'base64');
+    let out = '';
+    for (let i = 0; i < buf.length; i += 1) {
+      out += String.fromCharCode(buf[i] ^ sealKey.charCodeAt(i % sealKey.length));
+    }
+    return publicHttpsUrl(out);
+  } catch {
+    return '';
+  }
+}
+
+function toCatalogItem(raw, fallbackType = 'movie') {
+  if (!raw || !raw.title) return null;
+  const imdb = raw.imdb_id || raw.imdb || (typeof raw.key === 'string' && /^tt\d{7,12}$/.test(raw.key) ? raw.key : null);
+  const externalId = sanitizeExternalId(imdb || raw.key || String(raw.id ?? ''));
+  if (!externalId) return null;
+  const type = raw.type === 'series' || raw.type_slug === 'series' || fallbackType === 'series' ? 'series' : 'movie';
+  const tmdbId = Number(raw.tmdb_id);
+  const poster = publicHttpsUrl(raw.poster || raw.poster_url || (raw.poster_path ? `https://image.tmdb.org/t/p/w500${raw.poster_path}` : ''));
+  const backdrop = publicHttpsUrl(raw.backdrop || raw.cover_url || '');
+  return {
+    provider: 'play4u',
+    externalId,
+    type,
+    title: String(raw.title).trim(),
+    year: String(raw.year || raw.release_date || '').slice(0, 4),
+    poster,
+    backdrop,
+    overview: typeof raw.overview === 'string' ? raw.overview : '',
+    rating: Number(raw.rating || raw.imdb_rating) || null,
+    genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 6) : [],
+    imdbId: imdb && /^tt\d{7,12}$/.test(imdb) ? imdb : null,
+    tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
+    pageUrl: `${ORIGIN}/${type === 'series' ? 'series' : 'watch'}/${encodeURIComponent(imdb || externalId)}`,
+    maxQuality: '1080p',
+    playable: true,
+  };
+}
+
+function extractInlineJson(html, varName) {
+  const marker = `window.${varName}`;
+  const start = html.indexOf(marker);
+  if (start < 0) return null;
+  const eq = html.indexOf('=', start + marker.length);
+  if (eq < 0) return null;
+  const brace = html.indexOf('{', eq);
+  if (brace < 0) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = brace; i < html.length; i += 1) {
+    const ch = html[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        try { return JSON.parse(html.slice(brace, i + 1)); } catch { return null; }
+      }
+    }
+  }
+  return null;
+}
+
+function extractSealKey(html) {
+  return /window\.__PA_SEAL_KEY__\s*=\s*["']([^"']+)["']/.exec(html)?.[1] || 'pa4u-stream-seal-v1';
+}
+
+export const play4uAdapter = {
+  id: 'play4u',
+  name: 'Play4u',
+  domains: ['play4u.org'],
+  primaryUrl: `${ORIGIN}/`,
+  tier: 'custom-dedicated',
+  maxQuality: '1080p',
+  sections: ['popular', 'new'],
+  capabilities: { catalog: true, search: true, series: true, directStream: true },
+
+  async browse({ type = 'movie', page = 1, signal } = {}) {
+    const safePage = Math.max(1, Number(page) || 1);
+    const apiType = type === 'series' ? 'series' : 'movie';
+    const res = await fetchJson(`${ORIGIN}/api/search.php?page=${safePage}&type=${apiType}`, { headers: HEADERS, signal });
+    if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
+    if (!res.ok || !Array.isArray(res.data?.items)) return { items: [], hasMore: false, nextPage: null };
+    const items = res.data.items.map(item => toCatalogItem(item, type)).filter(Boolean);
+    const totalPages = Number(res.data.pages) || 1;
+    const hasMore = safePage < totalPages && items.length > 0;
+    return { items, hasMore, nextPage: hasMore ? safePage + 1 : null };
+  },
+
+  async search({ query = '', type = 'movie', page = 1, signal } = {}) {
+    const q = String(query).trim();
+    if (!q) return this.browse({ type, page, signal });
+    const safePage = Math.max(1, Number(page) || 1);
+    const apiType = type === 'series' ? 'series' : 'movie';
+    const res = await fetchJson(`${ORIGIN}/api/search.php?page=${safePage}&type=${apiType}&q=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
+    if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
+    if (!res.ok || !Array.isArray(res.data?.items)) return { items: [], hasMore: false, nextPage: null };
+    const items = res.data.items.map(item => toCatalogItem(item, type)).filter(Boolean);
+    const totalPages = Number(res.data.pages) || 1;
+    const hasMore = safePage < totalPages;
+    return { items, hasMore, nextPage: hasMore ? safePage + 1 : null };
+  },
+
+  async details({ externalId, type = 'movie', pageUrl, signal } = {}) {
+    const url = publicHttpsUrl(pageUrl) || `${ORIGIN}/${type === 'series' ? 'series' : 'watch'}/${encodeURIComponent(externalId)}`;
+    const res = await fetchText(url, { headers: HEADERS, signal });
+    if (!res.ok) return null;
+    const playData = extractInlineJson(res.text, '__PA_PLAY__');
+    const seriesData = extractInlineJson(res.text, '__PA_SERIES__');
+    const raw = seriesData || playData?.movie || playData?.item || (playData?.title ? { ...playData, id: externalId } : null);
+    if (!raw) return null;
+    const base = toCatalogItem(raw, type);
+    if (!base) return null;
+    if (type === 'series' && Array.isArray(seriesData?.seasons)) {
+      const episodes = [];
+      for (const s of seriesData.seasons) {
+        const sNum = Number(s.season_number ?? s.number ?? s.season);
+        for (const ep of Array.isArray(s.episodes) ? s.episodes : []) {
+          const eNum = Number(ep.episode_number ?? ep.number ?? ep.episode);
+          if (!Number.isInteger(sNum) || !Number.isInteger(eNum)) continue;
+          episodes.push({
+            season: sNum,
+            episode: eNum,
+            title: ep.title || ep.name || `Episode ${eNum}`,
+            overview: ep.overview || '',
+            thumbnail: publicHttpsUrl(ep.still_url || ep.still || ''),
+            released: ep.air_date || null,
+          });
+        }
+      }
+      if (episodes.length) base.episodes = episodes;
+    }
+    return base;
+  },
+
+  async resolve({ title, episode, providerRef, signal } = {}) {
+    let key = /^tt\d{7,12}$/.test(title?.id ?? '') ? title.id
+      : /^tt\d{7,12}$/.test(title?.imdbId ?? '') ? title.imdbId
+      : providerRef?.externalId || '';
+    if (!key && title?.title) {
+      const found = await this.search({ query: title.title, type: episode ? 'series' : 'movie', page: 1, signal });
+      const norm = title.title.toLowerCase().trim();
+      const match = found.items.find(item =>
+        item.title.toLowerCase().trim() === norm && (!title.year || !item.year || item.year === String(title.year))
+      ) || found.items[0];
+      if (match) key = match.imdbId || match.externalId;
+    }
+    if (!key) return [];
+
+    const pageUrl = episode
+      ? `${ORIGIN}/series/${encodeURIComponent(key)}?s=${episode.season}&e=${episode.episode}`
+      : `${ORIGIN}/watch/${encodeURIComponent(key)}`;
+    const res = await fetchText(pageUrl, { headers: HEADERS, timeoutMs: 6500, signal });
+    if (!res.ok) return [];
+    const sealKey = extractSealKey(res.text);
+    const playData = extractInlineJson(res.text, '__PA_PLAY__');
+    if (!playData?.ok || !Array.isArray(playData.streams)) return [];
+
+    const streams = await Promise.all(playData.streams.slice(0, 4).map(async stream => {
+      const hlsUrl = unsealPlay4u(stream?.m3u8_url, sealKey);
+      if (!hlsUrl) return null;
+      const probe = await probeHlsMaster(hlsUrl, { headers: HEADERS, timeoutMs: 5500, signal });
+      if (!probe.valid) return null;
+      const subtitles = (Array.isArray(stream.subtitles) ? stream.subtitles : []).flatMap(sub => {
+        const subUrl = unsealPlay4u(sub?.url || sub?.src, sealKey);
+        if (!subUrl) return [];
+        return [{
+          url: subUrl,
+          label: sub.label || sub.language || 'Subtitles',
+          language: sub.lang || sub.language || '',
+          format: /\.srt(?:$|\?)/i.test(subUrl) ? 'srt' : 'vtt',
+        }];
+      });
+      return {
+        url: hlsUrl,
+        type: 'hls',
+        source: stream.label ? `Play4u (${stream.label})` : 'Play4u',
+        providerId: 'play4u',
+        domain: 'play4u.org',
+        tier: 'custom-dedicated',
+        height: probe.height || 1080,
+        qualityLabel: probe.qualityLabel,
+        codec: probe.codec,
+        audioLanguages: probe.audioLanguages,
+        headers: { ...HEADERS, 'User-Agent': BROWSER_UA },
+        subtitles,
+      };
+    }));
+    return streams.filter(Boolean);
+  },
+};

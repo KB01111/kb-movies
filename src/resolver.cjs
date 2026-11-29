@@ -1,4 +1,5 @@
 const http = require('node:http');
+const { createHmac, timingSafeEqual } = require('node:crypto');
 const express = require('express');
 const { HlsRelay } = require('fmhy-webstream/src/addon/stremio-adapter/hls-relay');
 const { HlsRelayController } = require('fmhy-webstream/src/controller/HlsRelayController');
@@ -8,9 +9,33 @@ const { ExtractionResolver } = require('fmhy-webstream/src/engine/resolver');
 const { TransportDirector } = require('fmhy-webstream/src/engine/transport');
 const { extractorRegistry } = require('fmhy-webstream/src/extractors/registry.generated');
 const { families, adaptersFor, createAdapterChecks } = require('./source-adapters.cjs');
+const { resolveDirectStreams } = require('./providers/registry.mjs');
+const { BROWSER_UA, fetchSafeBytes, publicHttpsUrl, qualityLabelFor } = require('./providers/http.mjs');
+
+function srtToVtt(text) {
+  if (/^\s*WEBVTT/i.test(text)) return text;
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const converted = normalized.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2 --> $3.$4');
+  return `WEBVTT\n\n${converted}`;
+}
 
 async function createResolver() {
   const relay = new HlsRelay();
+  const subKey = createHmac('sha256', `${Date.now()}:${Math.random()}`).update('kb-sub').digest();
+  const subTargets = new Map();
+  let subSeq = 0;
+
+  function createSubUrl(base, targetUrl, headers = {}) {
+    const id = `${++subSeq}`;
+    const sig = createHmac('sha256', subKey).update(id).digest('hex').slice(0, 24);
+    subTargets.set(id, { url: targetUrl, headers });
+    if (subTargets.size > 400) {
+      const oldest = subTargets.keys().next().value;
+      subTargets.delete(oldest);
+    }
+    return `${base}/sub-vtt/${id}/${sig}.vtt`;
+  }
+
   const transport = new TransportDirector({ perHostConcurrency: 2 });
   const extraction = new ExtractionResolver(new RegistryExtractorLookup(new MatcherRegistry(extractorRegistry)), transport);
 
@@ -26,6 +51,31 @@ async function createResolver() {
     }
     return next();
   });
+
+  router.get('/sub-vtt/:id/:sig.vtt', async (req, res) => {
+    const id = String(req.params.id || '');
+    const sig = String(req.params.sig || '');
+    const expected = createHmac('sha256', subKey).update(id).digest('hex').slice(0, 24);
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) return res.sendStatus(403);
+    const target = subTargets.get(id);
+    if (!target || !publicHttpsUrl(target.url)) return res.sendStatus(404);
+    try {
+      const upstream = await fetchSafeBytes(target.url, {
+        headers: { 'User-Agent': BROWSER_UA, ...(target.headers || {}) },
+        timeoutMs: 7000,
+        maxBytes: 2 * 1024 * 1024,
+      });
+      if (!upstream.ok || !upstream.bytes) return res.sendStatus(502);
+      const raw = new TextDecoder().decode(upstream.bytes);
+      res.set('Content-Type', 'text/vtt; charset=utf-8');
+      return res.send(srtToVtt(raw));
+    } catch {
+      return res.sendStatus(502);
+    }
+  });
+
   router.use(new HlsRelayController(relay).router);
   router.use((_error, _req, res, _next) => {
     if (!res.headersSent) res.sendStatus(502);
@@ -40,50 +90,108 @@ async function createResolver() {
   base = `http://127.0.0.1:${server.address().port}`;
   server.unref();
 
+  function relayDirectStream(stream) {
+    const mergedHeaders = { 'User-Agent': BROWSER_UA, ...(stream.headers || {}) };
+    const relayUrl = relay.createUrl(base, {
+      url: stream.url instanceof URL ? stream.url : new URL(stream.url),
+      headers: mergedHeaders,
+      resource: stream.type === 'hls' ? { kind: 'playlist' } : { kind: 'file' },
+    }).href;
+    const subtitles = (Array.isArray(stream.subtitles) ? stream.subtitles : []).flatMap(track => {
+      const rawUrl = track.url instanceof URL ? track.url.href : String(track.url || '');
+      const safe = publicHttpsUrl(rawUrl);
+      if (!safe) return [];
+      const isVtt = /\.vtt(?:$|\?)/i.test(safe) && track.format !== 'srt';
+      const subUrl = isVtt
+        ? relay.createUrl(base, { url: new URL(safe), headers: mergedHeaders, resource: { kind: 'file' } }).href
+        : createSubUrl(base, safe, mergedHeaders);
+      return [{
+        url: subUrl,
+        label: track.label || track.language || 'Subtitles',
+        language: track.language || '',
+      }];
+    });
+    const height = Number(stream.height) || 0;
+    return {
+      url: relayUrl,
+      type: stream.type === 'hls' ? 'hls' : 'file',
+      source: stream.source,
+      providerId: stream.providerId || '',
+      domain: stream.domain,
+      tier: stream.tier || 'generic',
+      height,
+      qualityLabel: stream.qualityLabel || qualityLabelFor(height),
+      codec: stream.codec || '',
+      audioLanguages: Array.isArray(stream.audioLanguages) ? stream.audioLanguages : [],
+      subtitles,
+    };
+  }
+
   return {
     base,
     inspect: createAdapterChecks(),
     compatible: (sites, probes) => adaptersFor(sites, probes).compatible,
-    async find({ title, episode, episodes }, sites, probes) {
-      if (!title.tmdbId) return [];
-      const { records, health } = adaptersFor(sites, probes);
-      // Each request uses the latest directory snapshot. Fresh stream validation still
-      // runs for both known adapters and newly recognized providers.
-      const engine = new RuntimeStreamEngine(
-        { resolve: async request => request },
-        { runtimeEligible: () => [...records.values()], health: () => health },
-        families, extraction, transport,
-      );
-      const result = await engine.findStreams({
-        type: episode ? 'episode' : 'movie', tmdbId: title.tmdbId, imdbId: title.id,
-        canonicalId: `tmdb:${title.tmdbId}`, title: title.title, year: Number(title.year) || undefined,
-        ...(episode && {
-          season: episode.season, episode: episode.episode,
-          episodes: episodes.map(({ season, episode, title }) => ({ season, episode, title })),
-        }),
-      }, {
-        deadlineMs: 22_000,
-        sourceConcurrency: 6,
-      });
-      return result.streams.flatMap(stream => {
-        if (!['hls', 'http'].includes(stream.protocol) || stream.validation === 'unverified') return [];
-        const source = records.get(stream.sourceId);
-        if (!source) return [];
-        const url = relay.createUrl(base, {
-          url: stream.url,
-          headers: stream.headers,
-          resource: stream.protocol === 'hls' ? { kind: 'playlist' } : { kind: 'file' },
-        }).href;
-        return [{
-          url, type: stream.protocol === 'hls' ? 'hls' : 'file',
-          source: source.fmhy.name, domain: source.canonicalDomain,
-          height: stream.resolution?.height || 0,
-          subtitles: (stream.subtitles ?? []).filter(track => /\.vtt$/i.test(track.url.pathname)).map(track => ({
-            url: relay.createUrl(base, { url: track.url, headers: stream.headers, resource: { kind: 'file' } }).href,
-            label: track.label || track.language || 'Subtitles', language: track.language || '',
-          })),
-        }];
-      });
+    async find({ title, episode, episodes, providerRefs }, sites, probes) {
+      const refs = providerRefs || title?.providers || [];
+
+      // Stage 1: Fast custom direct adapters (cno.to, play4u.org, etc.) — works with OR without tmdbId!
+      const customTask = resolveDirectStreams({
+        title, episode, episodes, providerRefs: refs, signal: AbortSignal.timeout(9000),
+      }).catch(() => []);
+
+      // Stage 2: Broad fmhy-webstream direct adapters (runs in parallel when tmdbId is present)
+      const webstreamTask = title?.tmdbId ? (async () => {
+        const { records, health } = adaptersFor(sites, probes);
+        if (!records.size) return [];
+        const engine = new RuntimeStreamEngine(
+          { resolve: async request => request },
+          { runtimeEligible: () => [...records.values()], health: () => health },
+          families, extraction, transport,
+        );
+        const validImdb = /^tt\d{7,12}$/.test(title.id ?? '') ? title.id
+          : /^tt\d{7,12}$/.test(title.imdbId ?? '') ? title.imdbId : undefined;
+        const result = await engine.findStreams({
+          type: episode ? 'episode' : 'movie', tmdbId: title.tmdbId, ...(validImdb ? { imdbId: validImdb } : {}),
+          canonicalId: `tmdb:${title.tmdbId}`, title: title.title, year: Number(title.year) || undefined,
+          ...(episode && {
+            season: episode.season, episode: episode.episode,
+            episodes: (episodes || []).map(({ season, episode, title }) => ({ season, episode, title })),
+          }),
+        }, {
+          deadlineMs: 18_000,
+          sourceConcurrency: 6,
+        });
+        return result.streams.flatMap(stream => {
+          if (!['hls', 'http'].includes(stream.protocol) || stream.validation === 'unverified') return [];
+          const source = records.get(stream.sourceId);
+          if (!source) return [];
+          const height = stream.resolution?.height || 0;
+          return [relayDirectStream({
+            url: stream.url,
+            type: stream.protocol === 'hls' ? 'hls' : 'file',
+            source: source.fmhy.name,
+            domain: source.canonicalDomain,
+            tier: height >= 2160 ? 'custom-4k' : 'generic',
+            height,
+            headers: stream.headers,
+            subtitles: (stream.subtitles ?? []).map(t => ({
+              url: t.url, label: t.label, language: t.language,
+              format: /\.srt(?:$|\?)/i.test(t.url?.pathname || '') ? 'srt' : 'vtt',
+            })),
+          })];
+        });
+      })().catch(() => []) : Promise.resolve([]);
+
+      const [customResults, webstreamResults] = await Promise.all([customTask, webstreamTask]);
+      const customMapped = [];
+      for (const item of customResults) {
+        if (item.type === 'embed') {
+          customMapped.push(item);
+        } else if (item.type === 'hls' || item.type === 'file') {
+          try { customMapped.push(relayDirectStream(item)); } catch { /* skip malformed url */ }
+        }
+      }
+      return [...customMapped, ...webstreamResults];
     },
     close: () => server.close(),
   };

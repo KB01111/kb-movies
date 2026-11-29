@@ -21,6 +21,7 @@ const { SixtySevenMoviesFamily } = require('fmhy-webstream/src/extractors/source
 const { SoaperFamily } = require('fmhy-webstream/src/extractors/sources/soaper-family');
 const { TmdbEmbedCatalogFamily } = require('fmhy-webstream/src/extractors/sources/tmdb-embed-catalog-family');
 const { nextAdapterChecks, playbackRecords } = require('./selection.mjs');
+const { CUSTOM_DOMAINS } = require('./providers/registry.mjs');
 
 const families = new Map([
   new AnicineFamily(), new ArrowTvFamily(), new AtlanticFamily(), new BingeBangFamily(),
@@ -31,6 +32,20 @@ const families = new Map([
 ].map(family => [family.id, family]));
 const seeds = new Map(deploymentSourceRegistry.records.filter(record => families.has(record.family?.id))
   .map(record => [record.canonicalDomain, record]));
+// Seed live-verified 4K FMHY domains backed by existing families so they work immediately.
+for (const [domain, familyId, name, section] of [
+  ['bingebang.sx', 'bingebang', 'BingeBang', 'Stream Aggregators'],
+  ['www.movy.sx', 'movy', 'Movy', 'Stream Aggregators'],
+]) {
+  if (!seeds.has(domain) && families.has(familyId)) {
+    const stamp = new Date();
+    seeds.set(domain, {
+      id: `${familyId}:${domain}`, canonicalDomain: domain, aliases: [],
+      family: { id: familyId }, status: 'supported',
+      fmhy: { name, section, tags: ['4K'], firstSeenAt: stamp, lastSeenAt: stamp },
+    });
+  }
+}
 const seedHealth = new Map(deploymentSourceRegistry.health.map(entry => [entry.sourceId, entry]));
 
 function toRecord(site, family, checked) {
@@ -43,6 +58,11 @@ function toRecord(site, family, checked) {
 
 function adaptersFor(sites, probes) {
   const { entries, compatible } = playbackRecords(sites, seeds, probes, families);
+  for (const site of sites) {
+    if (site.url?.startsWith('https:') && CUSTOM_DOMAINS.has(site.domain.toLowerCase())) {
+      compatible.add(site.domain);
+    }
+  }
   const records = new Map();
   const health = new Map();
   for (const { site, seed, family, checked } of entries) {

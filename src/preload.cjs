@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('movies', {
   browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
+  browseCatalog: opts => ipcRenderer.invoke('browse:catalog', opts),
+  providers: () => ipcRenderer.invoke('providers:list'),
   seriesDetails: id => ipcRenderer.invoke('series:details', id),
   library: () => ipcRenderer.invoke('library'),
   save: (id, enabled) => ipcRenderer.invoke('library:save', id, enabled),
@@ -11,7 +13,18 @@ contextBridge.exposeInMainWorld('movies', {
   find: id => ipcRenderer.invoke('play:find', id),
   select: (id, index) => ipcRenderer.invoke('play:select', id, index),
   bounds: (id, bounds) => ipcRenderer.invoke('play:bounds', id, bounds),
+  setFullscreen: enabled => ipcRenderer.invoke('play:fullscreen', enabled),
   progress: (id, seconds, duration) => ipcRenderer.invoke('play:progress', id, seconds, duration),
   close: () => ipcRenderer.invoke('play:close'),
   onStatus: callback => ipcRenderer.on('player:status', (_event, status) => callback(status)),
+  onFullscreen: callback => ipcRenderer.on('player:fullscreen', (_event, state) => callback(state)),
+  openSite: (url, title) => ipcRenderer.invoke('site:open', url, title),
+  siteNavigate: url => ipcRenderer.invoke('site:navigate', url),
+  siteBack: () => ipcRenderer.invoke('site:back'),
+  siteForward: () => ipcRenderer.invoke('site:forward'),
+  siteReload: () => ipcRenderer.invoke('site:reload'),
+  siteBounds: bounds => ipcRenderer.invoke('site:bounds', bounds),
+  siteFullscreen: enabled => ipcRenderer.invoke('site:fullscreen', enabled),
+  siteClose: () => ipcRenderer.invoke('site:close'),
+  onSiteState: callback => ipcRenderer.on('site:state', (_event, state) => callback(state)),
 });

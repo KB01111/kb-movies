@@ -26,7 +26,7 @@ await Promise.all([
     write: false,
   }).then(result => Promise.all(result.outputFiles.map(file => writeAsset(file.path, file.contents)))),
   readFile('node_modules/fmhy-webstream/LICENSE.txt').then(data => writeAsset('app-build/FMHY-WebStream-LICENSE.txt', data)),
-  readFile('node_modules/hls.js/dist/hls.light.min.js').then(data => writeAsset('app-build/hls.js', data)),
+  readFile('node_modules/hls.js/dist/hls.min.js').then(data => writeAsset('app-build/hls.js', data)),
   access('app-build/filters.bin').catch(async () => {
     const filters = await FiltersEngine.fromPrebuiltAdsAndTracking((url, options) =>
       fetch(url, { ...options, signal: AbortSignal.timeout(20_000) }));
