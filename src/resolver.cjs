@@ -10,14 +10,7 @@ const { TransportDirector } = require('fmhy-webstream/src/engine/transport');
 const { extractorRegistry } = require('fmhy-webstream/src/extractors/registry.generated');
 const { families, adaptersFor, createAdapterChecks } = require('./source-adapters.cjs');
 const { resolveDirectStreams } = require('./providers/registry.mjs');
-const { BROWSER_UA, fetchSafeBytes, publicHttpsUrl, qualityLabelFor } = require('./providers/http.mjs');
-
-function srtToVtt(text) {
-  if (/^\s*WEBVTT/i.test(text)) return text;
-  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const converted = normalized.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2 --> $3.$4');
-  return `WEBVTT\n\n${converted}`;
-}
+const { BROWSER_UA, fetchSafeBytes, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
 
 async function createResolver() {
   const relay = new HlsRelay();
@@ -66,6 +59,7 @@ async function createResolver() {
         headers: { 'User-Agent': BROWSER_UA, ...(target.headers || {}) },
         timeoutMs: 7000,
         maxBytes: 2 * 1024 * 1024,
+        checkDns: true,
       });
       if (!upstream.ok || !upstream.bytes) return res.sendStatus(502);
       const raw = new TextDecoder().decode(upstream.bytes);
@@ -131,16 +125,21 @@ async function createResolver() {
     base,
     inspect: createAdapterChecks(),
     compatible: (sites, probes) => adaptersFor(sites, probes).compatible,
-    async find({ title, episode, episodes, providerRefs }, sites, probes) {
+    async find({ title, episode, episodes, providerRefs }, sites, probes, { signal, onMore } = {}) {
       const refs = providerRefs || title?.providers || [];
+      const customTimeout = AbortSignal.timeout(9000);
+      const customSignal = signal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, customTimeout])
+        : (signal || customTimeout);
 
       // Stage 1: Fast custom direct adapters (cno.to, play4u.org, etc.) — works with OR without tmdbId!
       const customTask = resolveDirectStreams({
-        title, episode, episodes, providerRefs: refs, signal: AbortSignal.timeout(9000),
+        title, episode, episodes, providerRefs: refs, signal: customSignal,
       }).catch(() => []);
 
       // Stage 2: Broad fmhy-webstream direct adapters (runs in parallel when tmdbId is present)
       const webstreamTask = title?.tmdbId ? (async () => {
+        if (signal?.aborted) return [];
         const { records, health } = adaptersFor(sites, probes);
         if (!records.size) return [];
         const engine = new RuntimeStreamEngine(
@@ -160,7 +159,9 @@ async function createResolver() {
         }, {
           deadlineMs: 18_000,
           sourceConcurrency: 6,
+          ...(signal ? { signal } : {}),
         });
+        if (signal?.aborted) return [];
         return result.streams.flatMap(stream => {
           if (!['hls', 'http'].includes(stream.protocol) || stream.validation === 'unverified') return [];
           const source = records.get(stream.sourceId);
@@ -182,7 +183,8 @@ async function createResolver() {
         });
       })().catch(() => []) : Promise.resolve([]);
 
-      const [customResults, webstreamResults] = await Promise.all([customTask, webstreamTask]);
+      const customResults = await customTask;
+      if (signal?.aborted) return [];
       const customMapped = [];
       for (const item of customResults) {
         if (item.type === 'embed') {
@@ -191,10 +193,23 @@ async function createResolver() {
           try { customMapped.push(relayDirectStream(item)); } catch { /* skip malformed url */ }
         }
       }
+
+      const hasFastDirect = customMapped.some(item => item.type === 'hls' || item.type === 'file');
+      if (hasFastDirect && typeof onMore === 'function') {
+        void webstreamTask.then(extra => {
+          if (!signal?.aborted && Array.isArray(extra) && extra.length) {
+            onMore(extra);
+          }
+        }).catch(() => {});
+        return customMapped;
+      }
+
+      const webstreamResults = await webstreamTask;
+      if (signal?.aborted) return [];
       return [...customMapped, ...webstreamResults];
     },
     close: () => server.close(),
   };
 }
 
-module.exports = { createResolver };
+module.exports = { createResolver, srtToVtt };

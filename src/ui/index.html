@@ -58,9 +58,22 @@
         <button data-page="saved"><svg class="icon" aria-hidden="true"><use href="#i-saved"/></svg><span>Watchlist</span></button>
         <button data-page="sources"><svg class="icon" aria-hidden="true"><use href="#i-sources"/></svg><span>Sources</span></button>
       </nav>
-      <div class="sidebar-footer"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> Ad blocking enabled</div>
+      <div class="sidebar-footer">
+        <div class="sidebar-shield"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> Ad blocking enabled</div>
+        <div class="sidebar-version">
+          <span id="app-version"></span>
+          <button id="check-updates" type="button" class="version-action" title="Check for updates">Check updates</button>
+        </div>
+      </div>
     </aside>
     <main id="main">
+      <div id="update-banner" class="update-banner" role="status" hidden>
+        <span id="update-banner-text"></span>
+        <div class="update-banner-actions">
+          <button id="update-install" type="button" class="primary" hidden>Restart &amp; update</button>
+          <button id="update-dismiss" type="button" class="icon-button" aria-label="Dismiss update notice"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
       <div id="content" class="content" aria-busy="true"></div>
     </main>
   </div>
@@ -84,6 +97,7 @@
         <div class="actions">
           <button id="details-play" class="primary"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Play movie</span></button>
           <button id="details-save" class="control" aria-pressed="false">Watchlist</button>
+          <button id="details-watched" class="control" aria-pressed="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Mark watched</span></button>
           <button id="details-watch-site" class="control" hidden><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span>Open on site</span></button>
         </div>
         <section id="episodes" hidden aria-labelledby="episodes-heading">
@@ -108,12 +122,21 @@
     </div>
     <div id="screen">
       <video id="video" controls playsinline crossorigin="anonymous" hidden></video>
+      <div id="player-osd" class="player-osd" aria-hidden="true"></div>
       <div id="player-message" role="status"></div>
     </div>
     <div class="player-controls">
       <label>Source <select id="source-select" disabled></select></label>
       <label>Quality <select id="quality-select" disabled><option value="-1">Auto</option></select></label>
+      <label id="subtitle-label" hidden>Subtitles <select id="subtitle-select"><option value="-1">Off</option></select></label>
       <label id="audio-label" hidden>Audio <select id="audio-select"></select></label>
+      <label id="speed-label" hidden>Speed <select id="speed-select">
+        <option value="0.75">0.75×</option>
+        <option value="1" selected>1×</option>
+        <option value="1.25">1.25×</option>
+        <option value="1.5">1.5×</option>
+        <option value="2">2×</option>
+      </select></label>
       <label id="autoplay-next-label" class="toggle" hidden><input id="autoplay-next" type="checkbox"> Autoplay next</label>
       <span id="blocked">Ad blocking enabled</span>
     </div>

@@ -1,12 +1,21 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+function subscribe(channel, callback) {
+  const listener = (_event, payload) => callback(payload);
+  ipcRenderer.on(channel, listener);
+  return () => ipcRenderer.removeListener(channel, listener);
+}
+
 contextBridge.exposeInMainWorld('movies', {
   browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
   browseCatalog: opts => ipcRenderer.invoke('browse:catalog', opts),
   providers: () => ipcRenderer.invoke('providers:list'),
+  movieDetails: id => ipcRenderer.invoke('movie:details', id),
   seriesDetails: id => ipcRenderer.invoke('series:details', id),
   library: () => ipcRenderer.invoke('library'),
   save: (id, enabled) => ipcRenderer.invoke('library:save', id, enabled),
+  clearProgress: id => ipcRenderer.invoke('library:clear-progress', id),
+  markWatched: (key, watched) => ipcRenderer.invoke('library:mark-watched', key, watched),
   sources: force => ipcRenderer.invoke('sources', force),
   sourceDirectory: () => ipcRenderer.invoke('sources:website'),
   openSource: url => ipcRenderer.invoke('sources:open', url),
@@ -16,8 +25,9 @@ contextBridge.exposeInMainWorld('movies', {
   setFullscreen: enabled => ipcRenderer.invoke('play:fullscreen', enabled),
   progress: (id, seconds, duration) => ipcRenderer.invoke('play:progress', id, seconds, duration),
   close: () => ipcRenderer.invoke('play:close'),
-  onStatus: callback => ipcRenderer.on('player:status', (_event, status) => callback(status)),
-  onFullscreen: callback => ipcRenderer.on('player:fullscreen', (_event, state) => callback(state)),
+  onStatus: callback => subscribe('player:status', callback),
+  onSources: callback => subscribe('player:sources', callback),
+  onFullscreen: callback => subscribe('player:fullscreen', callback),
   openSite: (url, title) => ipcRenderer.invoke('site:open', url, title),
   siteNavigate: url => ipcRenderer.invoke('site:navigate', url),
   siteBack: () => ipcRenderer.invoke('site:back'),
@@ -26,5 +36,9 @@ contextBridge.exposeInMainWorld('movies', {
   siteBounds: bounds => ipcRenderer.invoke('site:bounds', bounds),
   siteFullscreen: enabled => ipcRenderer.invoke('site:fullscreen', enabled),
   siteClose: () => ipcRenderer.invoke('site:close'),
-  onSiteState: callback => ipcRenderer.on('site:state', (_event, state) => callback(state)),
+  onSiteState: callback => subscribe('site:state', callback),
+  appInfo: () => ipcRenderer.invoke('app:info'),
+  checkUpdates: () => ipcRenderer.invoke('update:check'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  onUpdateState: callback => subscribe('update:status', callback),
 });
