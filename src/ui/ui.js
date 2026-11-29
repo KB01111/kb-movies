@@ -9,13 +9,22 @@ const video = $('video');
 const screen = $('screen');
 const sources = $('source-select');
 const qualities = $('quality-select');
+const audioSelect = $('audio-select');
+const audioLabel = $('audio-label');
+const siteDialog = $('site-browser');
+const siteStage = $('site-stage');
 const METAHUB = 'https://images.metahub.space';
 const IMDB = /^tt\d{7,12}$/;
+const DIRECT_IMG_HOSTS = new Set(['images.metahub.space', 'live.metahub.space', 'episodes.metahub.space', 'image.tmdb.org']);
+
 let page = 'popular';
 let viewRevision = 0;
 let query = '';
+let activeSource = 'all';
+let availableProviders = [];
 let searchDelay;
 let sourceQuery = '';
+let sourceFilterChip = 'all';
 let selected;
 let selectedEpisode;
 let episodeDetails;
@@ -24,6 +33,8 @@ let playback;
 let hls;
 let deadline;
 let lastProgress = 0;
+let mainFullscreen = false;
+let siteState = { open: false, url: '', title: '', loading: false, canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false };
 
 function element(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -50,10 +61,30 @@ function button(text, action, className = 'control', iconName = '') {
   return node;
 }
 
+function imgUrl(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return '';
+    if (DIRECT_IMG_HOSTS.has(parsed.hostname)) return parsed.href;
+    return `kb-app://library/img?u=${encodeURIComponent(parsed.href)}`;
+  } catch {
+    return '';
+  }
+}
+
+function formatQuality(height, fallback = 'Adaptive') {
+  const h = Number(height) || 0;
+  if (h >= 2160) return `4K (${h}p)`;
+  if (h >= 1440) return `2K (${h}p)`;
+  if (h > 0) return `${h}p`;
+  return fallback;
+}
+
 // Loads the first image that succeeds. Cinemeta artwork is served from images.metahub.space,
-// which redirects many titles to live.metahub.space, so each list falls back by IMDb ID.
+// and provider-hosted posters are routed safely through the local image proxy.
 function artwork(node, urls) {
-  const list = [...new Set(urls.filter(Boolean))];
+  const list = [...new Set(urls.map(imgUrl).filter(Boolean))];
   let index = 0;
   node.classList.remove('loaded');
   node.onload = () => node.classList.add('loaded');
@@ -76,12 +107,12 @@ const posterUrls = movie => [sized(movie.poster), metahub('poster', movie), movi
 const backdropUrls = movie => [movie.backdrop, metahub('background', movie), metahub('background', movie, 'large'), ...posterUrls(movie)];
 
 function movieMeta(movie) {
-  return [movie.year, movie.type === 'series' ? 'Series' : '', movie.runtime, ...movie.genres.slice(0, 2),
+  return [movie.year, movie.type === 'series' ? 'Series' : '', movie.runtime, movie.maxQuality, ...(movie.genres || []).slice(0, 2),
     movie.rating ? `★ ${movie.rating.toFixed(1)}` : ''].filter(Boolean).join(' · ');
 }
 
 function metaRow(node, movie, genres = true) {
-  const parts = [movie.year, movie.type === 'series' ? 'Series' : '', movie.runtime, ...(genres ? movie.genres.slice(0, 2) : [])].filter(Boolean);
+  const parts = [movie.year, movie.type === 'series' ? 'Series' : '', movie.runtime, ...(genres ? (movie.genres || []).slice(0, 2) : [])].filter(Boolean);
   node.replaceChildren();
   if (movie.rating) {
     const rating = element('span', '', 'rating');
@@ -125,6 +156,30 @@ function skeleton(withHero) {
   return fragment;
 }
 
+function providerBar(onSelect) {
+  const bar = element('div', '', 'provider-bar');
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', 'Catalog source');
+  const options = [
+    { id: 'all', name: 'All catalogs', tag: '' },
+    { id: 'cinemeta', name: 'Cinemeta', tag: '' },
+    ...availableProviders.map(p => ({ id: p.id, name: p.name, tag: p.maxQuality || '' })),
+  ];
+  for (const opt of options) {
+    const pill = element('button', '', 'provider-pill');
+    pill.append(document.createTextNode(opt.name));
+    if (opt.tag) pill.append(element('span', opt.tag, 'pill-tag'));
+    pill.setAttribute('aria-pressed', String(activeSource === opt.id));
+    pill.addEventListener('click', () => {
+      if (activeSource === opt.id) return;
+      activeSource = opt.id;
+      onSelect(opt.id);
+    });
+    bar.append(pill);
+  }
+  return bar;
+}
+
 function hero(items, type) {
   const root = element('section', '', 'hero');
   root.setAttribute('aria-roledescription', 'carousel');
@@ -149,7 +204,8 @@ function hero(items, type) {
       title.hidden = true;
     };
     logo.onerror = () => { logo.remove(); };
-    logo.src = movie.logo || metahub('logo', movie);
+    const logoUrl = imgUrl(movie.logo || metahub('logo', movie));
+    if (logoUrl) logo.src = logoUrl;
     const meta = element('p', '', 'meta');
     metaRow(meta, movie);
     const actions = element('div', '', 'actions');
@@ -189,7 +245,7 @@ function hero(items, type) {
     if (slides.length < 2) return;
     timer = setInterval(() => {
       if (!root.isConnected) { clearInterval(timer); return; }
-      if (!root.matches(':hover, :focus-within') && !document.hidden && !player.open && !details.open) show(current + 1);
+      if (!root.matches(':hover, :focus-within') && !document.hidden && !player.open && !details.open && !siteDialog.open) show(current + 1);
     }, 8000);
   }
   root.append(...slides);
@@ -208,13 +264,20 @@ function appendCards(container, movies) {
     card.querySelector('.poster-fallback strong').textContent = movie.title;
     card.querySelector('.poster-fallback small').textContent = movie.year ?? '';
     card.querySelector('.movie-title').textContent = movie.title;
+    const providerHint = movie.providers?.length ? movie.providers[0].name : '';
     card.querySelector('.movie-meta').textContent = [
-      movie.year, movie.resumeEpisode ? episodeNumber(movie.resumeEpisode) : movie.type === 'series' ? 'Series' : movie.genres[0],
+      movie.year,
+      movie.resumeEpisode ? episodeNumber(movie.resumeEpisode) : movie.type === 'series' ? 'Series' : (movie.genres?.[0] || providerHint),
     ].filter(Boolean).join(' · ');
     if (movie.rating) {
       const badge = card.querySelector('.badge');
       badge.hidden = false;
       badge.append(icon('star'), document.createTextNode(movie.rating.toFixed(1)));
+    }
+    if (movie.maxQuality === '4K' || movie.maxQuality === '2160p') {
+      const qBadge = card.querySelector('.quality-badge');
+      qBadge.hidden = false;
+      qBadge.textContent = '4K';
     }
     card.title = movie.title;
     card.setAttribute('aria-label', `${movie.title}${movie.year ? `, ${movie.year}` : ''}`);
@@ -227,23 +290,112 @@ function appendCards(container, movies) {
   }
 }
 
+function syncSiteBounds() {
+  if (!siteDialog.open || siteState.fullscreen) return Promise.resolve();
+  const rect = siteStage.getBoundingClientRect();
+  return api.siteBounds({ x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
+}
+
+function updateSiteChrome() {
+  $('site-title').textContent = siteState.title || 'Streaming site';
+  $('site-url').textContent = siteState.url || '';
+  $('site-back').disabled = !siteState.canGoBack;
+  $('site-forward').disabled = !siteState.canGoForward;
+  $('site-blocked').querySelector('span').textContent = siteState.blocked ? `${siteState.blocked} blocked` : 'Ad block on';
+  const fsUse = $('site-fullscreen').querySelector('use');
+  if (fsUse) fsUse.setAttribute('href', siteState.fullscreen ? '#i-compress' : '#i-expand');
+  document.documentElement.classList.toggle('player-fullscreen', Boolean(mainFullscreen || siteState.fullscreen));
+}
+
+async function openInAppSite(url, title = '') {
+  if (details.open) details.close();
+  if (player.open) player.close();
+  let fallbackTitle = title;
+  try {
+    if (!fallbackTitle) fallbackTitle = new URL(url).hostname;
+    siteState = { ...siteState, open: true, url, title: fallbackTitle, blocked: 0, fullscreen: false };
+    updateSiteChrome();
+    if (!siteDialog.open) siteDialog.showModal();
+    await api.openSite(url, fallbackTitle);
+    await syncSiteBounds();
+  } catch {
+    void api.openSource(url).catch(() => {});
+    if (siteDialog.open) siteDialog.close();
+  }
+}
+
 function showDirectory(directory) {
   const rows = directory.items;
-  const modes = { direct: 'Direct adapter', embed: 'Embedded player', pending: 'Check pending', listed: 'Directory listing' };
+  const modes = { direct: 'Direct adapter', embed: 'Embedded player', pending: 'Check pending', listed: 'In-app browser' };
   const count = new Set(rows.map(site => site.listing ?? site.domain)).size;
   const supported = new Set(rows.filter(site => ['direct', 'embed'].includes(site.mode)).map(site => site.domain)).size;
   const controls = element('div', '', 'actions');
   controls.style.marginTop = '0';
   controls.append(button('Refresh', () => showPage('sources', '', true), 'control', 'refresh'),
     button('FMHY directory', () => api.sourceDirectory(), 'control', 'external'));
+
+  // Featured Custom Direct Adapters + Nepu in-app shortcut
+  const adapterSection = element('section');
+  adapterSection.append(heading('Direct Custom Adapters & Dedicated Sites', null, 'h2'));
+  const adapterGrid = element('div', '', 'adapter-grid');
+  for (const prov of availableProviders) {
+    const card = element('article', '', 'adapter-card');
+    const head = element('div', '', 'adapter-card-head');
+    head.append(element('strong', prov.name));
+    if (prov.maxQuality) head.append(element('span', prov.maxQuality, 'chip accent'));
+    const desc = element('p', prov.capabilities.directStream
+      ? 'Full in-app catalog, search & direct adaptive HLS streaming.'
+      : 'Full in-app catalog & search with direct/in-app playback.');
+    const cardActions = element('div', '', 'adapter-card-actions');
+    cardActions.append(
+      button('Browse catalog', () => {
+        activeSource = prov.id;
+        void showPage('popular');
+      }, 'primary', 'discover'),
+      button('Open in app', () => openInAppSite(prov.primaryUrl, prov.name), 'control', 'globe'),
+    );
+    card.append(head, desc, cardActions);
+    adapterGrid.append(card);
+  }
+  // Dedicated quick-launch card for Nepu (Cloudflare-protected -> opens cleanly in visible ad-blocked in-app view)
+  const nepuCard = element('article', '', 'adapter-card');
+  const nepuHead = element('div', '', 'adapter-card-head');
+  nepuHead.append(element('strong', 'NEPU'), element('span', '4K · In-App', 'chip good'));
+  const nepuDesc = element('p', 'Dedicated 4K site protected by Cloudflare — browse and watch directly in our ad-blocked in-app view with fullscreen.');
+  const nepuActions = element('div', '', 'adapter-card-actions');
+  nepuActions.append(button('Watch on NEPU', () => openInAppSite('https://nepu.io/', 'NEPU'), 'primary', 'globe'));
+  nepuCard.append(nepuHead, nepuDesc, nepuActions);
+  adapterGrid.append(nepuCard);
+  adapterSection.append(adapterGrid);
+
   const filter = element('input', '', 'source-filter');
   filter.type = 'search';
   filter.value = sourceQuery;
-  filter.placeholder = 'Filter by site, domain or category';
+  filter.placeholder = 'Filter by site, domain, 4K or category';
   filter.setAttribute('aria-label', 'Filter streaming sources');
+  const chipBar = element('div', '', 'provider-bar');
+  const chips = [
+    ['all', 'All sites'],
+    ['direct', 'Direct adapters'],
+    ['4k', '4K'],
+    ['dedicated', 'Dedicated-Server'],
+    ['embed', 'Embed'],
+  ];
+  const chipNodes = chips.map(([id, label]) => {
+    const c = element('button', label, 'provider-pill');
+    c.setAttribute('aria-pressed', String(sourceFilterChip === id));
+    c.addEventListener('click', () => {
+      sourceFilterChip = id;
+      chipNodes.forEach((node, idx) => node.setAttribute('aria-pressed', String(chips[idx][0] === id)));
+      filterRows();
+    });
+    chipBar.append(c);
+    return c;
+  });
+
   const list = element('div');
   const stats = element('div', '', 'stats');
-  for (const [value, label] of [[count, 'Listings'], [rows.length, 'Links'], [supported, 'Playback hosts']]) {
+  for (const [value, label] of [[count, 'Listings'], [rows.length, 'Links'], [supported, 'Direct / Embed'], [availableProviders.length, 'Custom Adapters']]) {
     const stat = element('div', '', 'stat');
     stat.append(element('strong', value.toLocaleString()), element('span', label));
     stats.append(stat);
@@ -251,7 +403,7 @@ function showDirectory(directory) {
   const date = new Date(directory.checked || directory.refreshed).toLocaleString();
   const toolbar = element('div', '', 'source-toolbar');
   toolbar.append(filter, element('p', directory.stale ? 'Cached directory' : `Checked ${date}`, 'notice'));
-  content.replaceChildren(heading('Streaming sources', controls, 'h1'), stats, toolbar, list);
+  content.replaceChildren(heading('Streaming sources', controls, 'h1'), stats, adapterSection, toolbar, chipBar, list);
 
   function filterRows() {
     sourceQuery = filter.value;
@@ -260,7 +412,11 @@ function showDirectory(directory) {
     let previousGroup;
     let groupList;
     for (const site of rows) {
-      if (searchTerm && ![site.name, site.listingName, site.url, site.group, modes[site.mode]].some(value => value?.toLowerCase().includes(searchTerm))) continue;
+      if (sourceFilterChip === 'direct' && site.mode !== 'direct' && !site.customAdapter) continue;
+      if (sourceFilterChip === '4k' && !/^(?:4K|2160p)$/i.test(site.quality || '')) continue;
+      if (sourceFilterChip === 'dedicated' && site.group !== 'Dedicated-Server') continue;
+      if (sourceFilterChip === 'embed' && site.mode !== 'embed') continue;
+      if (searchTerm && ![site.name, site.listingName, site.url, site.group, site.quality, ...(site.tags || []), modes[site.mode]].some(value => value?.toLowerCase().includes(searchTerm))) continue;
       if (site.group !== previousGroup) {
         previousGroup = site.group;
         groupList = element('div', '', 'source-list');
@@ -268,17 +424,43 @@ function showDirectory(directory) {
       }
       const row = element('div', '', 'source-row');
       const name = element('div', '', 'source-name');
-      name.append(element('strong', site.name),
-        element('span', site.mirrorReference ? `Mirror link for ${site.listingName}`
-          : site.mirror ? `Mirror of ${site.listingName}` : site.serverCount ? `${site.serverCount} listed servers` : ''));
+      const nameHead = element('div', '', 'source-name-head');
+      if (site.superstar || site.starred) nameHead.append(element('span', site.superstar ? '🌟' : '⭐', 'source-star'));
+      nameHead.append(element('strong', site.name));
+      if (site.quality) nameHead.append(element('span', site.quality, 'source-q'));
+      const subtitle = site.mirrorReference ? `Mirror link for ${site.listingName}`
+        : site.mirror ? `Mirror of ${site.listingName}`
+        : [site.serverCount ? `${site.serverCount} listed servers` : '', ...(site.tags || []).slice(0, 3)].filter(Boolean).join(' · ');
+      name.append(nameHead, element('span', subtitle, 'sub'));
+
       const open = button(site.domain, () => {
-        void api.openSource(site.url).catch(() => { open.textContent = 'Refresh sources'; });
+        if (site.canBrowseInApp) void openInAppSite(site.url, site.name);
+        else void api.openSource(site.url).catch(() => { open.textContent = 'Refresh sources'; });
       }, 'source-link');
-      open.append(icon('external'));
-      open.title = site.url;
+      open.append(icon(site.canBrowseInApp ? 'globe' : 'external'));
+      open.title = site.canBrowseInApp ? `Browse ${site.name} in app (ad-blocked)` : site.url;
+
+      const right = element('div', '', 'source-row-right');
+      if (site.customAdapter) {
+        const catBtn = button('Catalog', () => {
+          activeSource = site.customAdapter.id;
+          void showPage('popular');
+        }, 'control');
+        catBtn.style.height = '26px';
+        catBtn.style.padding = '0 10px';
+        catBtn.style.fontSize = '11.5px';
+        right.append(catBtn);
+      }
       const status = element('span', modes[site.mode],
-        ['direct', 'embed'].includes(site.mode) ? 'integrated' : site.mode === 'pending' ? 'pending' : '');
-      row.append(name, open, status);
+        `source-status ${['direct', 'embed'].includes(site.mode) ? 'integrated' : site.mode === 'pending' ? 'pending' : ''}`);
+      right.append(status);
+      if (site.canBrowseInApp) {
+        const ext = button('', () => void api.openSource(site.url).catch(() => {}), 'source-ext-btn', 'external');
+        ext.title = 'Open in external browser';
+        ext.setAttribute('aria-label', `Open ${site.name} in external browser`);
+        right.append(ext);
+      }
+      row.append(name, open, right);
       groupList.append(row);
     }
     list.replaceChildren(fragment.childElementCount ? fragment : element('p', 'No sites match this filter.', 'notice'));
@@ -287,7 +469,7 @@ function showDirectory(directory) {
   filterRows();
 }
 
-function titleGrid(section, filter, type, result, revision) {
+function titleGrid(section, filter, type, result, revision, source = activeSource) {
   const block = element('section');
   if (result.stale) block.append(element('p', 'Showing cached titles.', 'notice'));
   if (!result.items.length) {
@@ -305,16 +487,19 @@ function titleGrid(section, filter, type, result, revision) {
   };
   add(result.items);
   block.append(grid);
-  if (result.stale) return block;
-  let offset = result.items.length;
+  if (result.stale || result.hasMore === false) return block;
+  let offset = result.nextOffset ?? result.items.length;
+  let nextPage = result.nextPage ?? 2;
   const more = button('Load more', async () => {
     more.disabled = true;
     more.textContent = 'Loading…';
     try {
-      const result = await api.browse(section, filter, offset, type);
+      const nextRes = await api.browseCatalog({ section, filter, offset, page: nextPage, type, source });
       if (revision !== viewRevision) return;
-      offset += result.items.length;
-      more.hidden = !add(result.items) || offset > 2000;
+      offset = nextRes.nextOffset ?? (offset + nextRes.items.length);
+      nextPage = nextRes.nextPage ?? (nextPage + 1);
+      const added = add(nextRes.items);
+      more.hidden = !added || nextRes.hasMore === false;
       more.textContent = 'Load more';
     } catch {
       more.textContent = 'Retry loading more';
@@ -350,6 +535,10 @@ async function showPage(next = page, filter = '', force = false) {
   content.setAttribute('aria-busy', 'true');
   main.scrollTo({ top: 0, behavior: 'instant' });
   try {
+    if (!availableProviders.length && typeof api.providers === 'function') {
+      availableProviders = await api.providers().catch(() => []);
+    }
+
     if (page === 'sources') {
       const directory = await api.sources(force);
       if (revision !== viewRevision) return;
@@ -370,16 +559,21 @@ async function showPage(next = page, filter = '', force = false) {
 
     if (filter) {
       const [results, latestLibrary] = await Promise.all([
-        Promise.allSettled(['movie', 'series'].map(type => api.browse('popular', filter, 0, type))),
+        Promise.allSettled(['movie', 'series'].map(type =>
+          api.browseCatalog({ section: 'popular', filter, offset: 0, page: 1, type, source: activeSource })
+        )),
         api.library(),
       ]);
       if (revision !== viewRevision) return;
       library = latestLibrary;
-      content.replaceChildren(heading(`Results for “${filter}”`, null, 'h1'));
+      content.replaceChildren(
+        heading(`Results for “${filter}”`, null, 'h1'),
+        providerBar(() => void showPage('popular', filter)),
+      );
       results.forEach((result, index) => {
         const type = index ? 'series' : 'movie';
         content.append(heading(index ? 'Series' : 'Movies'),
-          result.status === 'fulfilled' ? titleGrid('popular', filter, type, result.value, revision)
+          result.status === 'fulfilled' ? titleGrid('popular', filter, type, result.value, revision, activeSource)
             : button('Retry', () => showPage('popular', filter)));
       });
       return;
@@ -387,11 +581,14 @@ async function showPage(next = page, filter = '', force = false) {
 
     const type = next.startsWith('series') ? 'series' : 'movie';
     const section = next === 'new' || next === 'series-new' ? 'new' : 'popular';
-    const [result, latestLibrary] = await Promise.all([api.browse(section, '', 0, type), api.library()]);
+    const [result, latestLibrary] = await Promise.all([
+      api.browseCatalog({ section, filter: '', offset: 0, page: 1, type, source: activeSource }),
+      api.library(),
+    ]);
     if (revision !== viewRevision) return;
     library = latestLibrary;
     const featured = next === 'popular' || next === 'series'
-      ? result.items.filter(movie => movie.backdrop && movie.description && (type === 'series' || movie.tmdbId)).slice(0, 6)
+      ? result.items.filter(movie => movie.backdrop && (movie.description || movie.year)).slice(0, 6)
       : [];
     content.replaceChildren();
     if (featured.length) content.append(hero(featured, type));
@@ -407,8 +604,14 @@ async function showPage(next = page, filter = '', force = false) {
         ['New', section === 'new', () => showPage('series-new')],
       ])
       : null;
-    const title = section === 'new' ? (type === 'series' ? 'New series' : 'New movies') : type === 'series' ? 'Popular series' : 'Popular movies';
-    content.append(heading(title, switchSeries, 'h1'), titleGrid(section, '', type, result, revision));
+    const activeProviderObj = availableProviders.find(p => p.id === activeSource);
+    const sourceSuffix = activeProviderObj ? ` · ${activeProviderObj.name}` : activeSource === 'cinemeta' ? ' · Cinemeta' : '';
+    const title = (section === 'new' ? (type === 'series' ? 'New series' : 'New movies') : type === 'series' ? 'Popular series' : 'Popular movies') + sourceSuffix;
+    content.append(
+      heading(title, switchSeries, 'h1'),
+      providerBar(() => void showPage(next)),
+      titleGrid(section, '', type, result, revision, activeSource),
+    );
   } catch {
     if (revision !== viewRevision) return;
     content.replaceChildren(empty('info', 'Could not load this page', 'Check your connection and try again.'),
@@ -470,7 +673,15 @@ function renderSeason(season, preferredKey) {
 }
 
 function genreChips(movie) {
-  $('details-genres').replaceChildren(...movie.genres.slice(0, 5).map(genre => element('span', genre, 'chip')));
+  const nodes = [];
+  if (movie.maxQuality) nodes.push(element('span', movie.maxQuality, 'chip accent'));
+  for (const prov of (movie.providers || []).slice(0, 3)) {
+    nodes.push(element('span', prov.name || prov.id, 'chip good'));
+  }
+  for (const genre of (movie.genres || []).slice(0, 5)) {
+    nodes.push(element('span', genre, 'chip'));
+  }
+  $('details-genres').replaceChildren(...nodes);
 }
 
 async function loadEpisodes(movie) {
@@ -510,9 +721,17 @@ function showDetails(movie) {
   $('details-title').textContent = movie.title;
   metaRow($('details-meta'), movie, false);
   genreChips(movie);
-  $('details-desc').textContent = movie.description;
+  $('details-desc').textContent = movie.description || '';
   $('details-play').disabled = movie.type === 'series';
   $('details-play').querySelector('span').textContent = movie.type === 'series' ? 'Select an episode' : movie.seconds ? 'Resume movie' : 'Play movie';
+  const siteRef = (movie.providers || []).find(p => p.pageUrl);
+  const siteBtn = $('details-watch-site');
+  if (siteRef) {
+    siteBtn.hidden = false;
+    siteBtn.querySelector('span').textContent = `Open on ${siteRef.name || siteRef.id}`;
+  } else {
+    siteBtn.hidden = true;
+  }
   artwork($('details-image'), backdropUrls(movie));
   artwork($('details-poster'), posterUrls(movie));
   savedButton();
@@ -521,11 +740,45 @@ function showDetails(movie) {
   if (movie.type === 'series') void loadEpisodes(movie);
 }
 
-function playerStatus(text, message = '', busy = true) {
+function isPlayerFullscreen() {
+  return Boolean(document.fullscreenElement || mainFullscreen);
+}
+
+function syncFullscreenUi() {
+  const active = isPlayerFullscreen();
+  document.documentElement.classList.toggle('player-fullscreen', Boolean(active || siteState.fullscreen));
+  const use = $('player-fullscreen').querySelector('use');
+  if (use) use.setAttribute('href', active ? '#i-compress' : '#i-expand');
+}
+
+async function togglePlayerFullscreen(force) {
+  if (!player.open) return;
+  const want = typeof force === 'boolean' ? force : !isPlayerFullscreen();
+  const isDirectVideo = !video.hidden;
+  if (isDirectVideo) {
+    try {
+      if (want) {
+        if (!document.fullscreenElement) await video.requestFullscreen();
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+      if (!want && mainFullscreen) await api.setFullscreen(false);
+      return;
+    } catch {
+      // Fallback to Electron window fullscreen if HTML5 video fullscreen is unavailable.
+    }
+  }
+  await api.setFullscreen(want).catch(() => {});
+}
+
+function playerStatus(text, message = '', busy = true, actionNode = null) {
   $('player-status').textContent = text;
-  $('player-message').textContent = message;
-  $('player-message').hidden = !message;
-  $('player-message').classList.toggle('idle', !busy);
+  const msg = $('player-message');
+  msg.replaceChildren();
+  if (message) msg.append(document.createTextNode(message));
+  if (actionNode) msg.append(actionNode);
+  msg.hidden = !message && !actionNode;
+  msg.classList.toggle('idle', !busy);
 }
 
 function resetVideo() {
@@ -539,10 +792,12 @@ function resetVideo() {
   video.load();
   qualities.replaceChildren(new Option('Auto', '-1'));
   qualities.disabled = true;
+  audioSelect.replaceChildren();
+  audioLabel.hidden = true;
 }
 
 function bounds() {
-  if (!playback || !player.open) return Promise.resolve();
+  if (!playback || !player.open || isPlayerFullscreen()) return Promise.resolve();
   const rect = screen.getBoundingClientRect();
   return api.bounds(playback.key, { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
 }
@@ -558,7 +813,11 @@ function advance(state, index) {
     void api.close();
     state.exhausted = true;
     sources.disabled = true;
-    playerStatus('No source started playback', 'The available sources did not respond. Close the player and try again.', false);
+    const siteRef = (state.movie.providers || []).find(p => p.pageUrl);
+    const fallbackBtn = siteRef
+      ? button(`Watch on ${siteRef.name || siteRef.id} (In-App)`, () => openInAppSite(siteRef.pageUrl, state.movie.title), 'primary', 'globe')
+      : null;
+    playerStatus('No source started playback', 'The available sources did not respond. Close the player and try again.', false, fallbackBtn);
   }
 }
 
@@ -569,6 +828,10 @@ async function selectSource(state, index) {
   resetVideo();
   const candidate = state.candidates[index];
   sources.value = String(index);
+  if (candidate.type === 'site' && candidate.pageUrl) {
+    void openInAppSite(candidate.pageUrl, state.movie.title);
+    return;
+  }
   playerStatus(`Connecting to ${candidate.source}`, 'Starting playback…');
   try {
     await bounds();
@@ -589,11 +852,27 @@ async function selectSource(state, index) {
     if (candidate.type === 'hls') {
       if (!window.Hls.isSupported()) throw new Error('HLS is unsupported.');
       hls = new window.Hls({ startLevel: -1, capLevelToPlayerSize: false, maxBufferLength: 35 });
+      const syncAudioTracks = () => {
+        if (!hls || !Array.isArray(hls.audioTracks) || hls.audioTracks.length < 2) {
+          audioLabel.hidden = true;
+          return;
+        }
+        audioSelect.replaceChildren(...hls.audioTracks.map((t, i) =>
+          new Option(t.name || t.lang || `Track ${i + 1}`, String(i))
+        ));
+        audioSelect.value = String(Math.max(0, hls.audioTrack));
+        audioLabel.hidden = false;
+      };
       hls.on(window.Hls.Events.MANIFEST_PARSED, (_event, data) => {
-        data.levels.forEach((level, index) => qualities.add(new Option(level.height ? `${level.height}p` : `Level ${index + 1}`, index)));
+        data.levels.forEach((level, levelIndex) => qualities.add(new Option(
+          level.height ? formatQuality(level.height) : `Level ${levelIndex + 1}`,
+          levelIndex,
+        )));
         qualities.disabled = data.levels.length < 2;
+        syncAudioTracks();
         void video.play().catch(() => {});
       });
+      hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, syncAudioTracks);
       hls.on(window.Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) advance(state, index);
       });
@@ -610,6 +889,7 @@ async function selectSource(state, index) {
 
 async function play(movie, episode = null) {
   if (details.open) details.close();
+  if (siteDialog.open) siteDialog.close();
   const state = {
     movie, episode, key: episode?.key ?? movie.id,
     index: -1, candidates: [], failed: new Set(), started: false, resume: null, next: null,
@@ -624,7 +904,7 @@ async function play(movie, episode = null) {
   sources.replaceChildren(new Option('Finding sources…', ''));
   sources.disabled = true;
   resetVideo();
-  playerStatus('Checking FMHY sources', 'Looking up streams and available resolutions…');
+  playerStatus('Checking direct & FMHY sources', 'Looking up 4K/HD streams and available resolutions…');
   if (!player.open) player.showModal();
   try {
     const result = await api.find(state.key);
@@ -636,13 +916,17 @@ async function play(movie, episode = null) {
       $('autoplay-next-label').hidden = false;
     }
     if (!result.sources.length) {
-      playerStatus('No sources found', 'No integrated source returned a playable candidate for this title.', false);
+      const siteRef = (movie.providers || []).find(p => p.pageUrl);
+      const fallbackBtn = siteRef
+        ? button(`Watch on ${siteRef.name || siteRef.id} (In-App)`, () => openInAppSite(siteRef.pageUrl, movie.title), 'primary', 'globe')
+        : null;
+      playerStatus('No sources found', 'No integrated source returned a playable candidate for this title.', false, fallbackBtn);
       return;
     }
     state.candidates = result.sources;
     state.resume = result.resume;
     sources.replaceChildren(...result.sources.map((source, index) => new Option(
-      `${source.source} · ${source.height ? `${source.height}p` : source.type === 'embed' ? source.domain : 'Adaptive'}`, index)));
+      `${source.source} · ${source.height ? formatQuality(source.height) : source.type === 'embed' ? source.domain : (source.qualityLabel || 'Adaptive')}`, index)));
     sources.disabled = false;
     await selectSource(state, 0);
   } catch {
@@ -666,6 +950,9 @@ async function playNext(state) {
 function finishPlayback() {
   const state = playback;
   playback = null;
+  if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+  mainFullscreen = false;
+  syncFullscreenUi();
   void saveVideoPosition(state);
   resetVideo();
   void api.close();
@@ -704,15 +991,26 @@ search.addEventListener('keydown', event => {
   }
 });
 window.addEventListener('keydown', event => {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !player.open && !details.open) {
+  const tag = event.target?.tagName;
+  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !player.open && !details.open && !siteDialog.open) {
     event.preventDefault();
     search.focus();
     search.select();
+    return;
+  }
+  if (!typing && !event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'f' && player.open) {
+    event.preventDefault();
+    void togglePlayerFullscreen();
   }
 });
 $('details-close').addEventListener('click', () => details.close());
 details.addEventListener('click', event => { if (event.target === details) details.close(); });
 $('details-play').addEventListener('click', () => play(selected, selectedEpisode));
+$('details-watch-site').addEventListener('click', () => {
+  const siteRef = (selected?.providers || []).find(p => p.pageUrl);
+  if (siteRef) void openInAppSite(siteRef.pageUrl, selected.title);
+});
 $('season-select').addEventListener('change', event => renderSeason(Number(event.target.value)));
 $('details-save').addEventListener('click', async () => {
   $('details-save').disabled = true;
@@ -726,12 +1024,21 @@ $('details-save').addEventListener('click', async () => {
     $('details-save').disabled = false;
   }
 });
+
+// Player events & Fullscreen guards
+$('player-fullscreen').addEventListener('click', () => { void togglePlayerFullscreen(); });
 $('player-close').addEventListener('click', () => player.close());
 $('next-episode').addEventListener('click', () => playNext(playback));
 const autoplayNext = $('autoplay-next');
 try { autoplayNext.checked = localStorage.getItem('autoplay-next') === 'true'; } catch { /* storage unavailable */ }
 autoplayNext.addEventListener('change', () => {
   try { localStorage.setItem('autoplay-next', String(autoplayNext.checked)); } catch { /* storage unavailable */ }
+});
+player.addEventListener('cancel', event => {
+  if (isPlayerFullscreen()) {
+    event.preventDefault();
+    void togglePlayerFullscreen(false);
+  }
 });
 player.addEventListener('close', finishPlayback);
 sources.addEventListener('change', () => {
@@ -740,8 +1047,53 @@ sources.addEventListener('change', () => {
 qualities.addEventListener('change', () => {
   if (hls) hls.currentLevel = Number(qualities.value);
 });
+audioSelect.addEventListener('change', () => {
+  if (hls) hls.audioTrack = Number(audioSelect.value);
+});
+document.addEventListener('fullscreenchange', () => {
+  syncFullscreenUi();
+  void bounds();
+});
+api.onFullscreen?.(state => {
+  mainFullscreen = Boolean(state?.active);
+  syncFullscreenUi();
+  if (!mainFullscreen) void bounds();
+});
+
+// In-App Site Browser controls
+$('site-back').addEventListener('click', () => { void api.siteBack(); });
+$('site-forward').addEventListener('click', () => { void api.siteForward(); });
+$('site-reload').addEventListener('click', () => { void api.siteReload(); });
+$('site-fullscreen').addEventListener('click', () => { void api.siteFullscreen(); });
+$('site-external').addEventListener('click', () => {
+  if (siteState.url) void api.openSource(siteState.url).catch(() => {});
+});
+$('site-close').addEventListener('click', () => siteDialog.close());
+siteDialog.addEventListener('cancel', event => {
+  if (siteState.fullscreen) {
+    event.preventDefault();
+    void api.siteFullscreen(false);
+  }
+});
+siteDialog.addEventListener('close', () => {
+  siteState = { ...siteState, open: false, fullscreen: false };
+  updateSiteChrome();
+  void api.siteClose();
+});
+api.onSiteState?.(next => {
+  siteState = { ...siteState, ...next };
+  updateSiteChrome();
+  if (!siteState.open && siteDialog.open) {
+    siteDialog.close();
+  } else if (siteState.open && !siteState.fullscreen) {
+    void syncSiteBounds();
+  }
+});
+new ResizeObserver(() => { void syncSiteBounds(); }).observe(siteStage);
+siteDialog.addEventListener('animationend', () => { void syncSiteBounds(); });
+
 new ResizeObserver(() => { void bounds(); }).observe(screen);
-window.addEventListener('resize', () => { void bounds(); });
+window.addEventListener('resize', () => { void bounds(); void syncSiteBounds(); });
 player.addEventListener('animationend', () => { void bounds(); });
 video.addEventListener('loadedmetadata', () => {
   const seconds = playback?.resume?.seconds;
@@ -752,11 +1104,11 @@ video.addEventListener('playing', () => {
   playback.started = true;
   clearTimeout(deadline);
   const candidate = playback.candidates[playback.index];
-  playerStatus(`${candidate.source}${video.videoHeight ? ` · ${video.videoHeight}p` : ''}`);
+  playerStatus(`${candidate.source}${video.videoHeight ? ` · ${formatQuality(video.videoHeight)}` : ''}`);
 });
 video.addEventListener('resize', () => {
   if (playback?.started && !video.hidden && video.videoHeight) {
-    playerStatus(`${playback.candidates[playback.index].source} · ${video.videoHeight}p`);
+    playerStatus(`${playback.candidates[playback.index].source} · ${formatQuality(video.videoHeight)}`);
   }
 });
 video.addEventListener('waiting', () => {
@@ -794,7 +1146,7 @@ api.onStatus(status => {
   else if (status.ready) {
     playback.started = true;
     clearTimeout(deadline);
-    playerStatus(`${candidate.source} · ${status.height}p`);
+    playerStatus(`${candidate.source} · ${formatQuality(status.height)}`);
   }
 });
 void showPage();

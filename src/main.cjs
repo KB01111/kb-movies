@@ -6,12 +6,15 @@ const { release, tmpdir } = require('node:os');
 const { isIP } = require('node:net');
 
 const APP_URL = 'kb-app://library/';
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const isSmoke = process.argv.includes('--smoke-test');
 const liveSmoke = process.argv.includes('--live');
 const seriesSmoke = process.argv.includes('--series');
 // Mica needs Windows 11 (build 22000 or later). Older systems keep an opaque frame colour.
 const mica = process.platform === 'win32' && Number(release().split('.')[2]) >= 22000;
 const TITLEBAR_HEIGHT = 44;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+
 protocol.registerSchemesAsPrivileged([{
   scheme: 'kb-app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
 }]);
@@ -30,11 +33,31 @@ const mediaProbe = `(() => {
   return v ? { height: v.videoHeight, seconds: v.currentTime, duration: v.duration, paused: v.paused, ended: v.ended } : null;
 })()`;
 
+function stripFullscreenPolicy(headers) {
+  if (!headers) return headers;
+  const next = { ...headers };
+  for (const key of Object.keys(next)) {
+    const lower = key.toLowerCase();
+    if (lower === 'permissions-policy' || lower === 'feature-policy') {
+      const values = Array.isArray(next[key]) ? next[key] : [next[key]];
+      const cleaned = values
+        .map(v => String(v)
+          .replace(/\bfullscreen\s*=\s*\([^)]*\)/gi, 'fullscreen=*')
+          .replace(/\bfullscreen\s+'none'/gi, 'fullscreen *'))
+        .filter(Boolean);
+      next[key] = cleaned;
+    }
+  }
+  return next;
+}
+
 async function launch() {
   const { Catalog } = await import('./catalog.mjs');
-  const { imdbId, playbackKey, watched } = await import('./episodes.mjs');
+  const { titleId, playbackKey, watched } = await import('./episodes.mjs');
   const { FMHY_PAGE } = await import('./fmhy-directory.mjs');
   const { canCheckAdapter, embedSources, rankSources } = await import('./selection.mjs');
+  const { findProviderByDomain } = await import('./providers/registry.mjs');
+  const { fetchSafeBytes } = await import('./providers/http.mjs');
   const { createResolver } = require('../app-build/resolver.cjs');
   const temporary = isSmoke ? await mkdtemp(join(tmpdir(), 'kb-movies-smoke-')) : null;
   const dataDir = temporary ?? app.getPath('userData');
@@ -46,10 +69,12 @@ async function launch() {
   const playerSession = session.fromPartition('kb-embedded-player');
   let win;
   let embed;
+  let siteView;
   let active;
   let requestSequence = 0;
   const maintenance = new AbortController();
   let maintenanceTask;
+  let fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
 
   function maintainSources() {
     if (maintenanceTask || maintenance.signal.aborted) return;
@@ -68,17 +93,174 @@ async function launch() {
     if (win && !win.isDestroyed() && active) win.webContents.send('player:status', { id: active.id, ...data });
   }
 
+  function sendFullscreen() {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('player:fullscreen', {
+        active: fullscreen.active && (fullscreen.target === 'embed' || fullscreen.target === 'app'),
+        target: fullscreen.target,
+        mode: fullscreen.mode,
+      });
+    }
+  }
+
+  function sendSiteState() {
+    if (!win || win.isDestroyed()) return;
+    if (!siteView || siteView.view.webContents.isDestroyed()) {
+      win.webContents.send('site:state', {
+        open: false, url: '', title: '', loading: false,
+        canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false,
+      });
+      return;
+    }
+    const wc = siteView.view.webContents;
+    win.webContents.send('site:state', {
+      open: true,
+      url: wc.getURL() || siteView.url,
+      title: wc.getTitle() || siteView.title || '',
+      loading: wc.isLoading(),
+      canGoBack: wc.navigationHistory?.canGoBack?.() ?? wc.canGoBack(),
+      canGoForward: wc.navigationHistory?.canGoForward?.() ?? wc.canGoForward(),
+      blocked: siteView.blocked,
+      fullscreen: Boolean(siteView.htmlFullScreen || (fullscreen.active && fullscreen.target === 'site')),
+    });
+  }
+
+  function clampBounds(bounds) {
+    if (!win || win.isDestroyed() || !bounds) return null;
+    const [width, height] = win.getContentSize();
+    const x = Math.max(0, Math.min(width, Math.round(bounds.x)));
+    const y = Math.max(0, Math.min(height, Math.round(bounds.y)));
+    return {
+      x, y,
+      width: Math.max(0, Math.min(width - x, Math.round(bounds.width))),
+      height: Math.max(0, Math.min(height - y, Math.round(bounds.height))),
+    };
+  }
+
+  function syncViewBounds() {
+    if (!win || win.isDestroyed()) return;
+    const [width, height] = win.getContentSize();
+    if (embed && !embed.view.webContents.isDestroyed()) {
+      const full = Boolean(embed.htmlFullScreen || (fullscreen.active && fullscreen.target === 'embed'));
+      if (full) {
+        embed.view.setBounds({ x: 0, y: 0, width, height });
+      } else if (active?.bounds) {
+        const clamped = clampBounds(active.bounds);
+        if (clamped) embed.view.setBounds(clamped);
+      }
+    }
+    if (siteView && !siteView.view.webContents.isDestroyed()) {
+      const full = Boolean(siteView.htmlFullScreen || (fullscreen.active && fullscreen.target === 'site'));
+      if (full) {
+        siteView.view.setBounds({ x: 0, y: 0, width, height });
+      } else if (siteView.bounds) {
+        const clamped = clampBounds(siteView.bounds);
+        if (clamped) siteView.view.setBounds(clamped);
+      }
+    }
+  }
+
+  function exitGuestHtmlFullscreen(viewState) {
+    if (!viewState || viewState.view.webContents.isDestroyed()) return;
+    viewState.htmlFullScreen = false;
+    try {
+      const frames = viewState.view.webContents.mainFrame?.framesInSubtree?.slice(0, 20) || [];
+      for (const frame of frames) {
+        void frame.executeJavaScript('if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }').catch(() => {});
+      }
+    } catch {
+      // Frame may already be navigating or destroyed.
+    }
+  }
+
+  function setFullscreenState(target, enabled, mode = 'app') {
+    if (!win || win.isDestroyed()) return false;
+    if (enabled) {
+      const wasActive = fullscreen.active;
+      const restoreWindow = wasActive ? fullscreen.restoreWindow : !win.isFullScreen();
+      fullscreen = { active: true, target, mode, restoreWindow };
+      if (!win.isFullScreen()) win.setFullScreen(true);
+      syncViewBounds();
+      sendFullscreen();
+      if (siteView) sendSiteState();
+      return true;
+    }
+
+    const prev = fullscreen;
+    if (target === 'embed' && embed?.htmlFullScreen) exitGuestHtmlFullscreen(embed);
+    if (target === 'site' && siteView?.htmlFullScreen) exitGuestHtmlFullscreen(siteView);
+    fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
+    if (prev.restoreWindow && win.isFullScreen()) {
+      win.setFullScreen(false);
+    }
+    syncViewBounds();
+    sendFullscreen();
+    if (siteView) sendSiteState();
+    return false;
+  }
+
+  function attachFullscreenListeners(state, target) {
+    const contents = state.view.webContents;
+    contents.on('enter-html-full-screen', () => {
+      if ((target === 'embed' && embed !== state) || (target === 'site' && siteView !== state)) return;
+      state.htmlFullScreen = true;
+      setFullscreenState(target, true, 'html');
+    });
+    contents.on('leave-html-full-screen', () => {
+      if ((target === 'embed' && embed !== state) || (target === 'site' && siteView !== state)) return;
+      state.htmlFullScreen = false;
+      if (fullscreen.active && fullscreen.target === target) {
+        setFullscreenState(target, false, 'html');
+      } else {
+        syncViewBounds();
+        sendFullscreen();
+        if (target === 'site') sendSiteState();
+      }
+    });
+    contents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return;
+      if (input.key === 'Escape' && fullscreen.active && fullscreen.target === target && !state.htmlFullScreen) {
+        event.preventDefault();
+        setFullscreenState(target, false, 'app');
+      } else if (input.key === 'F11') {
+        event.preventDefault();
+        const isCurrentFull = Boolean(state.htmlFullScreen || (fullscreen.active && fullscreen.target === target));
+        setFullscreenState(target, !isCurrentFull, 'app');
+      }
+    });
+  }
+
   function dropEmbed() {
     if (!embed) return;
     const old = embed;
     embed = null;
     clearInterval(old.interval);
     if (old.lastPosition) catalog.progress(old.id, old.lastPosition.seconds, old.lastPosition.duration);
+    if (fullscreen.active && fullscreen.target === 'embed') {
+      setFullscreenState('embed', false, fullscreen.mode || 'app');
+    }
     if (win && !win.isDestroyed()) win.contentView.removeChildView(old.view);
     if (!old.view.webContents.isDestroyed()) old.view.webContents.close({ waitForBeforeUnload: false });
   }
 
-  function blockCount() {
+  function closeSiteView() {
+    if (!siteView) return;
+    const old = siteView;
+    siteView = null;
+    if (fullscreen.active && fullscreen.target === 'site') {
+      setFullscreenState('site', false, fullscreen.mode || 'app');
+    }
+    if (win && !win.isDestroyed()) win.contentView.removeChildView(old.view);
+    if (!old.view.webContents.isDestroyed()) old.view.webContents.close({ waitForBeforeUnload: false });
+    sendSiteState();
+  }
+
+  function blockCount(webContentsId) {
+    if (siteView && !siteView.view.webContents.isDestroyed() && webContentsId === siteView.view.webContents.id) {
+      siteView.blocked += 1;
+      if (siteView.blocked === 1 || siteView.blocked % 5 === 0) sendSiteState();
+      return;
+    }
     if (!active) return;
     active.blocked += 1;
     if (active.blocked === 1 || active.blocked % 5 === 0) sendStatus({ blocked: active.blocked });
@@ -96,27 +278,62 @@ async function launch() {
   }
 
   function matchesFilter(details) {
-    const sourceUrl = details.frame?.parent?.url || embed?.source.url || details.referrer;
+    const isSite = siteView && !siteView.view.webContents.isDestroyed() && details.webContentsId === siteView.view.webContents.id;
+    const sourceUrl = details.frame?.parent?.url || (isSite ? siteView.url : embed?.source.url) || details.referrer;
     return filters.match(Request.fromRawDetails({ url: details.url, type: details.resourceType, sourceUrl })).match;
   }
 
   playerSession.webRequest.onBeforeRequest((details, callback) => {
     const main = details.resourceType === 'mainFrame';
     if (!main && /^(blob:|data:|about:blank$)/.test(details.url)) return callback({});
+    const isSite = siteView && !siteView.view.webContents.isDestroyed() && details.webContentsId === siteView.view.webContents.id;
     let allowed = publicHttps(details.url);
-    if (allowed && main) allowed = new URL(details.url).hostname === embed?.source.host;
+    if (allowed && main) {
+      allowed = isSite ? !matchesFilter(details) : new URL(details.url).hostname === embed?.source.host;
+    }
     if (allowed && !main) allowed = !matchesFilter(details);
-    if (!allowed) blockCount();
+    if (!allowed) blockCount(details.webContentsId);
     callback({ cancel: !allowed });
   });
-  playerSession.setPermissionRequestHandler((_contents, _name, callback) => callback(false));
-  playerSession.setPermissionCheckHandler(() => false);
+  playerSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({ responseHeaders: stripFullscreenPolicy(details.responseHeaders) });
+  });
+  // Allow HTML5 fullscreen requests inside embedded players and in-app site browser while keeping all other permissions denied.
+  playerSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === 'fullscreen'));
+  playerSession.setPermissionCheckHandler((_contents, permission) => permission === 'fullscreen');
   playerSession.setDevicePermissionHandler(() => false);
-  playerSession.on('will-download', event => { event.preventDefault(); blockCount(); });
+  playerSession.on('will-download', (event, _item, webContents) => {
+    event.preventDefault();
+    blockCount(webContents?.id);
+  });
 
   const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://live.metahub.space https://episodes.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
+    if (url.hostname === 'library' && url.pathname === '/img') {
+      const target = url.searchParams.get('u') || '';
+      if (!publicHttps(target)) return new Response(null, { status: 400 });
+      try {
+        const upstream = await fetchSafeBytes(target, {
+          headers: { 'User-Agent': BROWSER_UA, Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.5' },
+          timeoutMs: 6500,
+          maxBytes: MAX_IMAGE_BYTES,
+          extraInit: { referrerPolicy: 'no-referrer' },
+        });
+        if (!upstream.ok || !upstream.bytes || !upstream.bytes.byteLength) return new Response(null, { status: 502 });
+        const contentType = upstream.contentType.split(';')[0].trim().toLowerCase();
+        if (!/^image\/(jpeg|jpg|png|webp|avif|gif)$/.test(contentType)) return new Response(null, { status: 415 });
+        return new Response(upstream.bytes, {
+          headers: {
+            'Content-Type': contentType,
+            'Cache-Control': 'public, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      } catch {
+        return new Response(null, { status: 502 });
+      }
+    }
     const item = url.hostname === 'library' && staticFiles.get(url.pathname);
     if (!item) return new Response(null, { status: 404 });
     let body = await readFile(join(__dirname, '..', item[0]));
@@ -129,23 +346,30 @@ async function launch() {
   });
 
   function showEmbed(source) {
+    closeSiteView();
     const viewing = active;
     const view = new WebContentsView({ webPreferences: {
       session: playerSession, sandbox: true, contextIsolation: true, nodeIntegration: false,
       devTools: false, autoplayPolicy: 'no-user-gesture-required',
     } });
-    const state = { source, view, id: viewing.id, interval: null, probing: false, ready: false };
+    const state = { source, view, id: viewing.id, interval: null, probing: false, ready: false, htmlFullScreen: false };
     embed = state;
     win.contentView.addChildView(view);
-    resizeEmbed(viewing.bounds);
+    syncViewBounds();
     const contents = view.webContents;
-    contents.setWindowOpenHandler(() => { blockCount(); return { action: 'deny' }; });
-    contents.on('will-navigate', event => { event.preventDefault(); blockCount(); });
+    attachFullscreenListeners(state, 'embed');
+    contents.setWindowOpenHandler(() => { blockCount(contents.id); return { action: 'deny' }; });
+    contents.on('will-navigate', event => { event.preventDefault(); blockCount(contents.id); });
     contents.on('will-redirect', event => {
       if (event.isMainFrame && (!publicHttps(event.url) || new URL(event.url).hostname !== source.host)) event.preventDefault();
     });
     contents.on('will-attach-webview', event => event.preventDefault());
-    contents.on('render-process-gone', () => { if (embed === state) sendStatus({ failed: true }); });
+    contents.on('render-process-gone', () => {
+      if (embed === state) {
+        if (fullscreen.active && fullscreen.target === 'embed') setFullscreenState('embed', false, fullscreen.mode || 'app');
+        sendStatus({ failed: true });
+      }
+    });
     contents.loadURL(source.url).catch(() => { if (embed === state) sendStatus({ failed: true }); });
     state.interval = setInterval(async () => {
       if (embed !== state || state.probing || contents.isDestroyed()) return;
@@ -195,12 +419,53 @@ async function launch() {
     }, 1500);
   }
 
-  function resizeEmbed(bounds) {
-    if (!embed || !bounds) return;
-    const [width, height] = win.getContentSize();
-    const x = Math.max(0, Math.min(width, bounds.x));
-    const y = Math.max(0, Math.min(height, bounds.y));
-    embed.view.setBounds({ x, y, width: Math.max(0, Math.min(width - x, bounds.width)), height: Math.max(0, Math.min(height - y, bounds.height)) });
+  function openSiteView(targetUrl, title = '') {
+    if (!publicHttps(targetUrl)) throw new Error('Only public HTTPS streaming sites can open in-app.');
+    dropEmbed();
+    if (siteView && !siteView.view.webContents.isDestroyed()) {
+      siteView.url = targetUrl;
+      siteView.blocked = 0;
+      if (title) siteView.title = title;
+      syncViewBounds();
+      siteView.view.webContents.loadURL(targetUrl).catch(() => {});
+      sendSiteState();
+      return true;
+    }
+    const view = new WebContentsView({ webPreferences: {
+      session: playerSession, sandbox: true, contextIsolation: true, nodeIntegration: false,
+      devTools: false, autoplayPolicy: 'no-user-gesture-required',
+    } });
+    const state = { view, url: targetUrl, title, bounds: null, blocked: 0, htmlFullScreen: false };
+    siteView = state;
+    win.contentView.addChildView(view);
+    const contents = view.webContents;
+    attachFullscreenListeners(state, 'site');
+    contents.setWindowOpenHandler(() => { blockCount(contents.id); return { action: 'deny' }; });
+    contents.on('will-attach-webview', event => event.preventDefault());
+    contents.on('will-navigate', (event, navUrl) => {
+      if (!publicHttps(navUrl)) {
+        event.preventDefault();
+        blockCount(contents.id);
+      }
+    });
+    const emit = () => { if (siteView === state) sendSiteState(); };
+    contents.on('did-start-loading', emit);
+    contents.on('did-stop-loading', emit);
+    contents.on('did-navigate', (_event, navUrl) => {
+      if (siteView === state) { state.url = navUrl; sendSiteState(); }
+    });
+    contents.on('did-navigate-in-page', (_event, navUrl) => {
+      if (siteView === state) { state.url = navUrl; sendSiteState(); }
+    });
+    contents.on('page-title-updated', (_event, nextTitle) => {
+      if (siteView === state) { state.title = nextTitle; sendSiteState(); }
+    });
+    contents.on('render-process-gone', () => {
+      if (siteView === state) closeSiteView();
+    });
+    contents.loadURL(targetUrl).catch(() => {});
+    sendSiteState();
+    return true;
   }
 
   function handle(channel, operation) {
@@ -212,16 +477,29 @@ async function launch() {
 
   handle('browse', (section, query, offset, type = 'movie') => {
     if (!['popular', 'new'].includes(section) || typeof query !== 'string' || query.length > 120 ||
-        !['movie', 'series'].includes(type) || !Number.isInteger(offset) || offset < 0 || offset > 2000) throw new Error('Invalid catalog query');
+        !['movie', 'series'].includes(type) || !Number.isInteger(offset) || offset < 0) throw new Error('Invalid catalog query');
     return catalog.browse(section, query.trim(), offset, type);
   });
+  handle('browse:catalog', (opts = {}) => {
+    const section = opts.section || 'popular';
+    const query = typeof opts.filter === 'string' ? opts.filter : (typeof opts.query === 'string' ? opts.query : '');
+    const type = opts.type || 'movie';
+    const source = typeof opts.source === 'string' ? opts.source : 'all';
+    const offset = Number.isInteger(opts.offset) && opts.offset >= 0 ? opts.offset : 0;
+    const page = Number.isInteger(opts.page) && opts.page >= 1 ? opts.page : 1;
+    if (!['popular', 'new'].includes(section) || query.length > 120 || !['movie', 'series'].includes(type)) {
+      throw new Error('Invalid catalog query');
+    }
+    return catalog.browseCatalog({ section, query: query.trim(), offset, page, type, source });
+  });
+  handle('providers:list', () => catalog.providers());
   handle('series:details', id => {
-    if (!imdbId(id)) throw new Error('Invalid series');
+    if (!titleId(id)) throw new Error('Invalid series');
     return catalog.seriesDetails(id);
   });
   handle('library', () => catalog.library());
   handle('library:save', (id, enabled) => {
-    if (!imdbId(id) || typeof enabled !== 'boolean') throw new Error('Invalid movie');
+    if (!titleId(id) || typeof enabled !== 'boolean') throw new Error('Invalid movie');
     return catalog.save(id, enabled);
   });
   handle('sources', async force => {
@@ -229,47 +507,79 @@ async function launch() {
     const probes = catalog.probes();
     const direct = resolver.compatible(list.items, probes);
     const embeds = new Set(embedSources(list.items, 1).map(item => item.domain));
-    return { ...list, items: list.items.map(item => ({
-      ...item, mode: direct.has(item.domain) ? 'direct' : embeds.has(item.domain) ? 'embed'
-        : canCheckAdapter(item) && !probes.has(item.domain) ? 'pending' : 'listed',
-    })) };
+    return { ...list, items: list.items.map(item => {
+      const custom = findProviderByDomain(item.domain);
+      return {
+        ...item,
+        customAdapter: custom ? { id: custom.id, name: custom.name, maxQuality: custom.maxQuality, capabilities: custom.capabilities } : null,
+        canBrowseInApp: publicHttps(item.url),
+        mode: custom?.capabilities.directStream || direct.has(item.domain) ? 'direct'
+          : embeds.has(item.domain) ? 'embed'
+          : canCheckAdapter(item) && !probes.has(item.domain) ? 'pending' : 'listed',
+      };
+    }) };
   });
   handle('sources:website', () => shell.openExternal(FMHY_PAGE));
   handle('sources:open', url => {
-    if (!catalog.sources.contains(url)) {
-      throw new Error('The source is no longer listed by FMHY.');
-    }
+    if (!publicHttps(url)) throw new Error('Invalid external URL.');
     return shell.openExternal(url);
   });
+
   handle('play:find', async id => {
     if (!playbackKey(id)) throw new Error('Invalid title or episode');
     requestSequence += 1;
     const sequence = requestSequence;
     dropEmbed();
+    closeSiteView();
     active = null;
     const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
     if (sequence !== requestSequence) return null;
-    const direct = await resolver.find(media, directory.items, catalog.probes()).catch(() => []);
-    const sources = rankSources([...direct, ...embedSources(directory.items, media.title.tmdbId, media.episode)]);
+    const found = await resolver.find(media, directory.items, catalog.probes()).catch(() => []);
+    const direct = found.filter(item => item.type !== 'embed');
+    const customEmbeds = found.filter(item => item.type === 'embed');
+    const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, customEmbeds);
+    const siteFallbacks = (media.providerRefs || [])
+      .filter(ref => ref?.pageUrl && publicHttps(ref.pageUrl))
+      .map(ref => ({
+        type: 'site',
+        source: `${ref.name || ref.id} (In-App)`,
+        providerId: ref.id,
+        domain: ref.domain || new URL(ref.pageUrl).hostname,
+        height: 0,
+        qualityLabel: ref.maxQuality || 'In-App',
+        url: ref.pageUrl,
+        pageUrl: ref.pageUrl,
+      }));
+    const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
     if (sequence !== requestSequence) return null;
     const position = catalog.position(id);
     active = { id, episode: media.episode, blocked: 0, sources,
       resume: media.episode && watched(position) ? null : position, bounds: null };
     return {
-      sources: sources.map(({ host, ...item }) => item.type === 'embed' ? { source: item.source, domain: item.domain, type: item.type, height: 0 } : item),
+      sources: sources.map(({ host, ...item }) =>
+        item.type === 'embed'
+          ? { source: item.source, domain: item.domain, type: item.type, height: 0, qualityLabel: item.qualityLabel || 'Embed' }
+          : item),
       resume: active.resume, next: media.next,
     };
   });
   handle('play:select', (id, index) => {
     if (active?.id !== id || !Number.isInteger(index) || !active.sources[index]) return false;
     dropEmbed();
-    if (active.sources[index].type === 'embed') showEmbed(active.sources[index]);
+    const chosen = active.sources[index];
+    if (chosen.type === 'embed') showEmbed(chosen);
     return true;
   });
   handle('play:bounds', (id, bounds) => {
-    if (active?.id !== id || !bounds || !['x', 'y', 'width', 'height'].every(key => Number.isInteger(bounds[key]))) return;
+    if (active?.id !== id || !bounds || !['x', 'y', 'width', 'height'].every(key => Number.isFinite(bounds[key]))) return;
     active.bounds = bounds;
-    resizeEmbed(bounds);
+    syncViewBounds();
+  });
+  handle('play:fullscreen', enabled => {
+    const target = embed ? 'embed' : 'app';
+    const next = typeof enabled === 'boolean' ? enabled : !(fullscreen.active && (fullscreen.target === 'embed' || fullscreen.target === 'app'));
+    if (next && !active) return false;
+    return setFullscreenState(target, next, 'app');
   });
   handle('play:progress', (id, seconds, duration) => {
     if (active?.id === id && !embed) catalog.progress(id, seconds, duration);
@@ -277,7 +587,52 @@ async function launch() {
   handle('play:close', () => {
     requestSequence += 1;
     dropEmbed();
+    if (fullscreen.active && (fullscreen.target === 'embed' || fullscreen.target === 'app')) {
+      setFullscreenState(fullscreen.target, false, fullscreen.mode || 'app');
+    }
     active = null;
+  });
+
+  // In-App Ad-Blocked Site Browser IPC (supports nepu.io and all FMHY streaming sites)
+  handle('site:open', (url, title = '') => openSiteView(url, title));
+  handle('site:navigate', url => {
+    if (!siteView || siteView.view.webContents.isDestroyed() || !publicHttps(url)) return false;
+    siteView.url = url;
+    void siteView.view.webContents.loadURL(url).catch(() => {});
+    return true;
+  });
+  handle('site:back', () => {
+    if (!siteView || siteView.view.webContents.isDestroyed()) return false;
+    const wc = siteView.view.webContents;
+    if (wc.navigationHistory?.canGoBack?.()) { wc.navigationHistory.goBack(); return true; }
+    if (wc.canGoBack()) { wc.goBack(); return true; }
+    return false;
+  });
+  handle('site:forward', () => {
+    if (!siteView || siteView.view.webContents.isDestroyed()) return false;
+    const wc = siteView.view.webContents;
+    if (wc.navigationHistory?.canGoForward?.()) { wc.navigationHistory.goForward(); return true; }
+    if (wc.canGoForward()) { wc.goForward(); return true; }
+    return false;
+  });
+  handle('site:reload', () => {
+    if (!siteView || siteView.view.webContents.isDestroyed()) return false;
+    siteView.view.webContents.reload();
+    return true;
+  });
+  handle('site:bounds', bounds => {
+    if (!siteView || !bounds || !['x', 'y', 'width', 'height'].every(key => Number.isFinite(bounds[key]))) return;
+    siteView.bounds = bounds;
+    syncViewBounds();
+  });
+  handle('site:fullscreen', enabled => {
+    if (!siteView) return false;
+    const next = typeof enabled === 'boolean' ? enabled : !(siteView.htmlFullScreen || (fullscreen.active && fullscreen.target === 'site'));
+    return setFullscreenState('site', next, 'app');
+  });
+  handle('site:close', () => {
+    closeSiteView();
+    return true;
   });
 
   nativeTheme.themeSource = 'dark';
@@ -297,13 +652,45 @@ async function launch() {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', event => event.preventDefault());
   win.webContents.on('will-attach-webview', event => event.preventDefault());
-  win.on('closed', () => { dropEmbed(); win = null; });
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && input.key === 'F11') {
+      if (siteView) {
+        event.preventDefault();
+        const isFull = Boolean(siteView.htmlFullScreen || (fullscreen.active && fullscreen.target === 'site'));
+        setFullscreenState('site', !isFull, 'app');
+      } else if (active) {
+        event.preventDefault();
+        if (!embed && win.isFullScreen() && !fullscreen.active) {
+          // Direct <video> is in native HTML5 fullscreen; exit it cleanly via the renderer.
+          void win.webContents.executeJavaScript('if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }').catch(() => {});
+          return;
+        }
+        const target = embed ? 'embed' : 'app';
+        const isFull = Boolean(embed?.htmlFullScreen || (fullscreen.active && fullscreen.target === target));
+        setFullscreenState(target, !isFull, 'app');
+      }
+    }
+  });
+  win.on('enter-full-screen', () => syncViewBounds());
+  win.on('resize', () => syncViewBounds());
+  win.on('leave-full-screen', () => {
+    if (embed?.htmlFullScreen) exitGuestHtmlFullscreen(embed);
+    if (siteView?.htmlFullScreen) exitGuestHtmlFullscreen(siteView);
+    if (fullscreen.active) {
+      fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
+      sendFullscreen();
+      if (siteView) sendSiteState();
+    }
+    syncViewBounds();
+  });
+  win.on('closed', () => { dropEmbed(); closeSiteView(); win = null; });
   const sourceTimer = isSmoke ? null : setInterval(maintainSources, 10 * 60_000);
   sourceTimer?.unref();
   app.on('before-quit', () => {
     maintenance.abort();
     clearInterval(sourceTimer);
     dropEmbed();
+    closeSiteView();
     resolver.close();
   });
   await win.loadURL(APP_URL);

@@ -1,0 +1,188 @@
+import { isIP } from 'node:net';
+
+export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export function publicHttpsUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+        !url.hostname.includes('.') || isIP(url.hostname) ||
+        /\.(localhost|local|internal|lan|test)$/i.test(url.hostname)) {
+      return '';
+    }
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizeExternalId(raw) {
+  return String(raw ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 96);
+}
+
+export function qualityLabelFor(height) {
+  const n = Number(height) || 0;
+  if (n >= 2160) return '4K';
+  if (n >= 1440) return '1440p';
+  if (n >= 1080) return '1080p';
+  if (n >= 720) return '720p';
+  return n > 0 ? `${n}p` : 'Adaptive';
+}
+
+export function isChallengeResponse(status, headers, body = '') {
+  const cf = headers?.get?.('cf-mitigated') || '';
+  if (cf) return true;
+  if (status === 403 || status === 503) {
+    if (/Just a moment\.\.\.|challenge-platform|cf-turnstile|Verify you are human|ddos-guard/i.test(body)) return true;
+  }
+  if (/\.within\.website\/x\/cmd\/anubis|Making sure you(&#39;|')re not a bot/i.test(body)) return true;
+  return false;
+}
+
+function combineSignals(signal, timeoutMs) {
+  const timer = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timer;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([signal, timer]);
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+  timer.addEventListener('abort', onAbort, { once: true });
+  return controller.signal;
+}
+
+export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024, maxRedirects = 3, extraInit = {} } = {}) {
+  let current = publicHttpsUrl(url);
+  if (!current) return { ok: false, status: 0, url: '', contentType: '', headers: null, bytes: null };
+  const combined = combineSignals(signal, timeoutMs);
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    let response;
+    try {
+      response = await fetch(current, {
+        ...extraInit,
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept': 'text/html,application/json,application/vnd.apple.mpegurl,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          ...headers,
+        },
+        redirect: 'manual',
+        signal: combined,
+      });
+    } catch {
+      return { ok: false, status: 0, url: current, contentType: '', headers: null, bytes: null };
+    }
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      await response.body?.cancel?.().catch(() => {});
+      if (!location || hop === maxRedirects) {
+        return { ok: false, status: response.status, url: current, contentType: '', headers: response.headers, bytes: null };
+      }
+      let nextUrl = '';
+      try { nextUrl = publicHttpsUrl(new URL(location, current).href); } catch { nextUrl = ''; }
+      if (!nextUrl) return { ok: false, status: 0, url: current, contentType: '', headers: response.headers, bytes: null, blocked: 'ssrf' };
+      current = nextUrl;
+      continue;
+    }
+    const contentType = response.headers.get('content-type') || '';
+    if (!response.body) {
+      return { ok: response.ok, status: response.status, url: current, contentType, headers: response.headers, bytes: new Uint8Array(0) };
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, status: 413, url: current, contentType, headers: response.headers, bytes: null };
+        }
+        chunks.push(value);
+      }
+    } catch {
+      await reader.cancel().catch(() => {});
+      return { ok: false, status: 0, url: current, contentType, headers: response.headers, bytes: null };
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: response.ok, status: response.status, url: current, contentType, headers: response.headers, bytes: merged };
+  }
+  return { ok: false, status: 0, url: current, contentType: '', headers: null, bytes: null };
+}
+
+export async function fetchText(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024 } = {}) {
+  const res = await fetchSafeBytes(url, { headers, timeoutMs, signal, maxBytes });
+  if (!res.bytes) return { ok: false, status: res.status, url: res.url, contentType: res.contentType, text: '', blocked: res.blocked };
+  const text = new TextDecoder().decode(res.bytes);
+  if (isChallengeResponse(res.status, res.headers, text)) {
+    return { ok: false, status: res.status, url: res.url, contentType: res.contentType, text: '', blocked: 'challenge' };
+  }
+  return { ok: res.ok, status: res.status, url: res.url, contentType: res.contentType, text };
+}
+
+export async function fetchJson(url, opts = {}) {
+  const res = await fetchText(url, {
+    ...opts,
+    headers: { Accept: 'application/json, */*;q=0.8', ...(opts.headers || {}) },
+  });
+  if (!res.ok) return { ...res, data: null };
+  try {
+    return { ...res, data: JSON.parse(res.text) };
+  } catch {
+    return { ...res, ok: false, data: null };
+  }
+}
+
+export function parseHlsMaster(manifest) {
+  if (typeof manifest !== 'string' || !manifest.trimStart().startsWith('#EXTM3U')) {
+    return { valid: false, height: 0, qualityLabel: 'Adaptive', codec: '', audioLanguages: [] };
+  }
+  let maxHeight = 0;
+  let codec = '';
+  const audioLanguages = new Set();
+  for (const line of manifest.split(/\r?\n/)) {
+    if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      const resMatch = /RESOLUTION=\d+x(\d+)/i.exec(line);
+      const h = resMatch ? Number(resMatch[1]) : 0;
+      if (h > maxHeight) {
+        maxHeight = h;
+        const codecMatch = /CODECS="([^"]+)"/i.exec(line);
+        if (codecMatch) codec = codecMatch[1];
+      }
+    } else if (line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line)) {
+      const lang = /LANGUAGE="([^"]+)"/i.exec(line)?.[1] || /NAME="([^"]+)"/i.exec(line)?.[1];
+      if (lang) audioLanguages.add(lang);
+    }
+  }
+  return {
+    valid: true,
+    height: maxHeight,
+    qualityLabel: qualityLabelFor(maxHeight),
+    codec,
+    audioLanguages: [...audioLanguages],
+  };
+}
+
+export async function probeHlsMaster(url, { headers = {}, timeoutMs = 5500, signal } = {}) {
+  const res = await fetchText(url, { headers, timeoutMs, signal });
+  if (!res.ok) return { valid: false, blocked: res.blocked };
+  return parseHlsMaster(res.text);
+}
+
+export function decodeHtmlEntities(str = '') {
+  return String(str)
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .trim();
+}
