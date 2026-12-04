@@ -70,6 +70,24 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # electron-builder publishes to an existing tag: GitHub rejects a published
+      # (non-draft) release whose tag is not there yet. Create the tag first, and
+      # reuse it when it is already present.
+      - name: Create the release tag
+        if: steps.released.outputs.exists == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
+            echo "::notice::Tag v$VERSION already exists."
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/v$VERSION" \
+              -f sha="$GITHUB_SHA"
+          fi
+
       - name: Build the installer
         id: build
         shell: bash
