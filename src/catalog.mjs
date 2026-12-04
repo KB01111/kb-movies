@@ -39,6 +39,12 @@ function countryName(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+// A title whose origin was detected from a language rather than a country keeps its
+// real country, so the decision is stored as a flag and honoured by every read.
+function hiddenOrigin(media) {
+  return Boolean(media?.excluded) || isIndianOrigin(media);
+}
+
 function pickHigherQuality(a = '', b = '') {
   return (QUALITY_RANK[b] || 0) > (QUALITY_RANK[a] || 0) ? b : a;
 }
@@ -66,7 +72,9 @@ function toTitle(item, type) {
     genres: Array.isArray(item.genres) ? item.genres.slice(0, 6) : Array.isArray(item.genre) ? item.genre.slice(0, 6) : [],
     rating: Number(item.imdbRating) || null,
     country: countryName(item.country),
-    popularity: Number(item.popularity) || 0,
+    // Discovery reports popularity and adapters rarely do. Omitting it when absent
+    // keeps the ranking already recorded for the title instead of resetting it to 0.
+    ...(Number(item.popularity) > 0 ? { popularity: Number(item.popularity) } : {}),
     providers: [],
     maxQuality: '',
   };
@@ -143,6 +151,7 @@ export class Catalog {
       ORDER BY CASE WHEN id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 5
     `);
     this.upsertIndex = this.db.prepare('INSERT OR REPLACE INTO movie_index VALUES (?, ?, ?, ?, ?, ?, ?)');
+    this.removeIndex = this.db.prepare('DELETE FROM movie_index WHERE id = ?');
     this.clearGenres = this.db.prepare('DELETE FROM movie_genre WHERE id = ?');
     this.addGenre = this.db.prepare('INSERT OR IGNORE INTO movie_genre VALUES (?, ?)');
     this.migrateIndex();
@@ -198,9 +207,17 @@ export class Catalog {
 
   // Every stored title is mirrored into the search index and its genre table, so
   // search and category browsing answer from this device without a network round trip.
+  // An excluded title keeps its record, so it can still be opened deliberately, but it
+  // leaves the index so no suggestion path can return it, including a reindex.
   indexMovie(movie) {
-    const norm = normTitle(movie?.title);
-    if (!movie?.id || !norm) return;
+    if (!movie?.id) return;
+    if (hiddenOrigin(movie)) {
+      this.removeIndex.run(movie.id);
+      this.clearGenres.run(movie.id);
+      return;
+    }
+    const norm = normTitle(movie.title);
+    if (!norm) return;
     this.upsertIndex.run(
       movie.id, norm, String(movie.year || '').slice(0, 4), movie.type === 'series' ? 'series' : 'movie',
       Number(movie.popularity) || 0, Number(movie.rating) || 0, Date.now(),
@@ -249,11 +266,17 @@ export class Catalog {
       ? ` ORDER BY CASE WHEN i.norm_title = ? THEN 0 WHEN i.norm_title LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, ${ranking}`
       : ` ORDER BY ${ranking}`;
     const relevance = tokens.length ? [normTitle(query), `${escapeLike(normTitle(query))}%`] : [];
+    // Excluded titles are dropped after the query runs, so read past the requested
+    // window: a page of filtered rows must not hide the eligible one behind them.
+    const window = Math.min((start + size) * 2 + 20, 400);
     const rows = this.db.prepare(`
       SELECT m.data FROM movie m JOIN movie_index i ON i.id = m.id
-      ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}${order} LIMIT ? OFFSET ?
-    `).all(...params, ...relevance, size, start);
-    return rows.map(row => JSON.parse(row.data)).filter(media => !isIndianOrigin(media));
+      ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}${order} LIMIT ?
+    `).all(...params, ...relevance, window);
+    return rows
+      .map(row => JSON.parse(row.data))
+      .filter(media => !hiddenOrigin(media))
+      .slice(start, start + size);
   }
 
   searchLocal(query, { type = '', genre = '', limit = 8 } = {}) {
@@ -279,15 +302,19 @@ export class Catalog {
     return merged;
   }
 
-  // A title stored before origin filtering existed is updated in place when
-  // discovery reports where it comes from, so the local index stops suggesting it.
+  // A title stored before origin filtering existed, or one whose origin only shows in
+  // its language, is flagged in place so the local index stops suggesting it.
   markIndianOrigin(item) {
     const id = item.imdb_id ?? item.id;
     const known = imdbId(id) ? this.readMovie.get(id) : null;
     if (!known) return;
     const stored = JSON.parse(known.data);
-    if (countryName(stored.country)) return;
-    this.store({ ...stored, country: countryName(item.country) || 'India' });
+    if (stored.excluded) return;
+    this.store({
+      ...stored,
+      ...(countryName(stored.country) ? {} : { country: countryName(item.country) || 'India' }),
+      excluded: true,
+    });
   }
 
   ingestProviderItem(item) {
@@ -324,7 +351,9 @@ export class Catalog {
     // A provider item inherits the origin already known for its canonical title, so a
     // title filtered out of Cinemeta cannot re-enter through another adapter.
     const known = this.readMovie.get(canonicalId);
-    const country = countryName(item.country) || (known ? countryName(JSON.parse(known.data).country) : '');
+    const knownRecord = known ? JSON.parse(known.data) : null;
+    if (knownRecord?.excluded) return null;
+    const country = countryName(item.country) || countryName(knownRecord?.country);
     if (isIndianOrigin({ ...item, country })) return null;
 
     const providerEntry = {
@@ -401,12 +430,11 @@ export class Catalog {
           }
           const title = toTitle(item, type);
           if (!title) continue;
-          const stored = this.store(title);
-          // Every title is indexed for local search; only the ones in the requested
-          // category are returned. New releases filter here because Cinemeta's year
-          // catalogue accepts a year rather than a genre.
-          if (category && !canonicalGenres(stored.genres).includes(category)) continue;
-          titles.set(stored.id, stored);
+          const known = this.readMovie.get(title.id);
+          if (known && JSON.parse(known.data).excluded) continue;
+          // Every title is indexed for local search; the requested category is applied
+          // by browseCatalog, which keeps the upstream page size for paging.
+          titles.set(title.id, this.store(title));
         }
         this.db.exec('COMMIT');
       } catch (error) {
@@ -415,7 +443,7 @@ export class Catalog {
       }
       return [...titles.values()];
     }).catch(error => {
-      const local = this.browseLibrary({ query, genre: category, type, limit: 100 });
+      const local = this.browseLibrary({ query, genre: category, type, limit: 100, offset });
       if (local.length) return { items: local, stale: true };
       throw error;
     });
@@ -435,7 +463,9 @@ export class Catalog {
     if (source === 'cinemeta') {
       const res = await this.browse(section, trimmed, safeOffset, type, category);
       return {
-        items: this.supplementLibrary(res.items, { query: trimmed, genre: category, type, offset: safeOffset }),
+        // Filtering by category happens here, so hasMore and nextOffset keep using the
+        // upstream page size rather than the number of matches left after filtering.
+        items: this.supplementLibrary(byCategory(res.items), { query: trimmed, genre: category, type, offset: safeOffset }),
         stale: Boolean(res.stale),
         hasMore: !res.stale && res.items.length >= 20,
         nextPage: safePage + 1,
@@ -492,7 +522,12 @@ export class Catalog {
     const tasks = [
       this.browse(section, trimmed, safeOffset, type, category).then(res => {
         providerStatus.cinemeta = res.stale ? 'cached' : 'ok';
-        return { items: res.items, hasMore: !res.stale && res.items.length >= 20, stale: Boolean(res.stale), offsetDelta: res.items.length };
+        return {
+          items: byCategory(res.items),
+          hasMore: !res.stale && res.items.length >= 20,
+          stale: Boolean(res.stale),
+          offsetDelta: res.items.length,
+        };
       }).catch(() => {
         providerStatus.cinemeta = 'error';
         return { items: [], hasMore: false, stale: false, offsetDelta: 0 };

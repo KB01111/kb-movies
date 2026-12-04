@@ -498,7 +498,8 @@ function showDirectory(directory) {
   filterRows();
 }
 
-function titleGrid(section, filter, type, result, revision, source = activeSource, genre = activeGenre) {
+function titleGrid(section, filter, type, result, revision) {
+  const genre = activeGenre;
   const block = element('section');
   if (result.stale) block.append(element('p', 'Showing cached titles.', 'notice'));
   if (!result.items.length) {
@@ -529,7 +530,7 @@ function titleGrid(section, filter, type, result, revision, source = activeSourc
     more.disabled = true;
     more.textContent = 'Loading…';
     try {
-      const nextRes = await api.browseCatalog({ section, filter, offset, page: nextPage, type, source, genre });
+      const nextRes = await api.browseCatalog({ section, filter, offset, page: nextPage, type, source: activeSource, genre });
       if (revision !== viewRevision) return;
       offset = nextRes.nextOffset ?? (offset + nextRes.items.length);
       nextPage = nextRes.nextPage ?? (nextPage + 1);
@@ -614,7 +615,7 @@ async function showPage(next = page, filter = '', force = false) {
         const items = result.status === 'fulfilled' ? result.value.items : [];
         const count = items.length ? element('p', `${items.length} ${items.length === 1 ? 'title' : 'titles'}`) : null;
         content.append(heading(index ? 'Series' : 'Movies', count),
-          result.status === 'fulfilled' ? titleGrid('popular', filter, type, result.value, revision, activeSource, activeGenre)
+          result.status === 'fulfilled' ? titleGrid('popular', filter, type, result.value, revision)
             : button('Retry', () => showPage('popular', filter)));
       });
       return;
@@ -653,7 +654,7 @@ async function showPage(next = page, filter = '', force = false) {
       heading(title, switchSeries, 'h1'),
       providerBar(() => void showPage(next)),
       categoryBar(() => void showPage(next)),
-      titleGrid(section, '', type, result, revision, activeSource, activeGenre),
+      titleGrid(section, '', type, result, revision),
     );
   } catch {
     if (revision !== viewRevision) return;
@@ -1116,7 +1117,10 @@ search.addEventListener('keydown', event => {
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault();
     const step = event.key === 'ArrowDown' ? 1 : -1;
-    suggestionIndex = (suggestionIndex + step + suggestionNodes.length) % suggestionNodes.length;
+    // The first press selects an end of the list; later presses wrap around.
+    suggestionIndex = suggestionIndex < 0
+      ? (step > 0 ? 0 : suggestionNodes.length - 1)
+      : (suggestionIndex + step + suggestionNodes.length) % suggestionNodes.length;
     paintSuggestion();
     suggestionNodes[suggestionIndex].scrollIntoView({ block: 'nearest' });
     return;

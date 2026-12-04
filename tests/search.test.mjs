@@ -30,21 +30,24 @@ test('Indian titles are recognised from country and language metadata', () => {
   assert.equal(isIndianOrigin(null), false);
 });
 
-test('the local index answers searches, ranks the closest title first and browses by category', () => {
+test('the local index ranks the exact title first and browses by category', () => {
   const catalog = new Catalog(':memory:');
   try {
-    catalog.store(movie('tt0133093', 'The Matrix', '1999', ['Action', 'Sci-Fi'], { rating: 8.7 }));
-    catalog.store(movie('tt0234215', 'The Matrix Reloaded', '2003', ['Action', 'Sci-Fi'], { rating: 7.2 }));
+    // The sequel is rated higher, so only relevance can put the exact title first,
+    // and only rating order can put the sequel first when browsing the category.
+    catalog.store(movie('tt0133093', 'The Matrix', '1999', ['Action', 'Sci-Fi'], { rating: 7.1 }));
+    catalog.store(movie('tt0234215', 'The Matrix Reloaded', '2003', ['Action', 'Sci-Fi'], { rating: 8.4 }));
     catalog.store(movie('tt0109830', 'Forrest Gump', '1994', ['Drama', 'Romance'], { rating: 8.8 }));
 
-    assert.equal(catalog.searchLocal('matrix')[0].id, 'tt0133093');
+    assert.equal(catalog.searchLocal('the matrix')[0].id, 'tt0133093');
+    assert.equal(catalog.searchLocal('matrix').length, 2);
     assert.equal(catalog.searchLocal('matr').length, 2);
     assert.deepEqual(catalog.searchLocal('matrix rel').map(item => item.id), ['tt0234215']);
     assert.deepEqual(catalog.searchLocal('matrix', { type: 'series' }), []);
     assert.deepEqual(catalog.searchLocal('matrix', { genre: 'Drama' }), []);
     assert.deepEqual(catalog.browseLibrary({ genre: 'Romance' }).map(item => item.id), ['tt0109830']);
     assert.deepEqual(catalog.browseLibrary({ genre: 'Sci-Fi', type: 'movie' }).map(item => item.id),
-      ['tt0133093', 'tt0234215']);
+      ['tt0234215', 'tt0133093']);
   } finally {
     catalog.db.close();
   }
@@ -107,7 +110,31 @@ test('search still answers from the local index when every provider is offline',
   assert.deepEqual(result.items.map(item => item.title), ['The Godfather']);
 });
 
-test('bingebangAdapter.search falls back to the search page and keeps multi-word matches', async () => {
+test('an origin detected from language stays excluded despite a foreign country', () => {
+  const catalog = new Catalog(':memory:');
+  try {
+    catalog.store({
+      id: 'tt9000002', type: 'movie', title: 'Monsoon Wedding', year: '2001',
+      country: 'United States', genres: ['Drama'], rating: 7.4,
+    });
+    assert.equal(catalog.browseLibrary({ genre: 'Drama' }).length, 1);
+
+    // The record keeps its real country; the exclusion is its own flag, because the
+    // language that gave the origin away is not stored on the title.
+    catalog.markIndianOrigin({ imdb_id: 'tt9000002', name: 'Monsoon Wedding', country: 'United States', language: 'hi' });
+
+    assert.deepEqual(catalog.searchLocal('monsoon'), []);
+    assert.deepEqual(catalog.browseLibrary({ genre: 'Drama' }), []);
+    assert.equal(catalog.ingestProviderItem({
+      provider: 'cno', externalId: '700001', type: 'movie', title: 'Monsoon Wedding', year: '2001',
+      imdbId: 'tt9000002', genres: ['Drama'], pageUrl: 'https://cno.to/movie/700001',
+    }), null);
+  } finally {
+    catalog.db.close();
+  }
+});
+
+test('bingebangAdapter.search falls back to the search page and keeps reordered matches', async () => {
   const originalFetch = globalThis.fetch;
   try {
     globalThis.fetch = async url => {
@@ -117,7 +144,8 @@ test('bingebangAdapter.search falls back to the search page and keeps multi-word
         : '<html><body>no cards here</body></html>';
       return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
     };
-    const res = await bingebangAdapter.search({ query: 'Dune Part', type: 'movie' });
+    // "Part Dune" is not a contiguous substring of the title, so only token matching finds it.
+    const res = await bingebangAdapter.search({ query: 'Part Dune', type: 'movie' });
     assert.deepEqual(res.items.map(item => item.title), ['Dune Part Two']);
   } finally {
     globalThis.fetch = originalFetch;

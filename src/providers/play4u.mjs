@@ -1,4 +1,4 @@
-import { BROWSER_UA, fetchJson, fetchText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, fetchJson, fetchText, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://play4u.org';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -21,10 +21,7 @@ export function unsealPlay4u(raw, sealKey = 'pa4u-stream-seal-v1') {
 }
 
 function origin(raw) {
-  if (typeof raw?.country === 'string') return raw.country;
-  if (typeof raw?.country_name === 'string') return raw.country_name;
-  if (Array.isArray(raw?.origin_country)) return raw.origin_country.filter(Boolean).join(', ');
-  return '';
+  return firstText(raw?.country, raw?.country_name, raw?.origin_country);
 }
 
 function toCatalogItem(raw, fallbackType = 'movie') {
@@ -48,8 +45,7 @@ function toCatalogItem(raw, fallbackType = 'movie') {
     rating: Number(raw.rating || raw.imdb_rating) || null,
     genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 6) : [],
     country: origin(raw),
-    language: typeof raw.original_language === 'string' ? raw.original_language
-      : typeof raw.language === 'string' ? raw.language : '',
+    language: firstText(raw.original_language, raw.language),
     popularity: Number(raw.popularity) || 0,
     imdbId: imdb && /^tt\d{7,12}$/.test(imdb) ? imdb : null,
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,

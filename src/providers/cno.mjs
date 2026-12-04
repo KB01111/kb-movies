@@ -1,4 +1,4 @@
-import { BROWSER_UA, fetchJson, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, fetchJson, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://cno.to';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -11,9 +11,7 @@ function tmdbImage(path, size = 'w500') {
 }
 
 function origin(raw) {
-  if (typeof raw?.country === 'string') return raw.country;
-  if (Array.isArray(raw?.origin_country)) return raw.origin_country.filter(Boolean).join(', ');
-  return '';
+  return firstText(raw?.country, raw?.origin_country);
 }
 
 function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
@@ -40,8 +38,7 @@ function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
     rating: Number(raw.rating) || null,
     genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 6) : [],
     country: origin(raw),
-    language: typeof raw.original_language === 'string' ? raw.original_language
-      : typeof raw.language === 'string' ? raw.language : '',
+    language: firstText(raw.original_language, raw.language),
     popularity: Number(raw.popularity) || 0,
     imdbId,
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
