@@ -1,6 +1,6 @@
 # KB Movies
 
-Windows desktop app for finding and streaming movies and series from a single library. The Windows x64 portable executable is built into `release/`.
+Windows desktop app for finding and streaming movies and series from a single library. The Windows x64 installer is built and published from `master` by CI.
 
 ## Run from source
 
@@ -11,7 +11,7 @@ npm ci
 npm start
 ```
 
-`npm run dist` builds the portable Windows x64 executable. `npm run release` builds the same package and publishes it to GitHub Releases. `npm test` checks directory parsing, source ranking, and local persistence. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` checks live movies, source fallback, and resume. `npm run smoke:series` checks series discovery, season selection, episode playback, seeking, resume, and playback of the next episode.
+`npm run dist` builds the Windows x64 installer locally. Pushes to `master` build and publish it from CI; see [Releases](#releases). `npm test` checks directory parsing, source ranking, and local persistence. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` checks live movies, source fallback, and resume. `npm run smoke:series` checks series discovery, season selection, episode playback, seeking, resume, and playback of the next episode.
 
 If Electron reports that the workspace ACL prevents its sandbox from reading the development binary, grant read and execute access on that directory.
 
@@ -39,11 +39,13 @@ Provider coverage and the resolution available for a title depend on current ups
 
 The installed app updates itself from this repository's GitHub Releases. `electron-updater` checks about eight seconds after launch and every four hours after that, downloads a newer release in the background, and installs it on quit. The sidebar shows the running version with a **Check for updates** action, a banner reports download progress, and **Restart and update** installs a downloaded build immediately. A failed background check stays silent so an offline launch is not interrupted; a check you start yourself always reports its result.
 
-```powershell
-npm run release
-```
+## Releases
 
-builds the package and publishes it, together with the `latest.yml` the updater verifies against, as a GitHub release. It needs `GH_TOKEN` in the environment and the release must be published rather than saved as a draft. electron-updater cannot sign in to a private repository, so the releases it reads have to live in a repository it can reach anonymously.
+`.github/workflows/release.yml` builds the installer for every push to `master`: it installs dependencies, runs `npm test`, builds the NSIS package on `windows-latest`, and publishes it, with the `latest.yml` the updater verifies against, as a GitHub release tagged `v<version>` from `package.json`. Releases are published rather than left as drafts, so installed copies pick them up on their next check.
+
+A push whose version has already been released still builds, and keeps the installer as a workflow artifact on the run, but does not overwrite the existing release. So a change ships by bumping `version` and `package-lock.json` in the pull request that carries it: merging that request publishes the new version. `npm run release` does the same from a local Windows checkout with `GH_TOKEN` set, and **Release** can also be started by hand from the Actions tab.
+
+The updater reads the release feed anonymously, so the repository holding the releases has to be public: `electron-updater` cannot sign in to a private repository.
 
 ## Sources
 

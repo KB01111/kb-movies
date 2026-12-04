@@ -53,7 +53,8 @@
     "publish": {
       "provider": "github",
       "owner": "KB01111",
-      "repo": "kb-movies"
+      "repo": "kb-movies",
+      "releaseType": "release"
     },
     "nsis": {
       "oneClick": "true",
