@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
+import { Worker } from 'node:worker_threads';
 import {
-  parseSubtitleCues, cuesToVtt, transformCues, estimateSync, autoScaleForFps,
+  parseSubtitleCues, cuesToVtt, transformCues, estimateSync, sampleCues, autoScaleForFps,
   fpsScaleForCues, chooseCandidate, modernSearchUrl, legacySearchUrl, legacyCandidate, createSubtitleService,
   decodeSubtitleBytes,
 } from '../src/subtitles.cjs';
+import { MAX_SYNC_CUES } from '../src/subtitle-limits.cjs';
 
 const clock = seconds => {
   const ms = Math.round(seconds * 1000);
@@ -106,6 +108,52 @@ test('automatic sync leaves unrelated or one-sided subtitles alone', () => {
   assert.equal(estimateSync(unrelated, reference).confident, false);
   const sparse = [{ start: 10, end: 12, text: 'One line' }];
   assert.equal(estimateSync(dialogue({ offset: 20 }), sparse).confident, false);
+});
+
+test('sync sampling bounds dense cue lists and keeps the whole timeline', () => {
+  const dense = Array.from({ length: 20_000 }, (_, index) => ({
+    start: index * 10, end: index * 10 + 2, text: `Line ${index}`,
+  }));
+  const sampled = sampleCues(dense);
+  assert.equal(sampled.length, MAX_SYNC_CUES);
+  assert.equal(sampled[0], dense[0]);
+  assert.equal(sampled.at(-1), dense.at(-1));
+  for (let index = 1; index < sampled.length; index += 1) {
+    assert.ok(sampled[index].start >= sampled[index - 1].start);
+  }
+  const short = dense.slice(0, 100);
+  assert.equal(sampleCues(short), short);
+});
+
+test('automatic sync still finds an offset in a 20k-cue pair', () => {
+  const dense = Array.from({ length: 20_000 }, (_, index) => ({
+    start: index * 10, end: index * 10 + 2, text: `Line ${index}`,
+  }));
+  const shifted = dense.map(cue => ({ ...cue, start: cue.start + 7.5, end: cue.end + 7.5 }));
+  const estimate = estimateSync(shifted, dense);
+  assert.equal(estimate.confident, true);
+  assert.ok(Math.abs(estimate.offset + 7.5) <= 0.25, `offset ${estimate.offset}`);
+});
+
+test('sync worker bounds dense reference work', { timeout: 20_000 }, async () => {
+  const dense = Array.from({ length: 20_000 }, (_, index) => ({
+    start: index * 10, end: index * 10 + 2, text: `Line ${index}`,
+  }));
+  const reference = dense.map(cue => ({ ...cue, start: cue.start + 7.5, end: cue.end + 7.5 }));
+  const result = await new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('../src/subtitle-sync-worker.cjs', import.meta.url), {
+      workerData: {
+        cues: dense,
+        references: [vtt(reference)],
+        options: {},
+      },
+    });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+  });
+  assert.ok(result);
+  assert.equal(result.confident, true);
+  assert.ok(Math.abs(result.offset - 7.5) <= 0.25, `offset ${result.offset}`);
 });
 
 test('frame-rate helper only returns plausible corrections', () => {

@@ -1,6 +1,10 @@
 'use strict';
 
 const MAX_VTT_BYTES = 4 * 1024 * 1024;
+// The timing search is O(cues x offsets). Dense 20k-cue files are rare, but
+// sampling keeps each reference well under a second of worker CPU while still
+// covering the whole runtime for offset and frame-rate detection.
+const MAX_SYNC_CUES = 1000;
 
 async function readVttBody(response) {
   if (!response.ok || !response.body) return '';
@@ -26,4 +30,4 @@ async function readVttBody(response) {
   }
 }
 
-module.exports = { MAX_VTT_BYTES, readVttBody };
+module.exports = { MAX_SYNC_CUES, MAX_VTT_BYTES, readVttBody };

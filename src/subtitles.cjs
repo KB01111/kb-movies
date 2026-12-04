@@ -11,7 +11,7 @@
 const { createHash } = require('node:crypto');
 const { join } = require('node:path');
 const { Worker } = require('node:worker_threads');
-const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
+const { MAX_SYNC_CUES, MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
 const { gunzipSync } = require('node:zlib');
 const { fetchSafeBytes, publicHttpsUrl } = require('./providers/http.mjs');
 
@@ -371,11 +371,27 @@ function scaleCues(cues, scale) {
   return cues.map(cue => ({ start: cue.start * scale, end: cue.end * scale, text: cue.text }));
 }
 
+// Keep the estimator's cost bounded for pathological subtitle files. A uniform
+// sample preserves the first and last cue and spreads the rest across the full
+// runtime, which is what the offset and frame-rate search needs.
+function sampleCues(cues, max = MAX_SYNC_CUES) {
+  if (!Array.isArray(cues) || cues.length <= max) return cues;
+  const limit = Math.max(2, Math.floor(max));
+  const sampled = new Array(limit);
+  const stride = (cues.length - 1) / (limit - 1);
+  for (let index = 0; index < limit; index += 1) {
+    sampled[index] = cues[Math.round(index * stride)];
+  }
+  return sampled;
+}
+
 function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 } = {}) {
   const identity = { scale: 1, offset: 0, dice: 0, coverage: 0, matched: 0, overlap: 0, confident: false, identityConfirmed: false };
   if (!Array.isArray(candidateCues) || !Array.isArray(referenceCues) || !candidateCues.length || !referenceCues.length) {
     return identity;
   }
+  candidateCues = sampleCues(candidateCues);
+  referenceCues = sampleCues(referenceCues);
   const reference = mergeIntervals(referenceCues);
   const candidate = mergeIntervals(candidateCues);
   const referenceDuration = totalDuration(reference);
@@ -824,7 +840,7 @@ function createSubtitleService({
     return task;
   }
 
-  return { find, estimateSync, parseSubtitleCues, cuesToVtt, transformCues };
+  return { find, estimateSync, parseSubtitleCues, sampleCues, cuesToVtt, transformCues };
 }
 
 module.exports = {
@@ -833,6 +849,7 @@ module.exports = {
   cuesToVtt,
   transformCues,
   estimateSync,
+  sampleCues,
   autoScaleForFps,
   fpsScaleForCues,
   normalizeLanguage,
