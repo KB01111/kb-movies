@@ -66,8 +66,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          published=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp \
-            --jq "[.[][] | select(.tag_name == \"v$VERSION\" and .draft == false)] | length")
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+            --json tagName,isDraft \
+            --jq "[.[] | select(.tagName == \"v$VERSION\" and .isDraft == false)] | length")
           if [ "$published" -gt 0 ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
