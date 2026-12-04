@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { FmhyDirectory } from './fmhy-directory.mjs';
-import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, released, watched } from './episodes.mjs';
+import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, nextReleaseAt, released, releaseRefreshDue, watched } from './episodes.mjs';
 import { getProviders, getProvider, browseProvider, searchProviders, getProviderDetails } from './providers/registry.mjs';
 import { canonicalGenres, GENRES } from './genres.mjs';
 import { isIndianOrigin } from './region.mjs';
@@ -157,6 +157,7 @@ export class Catalog {
       CREATE INDEX IF NOT EXISTS movie_genre_genre ON movie_genre (genre, id);
     `);
     this.pending = new Map();
+    this.seriesRetryAt = new Map();
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
     this.writeCache = this.db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)');
     this.sources = new FmhyDirectory(this.readCache, this.writeCache);
@@ -757,75 +758,108 @@ export class Catalog {
     }
   }
 
-  series(id) {
-    return this.cached(`series:${id}`, 6 * 3_600_000, async () => {
-      const providerKey = parseProviderTitleId(id);
-      if (providerKey) {
-        const existing = this.readMovie.get(id);
-        const stored = existing && JSON.parse(existing.data);
-        const ref = stored?.providers?.find(p => p.id === providerKey.provider);
-        const detail = await getProviderDetails(providerKey.provider, {
-          externalId: providerKey.externalId, type: 'series', pageUrl: ref?.pageUrl,
-        });
-        if (!detail) throw new Error('Series metadata unavailable.');
-        // If provider resolved an IMDb ID and has no episodes yet, we can enrich from Cinemeta too.
-        let videos = detail.episodes || [];
-        if (!videos.length && imdbId(detail.imdbId)) {
-          const cm = await fetchResource(`${CINEMETA}/meta/series/${detail.imdbId}.json`).catch(() => null);
-          if (Array.isArray(cm?.meta?.videos)) {
-            videos = cm.meta.videos
-              .filter(v => !v?.id || String(v.id).startsWith(`${detail.imdbId}:`))
-              .map(({ id: _cmId, ...rest }) => rest);
-          }
-        }
-        const title = this.store({
-          ...(stored || {}),
-          id,
-          type: 'series',
-          title: detail.title || stored?.title || providerKey.externalId,
-          year: detail.year || stored?.year || '',
-          imdbId: imdbId(detail.imdbId) ? detail.imdbId : (stored?.imdbId || null),
-          tmdbId: detail.tmdbId || stored?.tmdbId || null,
-          poster: httpsUrl(detail.poster) || stored?.poster || '',
-          backdrop: httpsUrl(detail.backdrop) || stored?.backdrop || '',
-          logo: httpsUrl(detail.logo) || stored?.logo || '',
-          description: detail.overview || stored?.description || '',
-          runtime: detail.runtime || stored?.runtime || '',
-          genres: detail.genres?.length ? detail.genres : (stored?.genres || []),
-          rating: detail.rating || stored?.rating || null,
-          providers: mergeProviders(stored?.providers, [{
-            id: providerKey.provider,
-            name: getProvider(providerKey.provider)?.name || providerKey.provider,
-            domain: getProvider(providerKey.provider)?.domains?.[0] || '',
-            externalId: providerKey.externalId,
-            pageUrl: httpsUrl(detail.pageUrl) || ref?.pageUrl || '',
-            maxQuality: detail.maxQuality || ref?.maxQuality || '',
-          }]),
-          maxQuality: pickHigherQuality(stored?.maxQuality, detail.maxQuality),
-        });
-        return { title, episodes: normalizeEpisodes(id, videos) };
-      }
+  seriesRefreshDue(key, now = Date.now()) {
+    const cached = this.readCache.get(key);
+    if (!cached) return false;
+    try {
+      return releaseRefreshDue(JSON.parse(cached.data)?.episodes, cached.refreshed, now);
+    } catch {
+      return false;
+    }
+  }
 
-      const { meta } = await fetchResource(`${CINEMETA}/meta/series/${id}.json`);
-      const title = toTitle(meta, 'series');
-      if (!title || title.id !== id) throw new Error('Series metadata did not match.');
-      return { title: this.store(title), episodes: normalizeEpisodes(id, meta.videos) };
-    }).then(result => result.items);
+  async providerSeries(id, providerKey) {
+    const existing = this.readMovie.get(id);
+    const stored = existing && JSON.parse(existing.data);
+    const ref = stored?.providers?.find(p => p.id === providerKey.provider);
+    const detail = await getProviderDetails(providerKey.provider, {
+      externalId: providerKey.externalId, type: 'series', pageUrl: ref?.pageUrl,
+    });
+    if (!detail) throw new Error('Series metadata unavailable.');
+    // If provider resolved an IMDb ID and has no episodes yet, we can enrich from Cinemeta too.
+    let videos = detail.episodes || [];
+    if (!videos.length && imdbId(detail.imdbId)) {
+      const cm = await fetchResource(`${CINEMETA}/meta/series/${detail.imdbId}.json`).catch(() => null);
+      if (Array.isArray(cm?.meta?.videos)) {
+        videos = cm.meta.videos
+          .filter(v => !v?.id || String(v.id).startsWith(`${detail.imdbId}:`))
+          .map(({ id: _cmId, ...rest }) => rest);
+      }
+    }
+    const title = this.store({
+      ...(stored || {}),
+      id,
+      type: 'series',
+      title: detail.title || stored?.title || providerKey.externalId,
+      year: detail.year || stored?.year || '',
+      imdbId: imdbId(detail.imdbId) ? detail.imdbId : (stored?.imdbId || null),
+      tmdbId: detail.tmdbId || stored?.tmdbId || null,
+      poster: httpsUrl(detail.poster) || stored?.poster || '',
+      backdrop: httpsUrl(detail.backdrop) || stored?.backdrop || '',
+      logo: httpsUrl(detail.logo) || stored?.logo || '',
+      description: detail.overview || stored?.description || '',
+      runtime: detail.runtime || stored?.runtime || '',
+      genres: detail.genres?.length ? detail.genres : (stored?.genres || []),
+      rating: detail.rating || stored?.rating || null,
+      providers: mergeProviders(stored?.providers, [{
+        id: providerKey.provider,
+        name: getProvider(providerKey.provider)?.name || providerKey.provider,
+        domain: getProvider(providerKey.provider)?.domains?.[0] || '',
+        externalId: providerKey.externalId,
+        pageUrl: httpsUrl(detail.pageUrl) || ref?.pageUrl || '',
+        maxQuality: detail.maxQuality || ref?.maxQuality || '',
+      }]),
+      maxQuality: pickHigherQuality(stored?.maxQuality, detail.maxQuality),
+    });
+    return { title, episodes: normalizeEpisodes(id, videos) };
+  }
+
+  async cinemetaSeries(id) {
+    const { meta } = await fetchResource(`${CINEMETA}/meta/series/${id}.json`);
+    const title = toTitle(meta, 'series');
+    if (!title || title.id !== id) throw new Error('Series metadata did not match.');
+    return { title: this.store(title), episodes: normalizeEpisodes(id, meta.videos) };
+  }
+
+  async series(id) {
+    const cacheKey = `series:${id}`;
+    const now = Date.now();
+    const retryAt = this.seriesRetryAt.get(cacheKey);
+    if (retryAt > now) {
+      const cached = this.readCache.get(cacheKey);
+      if (cached) return { ...JSON.parse(cached.data), stale: true, retryAt };
+    }
+    const force = this.seriesRefreshDue(cacheKey, now);
+    const result = await this.cached(cacheKey, 6 * 3_600_000, () => {
+      const providerKey = parseProviderTitleId(id);
+      return providerKey ? this.providerSeries(id, providerKey) : this.cinemetaSeries(id);
+    }, force);
+    const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
+    if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);
+    else this.seriesRetryAt.delete(cacheKey);
+    return { ...result.items, stale: result.stale, retryAt: nextRetryAt };
   }
 
   async seriesDetails(id) {
-    const { title, episodes } = await this.series(id);
+    const { title, episodes, stale, retryAt } = await this.series(id);
+    const now = Date.now();
     const positions = this.seriesPositions.all(`${id}:*`);
     const byId = new Map(positions.map(position => [position.id, position]));
-    const latest = positions.find(position => episodes.some(episode => episode.key === position.id && released(episode)));
+    const latest = positions.find(position => episodes.some(episode => episode.key === position.id && released(episode, now)));
     const last = latest && episodes.find(episode => episode.key === latest.id);
     const suggested = last
-      ? (watched(latest) ? nextEpisode(episodes, last) ?? last : last)
-      : episodes.find(episode => released(episode));
+      ? (watched(latest) ? nextEpisode(episodes, last, now) ?? last : last)
+      : episodes.find(episode => released(episode, now));
+    let nextRefreshAt = nextReleaseAt(episodes, now);
+    for (const { aired } of episodes) {
+      if (Number.isFinite(aired) && aired > now && (nextRefreshAt == null || aired < nextRefreshAt)) {
+        nextRefreshAt = aired;
+      }
+    }
     return {
-      title, suggestedKey: suggested?.key,
+      title, suggestedKey: suggested?.key, nextRefreshAt, stale, retryAt,
       episodes: episodes.map(episode => ({
-        ...episode, playable: released(episode), watched: watched(byId.get(episode.key)),
+        ...episode, playable: released(episode, now), watched: watched(byId.get(episode.key)),
         position: byId.get(episode.key) ?? null,
       })),
     };

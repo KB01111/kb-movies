@@ -24,6 +24,28 @@ function safeHttpsThumb(raw) {
   }
 }
 
+function parseAirDate(value) {
+  if (typeof value === 'string') {
+    const dateOnly = /^\s*(\d{4})-(\d{2})-(\d{2})\s*$/.exec(value);
+    if (dateOnly) {
+      const year = Number(dateOnly[1]);
+      const month = Number(dateOnly[2]);
+      const day = Number(dateOnly[3]);
+      const date = new Date(year, month - 1, day);
+      return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+        ? date.getTime()
+        : null;
+    }
+  }
+  const parsed = Date.parse(value ?? '');
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function startOfLocalDay(timestamp) {
+  const date = new Date(timestamp);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
 export function normalizeEpisodes(id, videos) {
   const episodes = new Map();
   for (const video of Array.isArray(videos) ? videos : []) {
@@ -32,7 +54,7 @@ export function normalizeEpisodes(id, videos) {
     if (!Number.isInteger(season) || !Number.isInteger(episode)) continue;
     const key = `${id}:${season}:${episode}`;
     if (!playbackKey(key) || video.id && video.id !== key || episodes.has(key)) continue;
-    const aired = Date.parse(video.released ?? video.firstAired ?? '');
+    const aired = parseAirDate(video.released ?? video.firstAired ?? '');
     episodes.set(key, {
       key, season, episode, title: video.title || video.name || `Episode ${episode}`,
       description: video.overview ?? video.description ?? '',
@@ -44,7 +66,41 @@ export function normalizeEpisodes(id, videos) {
     Number(a.season === 0) - Number(b.season === 0) || a.season - b.season || a.episode - b.episode);
 }
 
-export const released = (episode, now = Date.now()) => !episode.aired || episode.aired <= now;
+// Metadata air times are approximate and often timezone-shifted, so an episode
+// is available from the start of its local release day rather than its exact
+// scheduled minute. That matches how streaming services publish episodes and
+// avoids leaving a same-day drop greyed out until an upstream timestamp passes.
+export function released(episode, now = Date.now()) {
+  const aired = episode?.aired;
+  if (!Number.isFinite(aired)) return true;
+  return startOfLocalDay(aired) <= now;
+}
+
+// A cached series refresh is due once a release day starts after the cache was
+// written, or once the listed air time passes after a same-day refresh. This
+// picks up a newly listed episode as soon as its release day arrives instead of
+// waiting for the six-hour cache to expire.
+export function releaseRefreshDue(episodes, refreshed, now = Date.now()) {
+  if (!Number.isFinite(refreshed)) return false;
+  return (Array.isArray(episodes) ? episodes : []).some(episode => {
+    const aired = episode?.aired;
+    if (!Number.isFinite(aired)) return false;
+    const dayStart = startOfLocalDay(aired);
+    return (dayStart > refreshed && dayStart <= now) || (aired > refreshed && aired <= now);
+  });
+}
+
+// The earliest upcoming moment an episode becomes playable.
+export function nextReleaseAt(episodes, now = Date.now()) {
+  let next = null;
+  for (const episode of Array.isArray(episodes) ? episodes : []) {
+    const aired = episode?.aired;
+    if (!Number.isFinite(aired) || released(episode, now)) continue;
+    const dayStart = startOfLocalDay(aired);
+    if (dayStart > now && (next == null || dayStart < next)) next = dayStart;
+  }
+  return next;
+}
 
 export function watched(position) {
   return Boolean(position?.duration > 0 && position.seconds >= position.duration - Math.min(30, position.duration * 0.05));

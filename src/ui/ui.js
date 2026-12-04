@@ -48,6 +48,7 @@ let playback;
 let hls;
 let deadline;
 let osdTimer;
+let episodeRefreshTimer;
 let lastProgress = 0;
 let mainFullscreen = false;
 let siteState = { open: false, url: '', title: '', loading: false, canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false };
@@ -815,9 +816,10 @@ function genreChips(movie) {
   $('details-genres').replaceChildren(...nodes);
 }
 
-async function loadEpisodes(movie) {
+async function loadEpisodes(movie, { silent = false } = {}) {
   const list = $('episode-list');
-  list.replaceChildren(element('p', 'Loading episodes…', 'notice'));
+  clearEpisodeRefresh();
+  if (!silent) list.replaceChildren(element('p', 'Loading episodes…', 'notice'));
   try {
     const result = await api.seriesDetails(movie.id);
     if (selected !== movie || !details.open) return;
@@ -825,22 +827,50 @@ async function loadEpisodes(movie) {
     metaRow($('details-meta'), result.title, false);
     genreChips(result.title);
     $('details-desc').textContent = result.title.description;
+    scheduleEpisodeRefresh(movie, result.stale ? result.retryAt : result.nextRefreshAt);
     const seasons = [...new Set(result.episodes.map(episode => episode.season))];
     if (!seasons.length) {
       list.replaceChildren(element('p', 'Episode listings are unavailable.', 'notice'), button('Retry', () => loadEpisodes(movie)));
       return;
     }
     const select = $('season-select');
+    const previousSeason = silent ? Number(select.value) : NaN;
     select.replaceChildren(...seasons.map(season => new Option(season ? `Season ${season}` : 'Specials', season)));
-    const key = movie.resumeEpisode?.key ?? result.suggestedKey;
-    select.value = String(result.episodes.find(episode => episode.key === key)?.season ?? seasons[0]);
+    const key = selectedEpisode?.key ?? movie.resumeEpisode?.key ?? result.suggestedKey;
+    const season = Number.isInteger(previousSeason) && seasons.includes(previousSeason)
+      ? previousSeason
+      : result.episodes.find(episode => episode.key === key)?.season ?? seasons[0];
+    select.value = String(season);
     select.hidden = false;
-    renderSeason(Number(select.value), key);
+    renderSeason(season, key);
   } catch {
     if (selected === movie && details.open) {
-      list.replaceChildren(element('p', 'Could not load episodes.', 'notice'), button('Retry', () => loadEpisodes(movie)));
+      if (silent) scheduleEpisodeRefresh(movie, Date.now() + 60_000);
+      else list.replaceChildren(element('p', 'Could not load episodes.', 'notice'), button('Retry', () => loadEpisodes(movie)));
     }
   }
+}
+
+function clearEpisodeRefresh() {
+  clearTimeout(episodeRefreshTimer);
+  episodeRefreshTimer = undefined;
+}
+
+// Keep an open episode list current at release boundaries. The timer
+// is capped for long waits and rescheduled, and a failed silent refresh retries
+// after the catalog's own refresh backoff.
+function scheduleEpisodeRefresh(movie, at) {
+  clearEpisodeRefresh();
+  if (!Number.isFinite(at) || !details.open || selected !== movie) return;
+  const delay = Math.max(at - Date.now() + 1000, 1000);
+  episodeRefreshTimer = setTimeout(() => {
+    if (!details.open || selected !== movie) return;
+    if (Date.now() < at) {
+      scheduleEpisodeRefresh(movie, at);
+      return;
+    }
+    void loadEpisodes(movie, { silent: true });
+  }, Math.min(delay, 2_147_000_000));
 }
 
 function formatDurationStamp(seconds) {
@@ -893,6 +923,7 @@ async function loadMovieDetails(movie) {
 }
 
 function showDetails(movie) {
+  clearEpisodeRefresh();
   selected = movie;
   selectedEpisode = null;
   selectedMovieWatched = false;
@@ -1406,6 +1437,7 @@ window.addEventListener('keydown', event => {
 });
 $('details-close').addEventListener('click', () => details.close());
 details.addEventListener('click', event => { if (event.target === details) details.close(); });
+details.addEventListener('close', clearEpisodeRefresh);
 $('details-play').addEventListener('click', () => play(selected, selectedEpisode));
 $('details-watch-site').addEventListener('click', () => {
   const siteRef = (selected?.providers || []).find(p => p.pageUrl);
