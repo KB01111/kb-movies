@@ -151,3 +151,45 @@ test('bingebangAdapter.search falls back to the search page and keeps reordered 
     globalThis.fetch = originalFetch;
   }
 });
+
+
+test('local browsing pages past 400 rows and the offline fallback keeps the offset', async t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  for (let index = 0; index < 500; index += 1) {
+    catalog.store({
+      id: `tt${1000000 + index}`, type: 'movie', title: `Library Title ${index}`, year: '2021',
+      genres: ['Drama'], rating: 5,
+      // Every tenth title is excluded, so each page has to read past filtered rows.
+      ...(index % 10 === 0 ? { country: 'India' } : {}),
+    });
+  }
+
+  const page = catalog.browseLibrary({ genre: 'Drama', limit: 20, offset: 400 });
+  assert.equal(page.length, 20);
+  assert.equal(new Set(page.map(item => item.id)).size, 20);
+
+  const tail = catalog.browseLibrary({ genre: 'Drama', limit: 20, offset: 440 });
+  assert.equal(tail.length, 10);
+  assert.equal(page.some(item => tail.some(other => other.id === item.id)), false);
+
+  // Cinemeta failing at a deep offset must still answer from the index there.
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+  const offline = await catalog.browse('popular', '', 400, 'movie', 'Drama');
+  assert.equal(offline.stale, true);
+  assert.equal(offline.items.length, 50);
+});
+
+test('a Cinemeta title without genres is not a category match', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ metas: [
+    { type: 'movie', id: 'tt1000010', name: 'Unclassified Title', year: '2024', country: 'United States', genres: [] },
+    { type: 'movie', id: 'tt1000011', name: 'Action Abroad', year: '2024', country: 'United States', genres: ['Action'] },
+  ] }));
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  // The year catalogue is filtered locally, so a title with no genres must not slip
+  // into a category page even though adapter rows without genres are kept.
+  const page = await catalog.browseCatalog({ section: 'new', genre: 'Action' });
+  assert.deepEqual(page.items.map(item => item.title), ['Action Abroad']);
+});

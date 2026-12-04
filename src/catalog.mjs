@@ -261,22 +261,38 @@ export class Catalog {
       filters.push("i.norm_title LIKE ? ESCAPE '\\'");
       params.push(`%${escapeLike(token)}%`);
     }
-    const ranking = "CASE WHEN m.id LIKE 'tt%' THEN 0 ELSE 1 END, i.rating DESC, i.popularity DESC, i.norm_title";
+    const ranking = "CASE WHEN m.id LIKE 'tt%' THEN 0 ELSE 1 END, i.rating DESC, i.popularity DESC, i.norm_title, i.id";
     const order = tokens.length
       ? ` ORDER BY CASE WHEN i.norm_title = ? THEN 0 WHEN i.norm_title LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, ${ranking}`
       : ` ORDER BY ${ranking}`;
     const relevance = tokens.length ? [normTitle(query), `${escapeLike(normTitle(query))}%`] : [];
-    // Excluded titles are dropped after the query runs, so read past the requested
-    // window: a page of filtered rows must not hide the eligible one behind them.
-    const window = Math.min((start + size) * 2 + 20, 400);
-    const rows = this.db.prepare(`
+    const read = this.db.prepare(`
       SELECT m.data FROM movie m JOIN movie_index i ON i.id = m.id
-      ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}${order} LIMIT ?
-    `).all(...params, ...relevance, window);
-    return rows
-      .map(row => JSON.parse(row.data))
-      .filter(media => !hiddenOrigin(media))
-      .slice(start, start + size);
+      ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}${order} LIMIT ? OFFSET ?
+    `);
+    // Excluded titles are only known after the query runs, so read in batches from the
+    // requested offset and keep going until the page is full or the index ends. Reading
+    // from that offset is what keeps paging working past any fixed window size.
+    const batch = Math.min(Math.max(size, 20), 200);
+    const items = [];
+    let cursor = start;
+    while (items.length < size) {
+      const rows = read.all(...params, ...relevance, batch, cursor);
+      if (!rows.length) break;
+      let consumed = 0;
+      for (const row of rows) {
+        consumed += 1;
+        cursor += 1;
+        const media = JSON.parse(row.data);
+        if (hiddenOrigin(media)) continue;
+        items.push(media);
+        if (items.length >= size) break;
+      }
+      // Either the page filled mid-batch, which leaves the rest for the next call, or
+      // this was the last batch and there is nothing more to read.
+      if (consumed < rows.length || rows.length < batch) break;
+    }
+    return items;
   }
 
   searchLocal(query, { type = '', genre = '', limit = 8 } = {}) {
@@ -454,18 +470,23 @@ export class Catalog {
     const safeOffset = Math.max(0, Number(offset) || 0);
     const trimmed = String(query || '').trim();
     const category = GENRES.includes(genre) ? genre : '';
-    // Provider items without genre metadata stay in the row; only titles whose
-    // categories are known and do not match the requested one are dropped.
-    const byCategory = items => category
-      ? items.filter(item => !item.genres?.length || canonicalGenres(item.genres).includes(category))
-      : items;
+    // Cinemeta reports genres for the titles it returns, so one it lists without the
+    // requested category is simply not a match and must not reach a locally filtered
+    // page. Adapter rows sometimes carry no genre metadata at all; those stay in the
+    // row rather than vanishing from a provider that cannot classify its titles.
+    const cinemaCategory = items => !category
+      ? items
+      : items.filter(item => canonicalGenres(item.genres).includes(category));
+    const adapterCategory = items => !category
+      ? items
+      : items.filter(item => !item.genres?.length || canonicalGenres(item.genres).includes(category));
 
     if (source === 'cinemeta') {
       const res = await this.browse(section, trimmed, safeOffset, type, category);
       return {
         // Filtering by category happens here, so hasMore and nextOffset keep using the
         // upstream page size rather than the number of matches left after filtering.
-        items: this.supplementLibrary(byCategory(res.items), { query: trimmed, genre: category, type, offset: safeOffset }),
+        items: this.supplementLibrary(cinemaCategory(res.items), { query: trimmed, genre: category, type, offset: safeOffset }),
         stale: Boolean(res.stale),
         hasMore: !res.stale && res.items.length >= 20,
         nextPage: safePage + 1,
@@ -491,7 +512,7 @@ export class Catalog {
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
           return {
-            items: byCategory(stored),
+            items: adapterCategory(stored),
             hasMore: Boolean(res.hasMore),
             nextPage: res.nextPage ?? null,
           };
@@ -523,7 +544,7 @@ export class Catalog {
       this.browse(section, trimmed, safeOffset, type, category).then(res => {
         providerStatus.cinemeta = res.stale ? 'cached' : 'ok';
         return {
-          items: byCategory(res.items),
+          items: cinemaCategory(res.items),
           hasMore: !res.stale && res.items.length >= 20,
           stale: Boolean(res.stale),
           offsetDelta: res.items.length,
@@ -546,7 +567,7 @@ export class Catalog {
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
           return {
-            items: byCategory(stored),
+            items: adapterCategory(stored),
             hasMore: Boolean(res.hasMore),
           };
         }).then(r => {
