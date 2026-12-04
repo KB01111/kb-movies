@@ -73,6 +73,8 @@ export function embedSources(directory, tmdbId, episode, extraEmbeds = []) {
       type: 'embed',
       host: extra.host,
       domain: extra.domain || extra.host,
+      providerId: extra.providerId,
+      tier: extra.tier,
       height: 0,
       source: extra.source || extra.host,
       url: extra.url,

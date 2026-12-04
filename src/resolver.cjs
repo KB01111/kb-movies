@@ -1,8 +1,7 @@
 const http = require('node:http');
-const { createHmac, timingSafeEqual } = require('node:crypto');
+const { createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
 const express = require('express');
 const { HlsRelay } = require('fmhy-webstream/src/addon/stremio-adapter/hls-relay');
-const { HlsRelayController } = require('fmhy-webstream/src/controller/HlsRelayController');
 const { RuntimeStreamEngine } = require('fmhy-webstream/src/engine/core/runtime-stream-engine');
 const { MatcherRegistry, RegistryExtractorLookup } = require('fmhy-webstream/src/engine/registry');
 const { ExtractionResolver } = require('fmhy-webstream/src/engine/resolver');
@@ -10,11 +9,12 @@ const { TransportDirector } = require('fmhy-webstream/src/engine/transport');
 const { extractorRegistry } = require('fmhy-webstream/src/extractors/registry.generated');
 const { families, adaptersFor, createAdapterChecks } = require('./source-adapters.cjs');
 const { resolveDirectStreams } = require('./providers/registry.mjs');
-const { BROWSER_UA, fetchSafeBytes, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
+const { BROWSER_UA, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
+const { createMediaRelay, probePlaylist, readSubtitle } = require('./media-relay.cjs');
 
-async function createResolver() {
+async function createResolver({ blocked = () => false } = {}) {
   const relay = new HlsRelay();
-  const subKey = createHmac('sha256', `${Date.now()}:${Math.random()}`).update('kb-sub').digest();
+  const subKey = randomBytes(32);
   const subTargets = new Map();
   let subSeq = 0;
 
@@ -55,14 +55,8 @@ async function createResolver() {
     const target = subTargets.get(id);
     if (!target || !publicHttpsUrl(target.url)) return res.sendStatus(404);
     try {
-      const upstream = await fetchSafeBytes(target.url, {
-        headers: { 'User-Agent': BROWSER_UA, ...(target.headers || {}) },
-        timeoutMs: 7000,
-        maxBytes: 2 * 1024 * 1024,
-        checkDns: true,
-      });
-      if (!upstream.ok || !upstream.bytes) return res.sendStatus(502);
-      const raw = new TextDecoder().decode(upstream.bytes);
+      const raw = await readSubtitle(target.url, target.headers, blocked);
+      if (raw === null) return res.sendStatus(502);
       res.set('Content-Type', 'text/vtt; charset=utf-8');
       return res.send(srtToVtt(raw));
     } catch {
@@ -70,7 +64,7 @@ async function createResolver() {
     }
   });
 
-  router.use(new HlsRelayController(relay).router);
+  createMediaRelay(router, relay, blocked);
   router.use((_error, _req, res, _next) => {
     if (!res.headersSent) res.sendStatus(502);
     else res.end();
@@ -85,9 +79,17 @@ async function createResolver() {
   server.unref();
 
   function relayDirectStream(stream) {
-    const mergedHeaders = { 'User-Agent': BROWSER_UA, ...(stream.headers || {}) };
+    const url = publicHttpsUrl(stream.url instanceof URL ? stream.url.href : stream.url);
+    if (!url) throw new Error('Invalid media URL');
+    const mergedHeaders = { 'user-agent': BROWSER_UA };
+    for (const [name, value] of Object.entries(stream.headers || {})) {
+      const key = name.toLowerCase();
+      if (['user-agent', 'referer', 'origin', 'accept', 'accept-language'].includes(key) && typeof value === 'string') {
+        mergedHeaders[key] = value;
+      }
+    }
     const relayUrl = relay.createUrl(base, {
-      url: stream.url instanceof URL ? stream.url : new URL(stream.url),
+      url: new URL(url),
       headers: mergedHeaders,
       resource: stream.type === 'hls' ? { kind: 'playlist' } : { kind: 'file' },
     }).href;
@@ -123,6 +125,8 @@ async function createResolver() {
 
   return {
     base,
+    relayDirectStream,
+    probePlaylist: (url, headers, signal) => probePlaylist(url, headers, signal, blocked),
     inspect: createAdapterChecks(),
     compatible: (sites, probes) => adaptersFor(sites, probes).compatible,
     async find({ title, episode, episodes, providerRefs }, sites, probes, { signal, onMore } = {}) {
@@ -167,7 +171,7 @@ async function createResolver() {
           const source = records.get(stream.sourceId);
           if (!source) return [];
           const height = stream.resolution?.height || 0;
-          return [relayDirectStream({
+          try { return [relayDirectStream({
             url: stream.url,
             type: stream.protocol === 'hls' ? 'hls' : 'file',
             source: source.fmhy.name,
@@ -179,7 +183,7 @@ async function createResolver() {
               url: t.url, label: t.label, language: t.language,
               format: /\.srt(?:$|\?)/i.test(t.url?.pathname || '') ? 'srt' : 'vtt',
             })),
-          })];
+          })]; } catch { return []; }
         });
       })().catch(() => []) : Promise.resolve([]);
 

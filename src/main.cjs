@@ -3,7 +3,7 @@ const { FiltersEngine, Request } = require('@ghostery/adblocker');
 const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
-const { isIP } = require('node:net');
+const { createMediaDiscovery } = require('./media-discovery.cjs');
 
 const APP_URL = 'kb-app://library/';
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -30,12 +30,6 @@ const staticFiles = new Map([
   ['/icon.svg', ['assets/icon.svg', 'image/svg+xml']],
 ]);
 
-const mediaProbe = `(() => {
-  const videos = [...document.querySelectorAll('video')].filter(v => v.readyState >= 2 && v.videoHeight > 0 && v.duration > 0);
-  const v = videos.sort((a, b) => Number(a.paused) - Number(b.paused) || b.videoWidth - a.videoWidth)[0];
-  return v ? { height: v.videoHeight, seconds: v.currentTime, duration: v.duration, paused: v.paused, ended: v.ended } : null;
-})()`;
-
 function stripFullscreenPolicy(headers) {
   if (!headers) return headers;
   const next = { ...headers };
@@ -60,7 +54,8 @@ async function launch() {
   const { FMHY_PAGE } = await import('./fmhy-directory.mjs');
   const { canCheckAdapter, embedSources, rankSources } = await import('./selection.mjs');
   const { findProviderByDomain } = await import('./providers/registry.mjs');
-  const { fetchSafeBytes } = await import('./providers/http.mjs');
+  const { fetchSafeBytes, publicHttpsUrl } = await import('./providers/http.mjs');
+  const publicHttps = publicHttpsUrl;
   const { createResolver } = require('../app-build/resolver.cjs');
   const temporary = isSmoke ? await mkdtemp(join(tmpdir(), 'kb-movies-smoke-')) : null;
   const dataDir = temporary ?? app.getPath('userData');
@@ -69,17 +64,22 @@ async function launch() {
   if (!isSmoke) {
     try { catalog.pruneCache(); } catch { /* ignore maintenance errors */ }
   }
-  const resolver = await createResolver();
   const filterPackage = await readFile(join(__dirname, '../app-build/filters.bin'));
   const filters = FiltersEngine.deserialize(new Uint8Array(filterPackage));
-  const playerSession = session.fromPartition('kb-embedded-player');
+  const resolver = await createResolver({
+    blocked: (url, headers) => matchesFilter({ url: url.href, resourceType: 'media', referrer: headers.referer }),
+  });
+  const discoverMedia = createMediaDiscovery(
+    session.fromPartition('kb-media-discovery', { cache: false }), matchesFilter, resolver.probePlaylist,
+  );
+  const siteSession = session.fromPartition('kb-site-browser');
   let win;
-  let embed;
   let siteView;
   let active;
   let updater = null;
   let requestSequence = 0;
   let findController = null;
+  let selectionController = null;
   const maintenance = new AbortController();
   let maintenanceTask;
   let fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
@@ -97,14 +97,10 @@ async function launch() {
     }).finally(() => { maintenanceTask = null; });
   }
 
-  function sendStatus(data) {
-    if (win && !win.isDestroyed() && active) win.webContents.send('player:status', { id: active.id, ...data });
-  }
-
   function sendFullscreen() {
     if (win && !win.isDestroyed()) {
       win.webContents.send('player:fullscreen', {
-        active: fullscreen.active && (fullscreen.target === 'embed' || fullscreen.target === 'app'),
+        active: fullscreen.active && fullscreen.target === 'app',
         target: fullscreen.target,
         mode: fullscreen.mode,
       });
@@ -148,15 +144,6 @@ async function launch() {
   function syncViewBounds() {
     if (!win || win.isDestroyed()) return;
     const [width, height] = win.getContentSize();
-    if (embed && !embed.view.webContents.isDestroyed()) {
-      const full = Boolean(embed.htmlFullScreen || (fullscreen.active && fullscreen.target === 'embed'));
-      if (full) {
-        embed.view.setBounds({ x: 0, y: 0, width, height });
-      } else if (active?.bounds) {
-        const clamped = clampBounds(active.bounds);
-        if (clamped) embed.view.setBounds(clamped);
-      }
-    }
     if (siteView && !siteView.view.webContents.isDestroyed()) {
       const full = Boolean(siteView.htmlFullScreen || (fullscreen.active && fullscreen.target === 'site'));
       if (full) {
@@ -195,7 +182,6 @@ async function launch() {
     }
 
     const prev = fullscreen;
-    if (target === 'embed' && embed?.htmlFullScreen) exitGuestHtmlFullscreen(embed);
     if (target === 'site' && siteView?.htmlFullScreen) exitGuestHtmlFullscreen(siteView);
     fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
     if (prev.restoreWindow && win.isFullScreen()) {
@@ -207,22 +193,23 @@ async function launch() {
     return false;
   }
 
-  function attachFullscreenListeners(state, target) {
+  function attachSiteFullscreenListeners(state) {
+    const target = 'site';
     const contents = state.view.webContents;
     contents.on('enter-html-full-screen', () => {
-      if ((target === 'embed' && embed !== state) || (target === 'site' && siteView !== state)) return;
+      if (siteView !== state) return;
       state.htmlFullScreen = true;
       setFullscreenState(target, true, 'html');
     });
     contents.on('leave-html-full-screen', () => {
-      if ((target === 'embed' && embed !== state) || (target === 'site' && siteView !== state)) return;
+      if (siteView !== state) return;
       state.htmlFullScreen = false;
       if (fullscreen.active && fullscreen.target === target) {
         setFullscreenState(target, false, 'html');
       } else {
         syncViewBounds();
         sendFullscreen();
-        if (target === 'site') sendSiteState();
+        sendSiteState();
       }
     });
     contents.on('before-input-event', (event, input) => {
@@ -236,19 +223,6 @@ async function launch() {
         setFullscreenState(target, !isCurrentFull, 'app');
       }
     });
-  }
-
-  function dropEmbed() {
-    if (!embed) return;
-    const old = embed;
-    embed = null;
-    clearInterval(old.interval);
-    if (old.lastPosition) catalog.progress(old.id, old.lastPosition.seconds, old.lastPosition.duration);
-    if (fullscreen.active && fullscreen.target === 'embed') {
-      setFullscreenState('embed', false, fullscreen.mode || 'app');
-    }
-    if (win && !win.isDestroyed()) win.contentView.removeChildView(old.view);
-    if (!old.view.webContents.isDestroyed()) old.view.webContents.close({ waitForBeforeUnload: false });
   }
 
   function closeSiteView() {
@@ -267,50 +241,28 @@ async function launch() {
     if (siteView && !siteView.view.webContents.isDestroyed() && webContentsId === siteView.view.webContents.id) {
       siteView.blocked += 1;
       if (siteView.blocked === 1 || siteView.blocked % 5 === 0) sendSiteState();
-      return;
-    }
-    if (!active) return;
-    active.blocked += 1;
-    if (active.blocked === 1 || active.blocked % 5 === 0) sendStatus({ blocked: active.blocked });
-  }
-
-  function publicHttps(value) {
-    try {
-      const url = new URL(value);
-      return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
-        url.hostname.includes('.') && !isIP(url.hostname) &&
-        !/\.(localhost|local|internal|lan|test)$/i.test(url.hostname);
-    } catch {
-      return false;
     }
   }
 
-  function matchesFilter(details) {
-    const isSite = siteView && !siteView.view.webContents.isDestroyed() && details.webContentsId === siteView.view.webContents.id;
-    const sourceUrl = details.frame?.parent?.url || (isSite ? siteView.url : embed?.source.url) || details.referrer;
+  function matchesFilter(details, pageUrl) {
+    const sourceUrl = details.frame?.parent?.url || details.referrer || pageUrl;
     return filters.match(Request.fromRawDetails({ url: details.url, type: details.resourceType, sourceUrl })).match;
   }
 
-  playerSession.webRequest.onBeforeRequest((details, callback) => {
+  siteSession.webRequest.onBeforeRequest((details, callback) => {
     const main = details.resourceType === 'mainFrame';
     if (!main && /^(blob:|data:|about:blank$)/.test(details.url)) return callback({});
-    const isSite = siteView && !siteView.view.webContents.isDestroyed() && details.webContentsId === siteView.view.webContents.id;
-    let allowed = publicHttps(details.url);
-    if (allowed && main) {
-      allowed = isSite ? !matchesFilter(details) : new URL(details.url).hostname === embed?.source.host;
-    }
-    if (allowed && !main) allowed = !matchesFilter(details);
+    const allowed = publicHttps(details.url) && !matchesFilter(details, siteView?.url);
     if (!allowed) blockCount(details.webContentsId);
     callback({ cancel: !allowed });
   });
-  playerSession.webRequest.onHeadersReceived((details, callback) => {
+  siteSession.webRequest.onHeadersReceived((details, callback) => {
     callback({ responseHeaders: stripFullscreenPolicy(details.responseHeaders) });
   });
-  // Allow HTML5 fullscreen requests inside embedded players and in-app site browser while keeping all other permissions denied.
-  playerSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === 'fullscreen'));
-  playerSession.setPermissionCheckHandler((_contents, permission) => permission === 'fullscreen');
-  playerSession.setDevicePermissionHandler(() => false);
-  playerSession.on('will-download', (event, _item, webContents) => {
+  siteSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === 'fullscreen'));
+  siteSession.setPermissionCheckHandler((_contents, permission) => permission === 'fullscreen');
+  siteSession.setDevicePermissionHandler(() => false);
+  siteSession.on('will-download', (event, _item, webContents) => {
     event.preventDefault();
     blockCount(webContents?.id);
   });
@@ -414,83 +366,8 @@ async function launch() {
     });
   });
 
-  function showEmbed(source) {
-    closeSiteView();
-    const viewing = active;
-    const view = new WebContentsView({ webPreferences: {
-      session: playerSession, sandbox: true, contextIsolation: true, nodeIntegration: false,
-      devTools: false, autoplayPolicy: 'no-user-gesture-required',
-    } });
-    const state = { source, view, id: viewing.id, interval: null, probing: false, ready: false, htmlFullScreen: false };
-    embed = state;
-    win.contentView.addChildView(view);
-    syncViewBounds();
-    const contents = view.webContents;
-    attachFullscreenListeners(state, 'embed');
-    contents.setWindowOpenHandler(() => { blockCount(contents.id); return { action: 'deny' }; });
-    contents.on('will-navigate', event => { event.preventDefault(); blockCount(contents.id); });
-    contents.on('will-redirect', event => {
-      if (event.isMainFrame && (!publicHttps(event.url) || new URL(event.url).hostname !== source.host)) event.preventDefault();
-    });
-    contents.on('will-attach-webview', event => event.preventDefault());
-    contents.on('render-process-gone', () => {
-      if (embed === state) {
-        if (fullscreen.active && fullscreen.target === 'embed') setFullscreenState('embed', false, fullscreen.mode || 'app');
-        sendStatus({ failed: true });
-      }
-    });
-    contents.loadURL(source.url).catch(() => { if (embed === state) sendStatus({ failed: true }); });
-    state.interval = setInterval(async () => {
-      if (embed !== state || state.probing || contents.isDestroyed()) return;
-      state.probing = true;
-      try {
-        const frames = contents.mainFrame.framesInSubtree.slice(0, 20);
-        const result = await Promise.all(frames.map(frame => Promise.race([
-          frame.executeJavaScript(mediaProbe).catch(() => null),
-          new Promise(resolve => setTimeout(() => resolve(null), 1200)),
-        ])));
-        if (embed !== state) return;
-        const media = result.find(item => item && !item.paused) ?? result.find(Boolean);
-        if (media && Number.isFinite(media.height) && media.height > 0) {
-          if (!state.ready || media.height !== state.height) {
-            sendStatus({ ready: true, height: media.height });
-            state.height = media.height;
-          }
-          if (!state.ready && viewing.resume && media.seconds < 15) {
-            const frame = frames[result.indexOf(media)];
-            const seconds = Math.floor(viewing.resume.seconds);
-            if (Number.isFinite(seconds) && seconds > 0 && seconds < media.duration - 15) {
-              void frame.executeJavaScript(`{ const video = [...document.querySelectorAll('video')].find(v => v.videoHeight > 0 && v.duration > ${seconds}); if (video) video.currentTime = ${seconds}; }`).catch(() => {});
-            }
-          }
-          state.ready = true;
-          if (Number.isFinite(media.seconds) && Number.isFinite(media.duration) && media.duration > 0) {
-            if (!media.paused && media.seconds > 0) {
-              state.lastPosition = media;
-              if ((state.savedAt ?? 0) < Date.now() - 5000) {
-                catalog.progress(viewing.id, media.seconds, media.duration);
-                state.savedAt = Date.now();
-              }
-            } else if (viewing.episode && media.ended && state.lastPosition && !state.ended &&
-                media.duration === state.lastPosition.duration && watched(media)) {
-              state.ended = true;
-              state.lastPosition = { ...media, seconds: media.duration };
-              catalog.progress(viewing.id, media.duration, media.duration);
-              sendStatus({ ended: true });
-            }
-          }
-        }
-      } catch {
-        // Frame trees can change while a provider loads its nested player.
-      } finally {
-        state.probing = false;
-      }
-    }, 1500);
-  }
-
   function openSiteView(targetUrl, title = '') {
     if (!publicHttps(targetUrl)) throw new Error('Only public HTTPS streaming sites can open in-app.');
-    dropEmbed();
     if (siteView && !siteView.view.webContents.isDestroyed()) {
       siteView.url = targetUrl;
       siteView.blocked = 0;
@@ -501,14 +378,14 @@ async function launch() {
       return true;
     }
     const view = new WebContentsView({ webPreferences: {
-      session: playerSession, sandbox: true, contextIsolation: true, nodeIntegration: false,
+      session: siteSession, sandbox: true, contextIsolation: true, nodeIntegration: false,
       devTools: false, autoplayPolicy: 'no-user-gesture-required',
     } });
     const state = { view, url: targetUrl, title, bounds: null, blocked: 0, htmlFullScreen: false };
     siteView = state;
     win.contentView.addChildView(view);
     const contents = view.webContents;
-    attachFullscreenListeners(state, 'site');
+    attachSiteFullscreenListeners(state);
     contents.setWindowOpenHandler(() => { blockCount(contents.id); return { action: 'deny' }; });
     contents.on('will-attach-webview', event => event.preventDefault());
     contents.on('will-navigate', (event, navUrl) => {
@@ -621,10 +498,8 @@ async function launch() {
     return shell.openExternal(url);
   });
 
-  function serializeSource({ host, ...item }) {
-    return item.type === 'embed'
-      ? { source: item.source, domain: item.domain, type: item.type, height: 0, qualityLabel: item.qualityLabel || 'Embed' }
-      : item;
+  function serializeSource({ source, domain, providerId, height, qualityLabel }) {
+    return { source, domain, providerId, height, qualityLabel };
   }
 
   handle('play:find', async id => {
@@ -632,17 +507,22 @@ async function launch() {
     requestSequence += 1;
     const sequence = requestSequence;
     findController?.abort();
+    selectionController?.abort();
     const controller = new AbortController();
     findController = controller;
-    dropEmbed();
     closeSiteView();
     active = null;
     const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
+    const earlySources = [];
     const found = await resolver.find(media, directory.items, catalog.probes(), {
       signal: controller.signal,
       onMore: extra => {
-        if (sequence !== requestSequence || controller.signal.aborted || !active || active.id !== id) return;
+        if (sequence !== requestSequence || controller.signal.aborted) return;
+        if (!active) {
+          earlySources.push(...extra);
+          return;
+        }
         const existingUrls = new Set(active.sources.map(item => item.url));
         const additions = rankSources(extra.filter(item => item?.url && !existingUrls.has(item.url)));
         if (!additions.length) return;
@@ -652,59 +532,60 @@ async function launch() {
         }
       },
     }).catch(() => []);
-    const direct = found.filter(item => item.type !== 'embed');
+    const direct = [...found.filter(item => item.type !== 'embed'), ...earlySources];
     const customEmbeds = found.filter(item => item.type === 'embed');
     const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, customEmbeds);
-    const siteFallbacks = (media.providerRefs || [])
+    // A series landing page cannot identify the selected episode.
+    const siteFallbacks = (media.episode ? [] : media.providerRefs || [])
       .filter(ref => ref?.pageUrl && publicHttps(ref.pageUrl))
       .map(ref => ({
         type: 'site',
-        source: `${ref.name || ref.id} (In-App)`,
+        source: ref.name || ref.id,
         providerId: ref.id,
         domain: ref.domain || new URL(ref.pageUrl).hostname,
         height: 0,
-        qualityLabel: ref.maxQuality || 'In-App',
+        qualityLabel: 'Provider link',
         url: ref.pageUrl,
-        pageUrl: ref.pageUrl,
       }));
     const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
     const position = catalog.position(id);
-    active = { id, episode: media.episode, blocked: 0, sources,
-      resume: media.episode && watched(position) ? null : position, bounds: null };
+    active = { id, sources };
     return {
       sources: sources.map(serializeSource),
-      resume: active.resume, next: media.next,
+      resume: media.episode && watched(position) ? null : position, next: media.next,
     };
   });
-  handle('play:select', (id, index) => {
-    if (active?.id !== id || !Number.isInteger(index) || !active.sources[index]) return false;
-    dropEmbed();
-    const chosen = active.sources[index];
-    if (chosen.type === 'embed') showEmbed(chosen);
-    return true;
-  });
-  handle('play:bounds', (id, bounds) => {
-    if (active?.id !== id || !bounds || !['x', 'y', 'width', 'height'].every(key => Number.isFinite(bounds[key]))) return;
-    active.bounds = bounds;
-    syncViewBounds();
+  handle('play:select', async (id, index) => {
+    const viewing = active;
+    if (viewing?.id !== id || !Number.isInteger(index) || !viewing.sources[index]) return null;
+    selectionController?.abort();
+    const chosen = viewing.sources[index];
+    if (chosen.type === 'hls' || chosen.type === 'file') return chosen;
+    const controller = new AbortController();
+    selectionController = controller;
+    const media = await discoverMedia(chosen, controller.signal);
+    if (!media || active !== viewing || controller.signal.aborted) return null;
+    const stream = { ...resolver.relayDirectStream({ ...chosen, ...media }), discovered: true };
+    viewing.sources[index] = stream;
+    return stream;
   });
   handle('play:fullscreen', enabled => {
-    const target = embed ? 'embed' : 'app';
-    const next = typeof enabled === 'boolean' ? enabled : !(fullscreen.active && (fullscreen.target === 'embed' || fullscreen.target === 'app'));
+    const next = typeof enabled === 'boolean' ? enabled : !(fullscreen.active && fullscreen.target === 'app');
     if (next && !active) return false;
-    return setFullscreenState(target, next, 'app');
+    return setFullscreenState('app', next, 'app');
   });
   handle('play:progress', (id, seconds, duration) => {
-    if (active?.id === id && !embed) catalog.progress(id, seconds, duration);
+    if (active?.id === id) catalog.progress(id, seconds, duration);
   });
   handle('play:close', () => {
     requestSequence += 1;
     findController?.abort();
     findController = null;
-    dropEmbed();
-    if (fullscreen.active && (fullscreen.target === 'embed' || fullscreen.target === 'app')) {
-      setFullscreenState(fullscreen.target, false, fullscreen.mode || 'app');
+    selectionController?.abort();
+    selectionController = null;
+    if (fullscreen.active && fullscreen.target === 'app') {
+      setFullscreenState('app', false, fullscreen.mode || 'app');
     }
     active = null;
   });
@@ -815,14 +696,12 @@ async function launch() {
         setFullscreenState('site', !isFull, 'app');
       } else if (active) {
         event.preventDefault();
-        if (!embed && win.isFullScreen() && !fullscreen.active) {
+        if (win.isFullScreen() && !fullscreen.active) {
           // Direct <video> is in native HTML5 fullscreen; exit it cleanly via the renderer.
           void win.webContents.executeJavaScript('if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }').catch(() => {});
           return;
         }
-        const target = embed ? 'embed' : 'app';
-        const isFull = Boolean(embed?.htmlFullScreen || (fullscreen.active && fullscreen.target === target));
-        setFullscreenState(target, !isFull, 'app');
+        setFullscreenState('app', !(fullscreen.active && fullscreen.target === 'app'), 'app');
       }
     }
   });
@@ -833,7 +712,6 @@ async function launch() {
   win.on('unmaximize', schedulePersistBounds);
   win.on('close', persistWindowBounds);
   win.on('leave-full-screen', () => {
-    if (embed?.htmlFullScreen) exitGuestHtmlFullscreen(embed);
     if (siteView?.htmlFullScreen) exitGuestHtmlFullscreen(siteView);
     if (fullscreen.active) {
       fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
@@ -842,7 +720,13 @@ async function launch() {
     }
     syncViewBounds();
   });
-  win.on('closed', () => { clearTimeout(saveBoundsTimer); dropEmbed(); closeSiteView(); win = null; });
+  win.on('closed', () => {
+    clearTimeout(saveBoundsTimer);
+    findController?.abort();
+    selectionController?.abort();
+    closeSiteView();
+    win = null;
+  });
   const sourceTimer = isSmoke ? null : setInterval(maintainSources, 10 * 60_000);
   sourceTimer?.unref();
   app.on('before-quit', () => {
@@ -850,7 +734,7 @@ async function launch() {
     findController?.abort();
     clearTimeout(saveBoundsTimer);
     clearInterval(sourceTimer);
-    dropEmbed();
+    selectionController?.abort();
     closeSiteView();
     resolver.close();
   });
