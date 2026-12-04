@@ -1,4 +1,4 @@
-const { app, BrowserWindow, WebContentsView, nativeTheme, protocol, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, nativeTheme, protocol, ipcMain, session, shell, screen } = require('electron');
 const { FiltersEngine, Request } = require('@ghostery/adblocker');
 const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { join } = require('node:path');
@@ -14,6 +14,9 @@ const seriesSmoke = process.argv.includes('--series');
 const mica = process.platform === 'win32' && Number(release().split('.')[2]) >= 22000;
 const TITLEBAR_HEIGHT = 44;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_IMG_CACHE_BYTES = 24 * 1024 * 1024;
+const MAX_IMG_CACHE_ITEMS = 200;
+const MAX_IMG_CONCURRENCY = 8;
 
 protocol.registerSchemesAsPrivileged([{
   scheme: 'kb-app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
@@ -63,6 +66,9 @@ async function launch() {
   const dataDir = temporary ?? app.getPath('userData');
   await mkdir(dataDir, { recursive: true });
   const catalog = new Catalog(join(dataDir, 'movies.sqlite'));
+  if (!isSmoke) {
+    try { catalog.pruneCache(); } catch { /* ignore maintenance errors */ }
+  }
   const resolver = await createResolver();
   const filterPackage = await readFile(join(__dirname, '../app-build/filters.bin'));
   const filters = FiltersEngine.deserialize(new Uint8Array(filterPackage));
@@ -71,8 +77,9 @@ async function launch() {
   let embed;
   let siteView;
   let active;
-  let updater;
+  let updater = null;
   let requestSequence = 0;
+  let findController = null;
   const maintenance = new AbortController();
   let maintenanceTask;
   let fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
@@ -92,10 +99,6 @@ async function launch() {
 
   function sendStatus(data) {
     if (win && !win.isDestroyed() && active) win.webContents.send('player:status', { id: active.id, ...data });
-  }
-
-  function sendUpdateState(state) {
-    if (win && !win.isDestroyed()) win.webContents.send('update:state', state);
   }
 
   function sendFullscreen() {
@@ -312,25 +315,86 @@ async function launch() {
     blockCount(webContents?.id);
   });
 
+  const imgCache = new Map();
+  const imgInflight = new Map();
+  let imgCacheBytes = 0;
+  let imgActive = 0;
+  const imgWaiters = [];
+
+  function withImgSlot(task) {
+    return new Promise((resolve, reject) => {
+      const run = () => {
+        imgActive += 1;
+        Promise.resolve().then(task).then(resolve, reject).finally(() => {
+          imgActive -= 1;
+          const next = imgWaiters.shift();
+          if (next) next();
+        });
+      };
+      if (imgActive < MAX_IMG_CONCURRENCY) run();
+      else imgWaiters.push(run);
+    });
+  }
+
+  function cacheImage(target, entry) {
+    if (entry.bytes.byteLength > MAX_IMG_CACHE_BYTES / 4) return;
+    if (imgCache.has(target)) {
+      imgCacheBytes -= imgCache.get(target).bytes.byteLength;
+      imgCache.delete(target);
+    }
+    imgCache.set(target, entry);
+    imgCacheBytes += entry.bytes.byteLength;
+    while (imgCache.size > MAX_IMG_CACHE_ITEMS || imgCacheBytes > MAX_IMG_CACHE_BYTES) {
+      const oldestKey = imgCache.keys().next().value;
+      const oldest = imgCache.get(oldestKey);
+      imgCache.delete(oldestKey);
+      imgCacheBytes -= oldest.bytes.byteLength;
+    }
+  }
+
   const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://live.metahub.space https://episodes.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
     if (url.hostname === 'library' && url.pathname === '/img') {
       const target = url.searchParams.get('u') || '';
       if (!publicHttps(target)) return new Response(null, { status: 400 });
-      try {
-        const upstream = await fetchSafeBytes(target, {
-          headers: { 'User-Agent': BROWSER_UA, Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.5' },
-          timeoutMs: 6500,
-          maxBytes: MAX_IMAGE_BYTES,
-          extraInit: { referrerPolicy: 'no-referrer' },
-        });
-        if (!upstream.ok || !upstream.bytes || !upstream.bytes.byteLength) return new Response(null, { status: 502 });
-        const contentType = upstream.contentType.split(';')[0].trim().toLowerCase();
-        if (!/^image\/(jpeg|jpg|png|webp|avif|gif)$/.test(contentType)) return new Response(null, { status: 415 });
-        return new Response(upstream.bytes, {
+      const cached = imgCache.get(target);
+      if (cached) {
+        imgCache.delete(target);
+        imgCache.set(target, cached);
+        return new Response(cached.bytes, {
           headers: {
-            'Content-Type': contentType,
+            'Content-Type': cached.contentType,
+            'Cache-Control': 'public, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      }
+      try {
+        let task = imgInflight.get(target);
+        if (!task) {
+          task = withImgSlot(async () => {
+            const upstream = await fetchSafeBytes(target, {
+              headers: { 'User-Agent': BROWSER_UA, Accept: 'image/avif,image/webp,image/png,image/jpeg,*/*;q=0.5' },
+              timeoutMs: 6500,
+              maxBytes: MAX_IMAGE_BYTES,
+              extraInit: { referrerPolicy: 'no-referrer' },
+              checkDns: true,
+            });
+            if (!upstream.ok || !upstream.bytes || !upstream.bytes.byteLength) return { status: 502 };
+            const contentType = upstream.contentType.split(';')[0].trim().toLowerCase();
+            if (!/^image\/(jpeg|jpg|png|webp|avif|gif)$/.test(contentType)) return { status: 415 };
+            const entry = { bytes: upstream.bytes, contentType };
+            cacheImage(target, entry);
+            return { status: 200, entry };
+          }).finally(() => imgInflight.delete(target));
+          imgInflight.set(target, task);
+        }
+        const result = await task;
+        if (result.status !== 200) return new Response(null, { status: result.status });
+        return new Response(result.entry.bytes, {
+          headers: {
+            'Content-Type': result.entry.contentType,
             'Cache-Control': 'public, max-age=86400',
             'X-Content-Type-Options': 'nosniff',
           },
@@ -395,7 +459,7 @@ async function launch() {
           if (!state.ready && viewing.resume && media.seconds < 15) {
             const frame = frames[result.indexOf(media)];
             const seconds = Math.floor(viewing.resume.seconds);
-            if (seconds < media.duration - 15) {
+            if (Number.isFinite(seconds) && seconds > 0 && seconds < media.duration - 15) {
               void frame.executeJavaScript(`{ const video = [...document.querySelectorAll('video')].find(v => v.videoHeight > 0 && v.duration > ${seconds}); if (video) video.currentTime = ${seconds}; }`).catch(() => {});
             }
           }
@@ -506,15 +570,10 @@ async function launch() {
     return query ? catalog.searchLocal(query, { type, genre, limit }) : [];
   });
   handle('providers:list', () => catalog.providers());
-  handle('update:state', () => updater?.state() ?? {
-    status: 'unsupported', currentVersion: app.getVersion(), version: '', progress: 0,
-    message: 'Updates apply to the installed build.', checkedAt: 0, automatic: false,
+  handle('movie:details', id => {
+    if (!titleId(id)) throw new Error('Invalid movie');
+    return catalog.movieDetails(id);
   });
-  handle('update:check', () => updater?.check({ automatic: false }) ?? {
-    status: 'unsupported', currentVersion: app.getVersion(), version: '', progress: 0,
-    message: 'Updates apply to the installed build.', checkedAt: 0, automatic: false,
-  });
-  handle('update:install', () => Boolean(updater?.install()));
   handle('series:details', id => {
     if (!titleId(id)) throw new Error('Invalid series');
     return catalog.seriesDetails(id);
@@ -524,6 +583,21 @@ async function launch() {
     if (!titleId(id) || typeof enabled !== 'boolean') throw new Error('Invalid movie');
     return catalog.save(id, enabled);
   });
+  handle('library:clear-progress', id => {
+    if (!titleId(id) && !playbackKey(id)) throw new Error('Invalid title or episode');
+    return catalog.clearPosition(id);
+  });
+  handle('library:mark-watched', (key, isWatched) => {
+    if (!playbackKey(key) || typeof isWatched !== 'boolean') throw new Error('Invalid title or episode');
+    return catalog.markWatched(key, isWatched);
+  });
+  handle('app:info', () => ({
+    version: app.getVersion(),
+    packaged: app.isPackaged,
+    update: updater ? updater.getState() : { status: 'idle', version: app.getVersion(), availableVersion: null, message: '' },
+  }));
+  handle('update:check', () => updater ? updater.checkNow() : { status: 'dev', version: app.getVersion(), availableVersion: null, message: 'Auto-update runs in installed builds.' });
+  handle('update:install', () => Boolean(updater?.installNow()));
   handle('sources', async force => {
     const list = await catalog.sources.read(force === true);
     const probes = catalog.probes();
@@ -547,16 +621,37 @@ async function launch() {
     return shell.openExternal(url);
   });
 
+  function serializeSource({ host, ...item }) {
+    return item.type === 'embed'
+      ? { source: item.source, domain: item.domain, type: item.type, height: 0, qualityLabel: item.qualityLabel || 'Embed' }
+      : item;
+  }
+
   handle('play:find', async id => {
     if (!playbackKey(id)) throw new Error('Invalid title or episode');
     requestSequence += 1;
     const sequence = requestSequence;
+    findController?.abort();
+    const controller = new AbortController();
+    findController = controller;
     dropEmbed();
     closeSiteView();
     active = null;
     const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
-    if (sequence !== requestSequence) return null;
-    const found = await resolver.find(media, directory.items, catalog.probes()).catch(() => []);
+    if (sequence !== requestSequence || controller.signal.aborted) return null;
+    const found = await resolver.find(media, directory.items, catalog.probes(), {
+      signal: controller.signal,
+      onMore: extra => {
+        if (sequence !== requestSequence || controller.signal.aborted || !active || active.id !== id) return;
+        const existingUrls = new Set(active.sources.map(item => item.url));
+        const additions = rankSources(extra.filter(item => item?.url && !existingUrls.has(item.url)));
+        if (!additions.length) return;
+        active.sources.push(...additions);
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('player:sources', { id, appended: additions.map(serializeSource) });
+        }
+      },
+    }).catch(() => []);
     const direct = found.filter(item => item.type !== 'embed');
     const customEmbeds = found.filter(item => item.type === 'embed');
     const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, customEmbeds);
@@ -573,15 +668,12 @@ async function launch() {
         pageUrl: ref.pageUrl,
       }));
     const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
-    if (sequence !== requestSequence) return null;
+    if (sequence !== requestSequence || controller.signal.aborted) return null;
     const position = catalog.position(id);
     active = { id, episode: media.episode, blocked: 0, sources,
       resume: media.episode && watched(position) ? null : position, bounds: null };
     return {
-      sources: sources.map(({ host, ...item }) =>
-        item.type === 'embed'
-          ? { source: item.source, domain: item.domain, type: item.type, height: 0, qualityLabel: item.qualityLabel || 'Embed' }
-          : item),
+      sources: sources.map(serializeSource),
       resume: active.resume, next: media.next,
     };
   });
@@ -608,6 +700,8 @@ async function launch() {
   });
   handle('play:close', () => {
     requestSequence += 1;
+    findController?.abort();
+    findController = null;
     dropEmbed();
     if (fullscreen.active && (fullscreen.target === 'embed' || fullscreen.target === 'app')) {
       setFullscreenState(fullscreen.target, false, fullscreen.mode || 'app');
@@ -657,9 +751,47 @@ async function launch() {
     return true;
   });
 
+  function restoredWindowOptions() {
+    const defaults = { width: 1360, height: 900 };
+    if (isSmoke) return { ...defaults, maximized: false };
+    const saved = catalog.getSetting('windowBounds', null);
+    if (!saved || !Number.isFinite(saved.width) || !Number.isFinite(saved.height)) return { ...defaults, maximized: false };
+    const width = Math.max(820, Math.round(saved.width));
+    const height = Math.max(580, Math.round(saved.height));
+    const hasCoords = Number.isFinite(saved.x) && Number.isFinite(saved.y);
+    if (!hasCoords) return { width, height, maximized: Boolean(saved.maximized) };
+    const x = Math.round(saved.x);
+    const y = Math.round(saved.y);
+    const visible = screen.getAllDisplays().some(({ workArea }) =>
+      x + width > workArea.x + 100 && x < workArea.x + workArea.width - 100 &&
+      y + height > workArea.y + 80 && y < workArea.y + workArea.height - 80
+    );
+    return visible ? { x, y, width, height, maximized: Boolean(saved.maximized) } : { width, height, maximized: Boolean(saved.maximized) };
+  }
+
+  let saveBoundsTimer = null;
+  function persistWindowBounds() {
+    if (isSmoke || !win || win.isDestroyed() || win.isFullScreen()) return;
+    const maximized = win.isMaximized();
+    const bounds = maximized ? win.getNormalBounds() : win.getBounds();
+    try {
+      catalog.setSetting('windowBounds', { ...bounds, maximized });
+    } catch {
+      // Ignore DB write issues during shutdown.
+    }
+  }
+  function schedulePersistBounds() {
+    if (isSmoke) return;
+    clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(persistWindowBounds, 300);
+  }
+
+  const initialBounds = restoredWindowOptions();
   nativeTheme.themeSource = 'dark';
   win = new BrowserWindow({
-    width: 1360, height: 900, minWidth: 820, minHeight: 580,
+    width: initialBounds.width, height: initialBounds.height,
+    ...(Number.isFinite(initialBounds.x) ? { x: initialBounds.x, y: initialBounds.y } : {}),
+    minWidth: 820, minHeight: 580,
     backgroundColor: mica ? '#00000000' : '#0d1016', show: !isSmoke, title: 'KB Movies',
     autoHideMenuBar: true,
     ...(mica ? { backgroundMaterial: 'mica' } : {}),
@@ -671,6 +803,7 @@ async function launch() {
       backgroundThrottling: !isSmoke,
     },
   });
+  if (initialBounds.maximized && !isSmoke) win.maximize();
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', event => event.preventDefault());
   win.webContents.on('will-attach-webview', event => event.preventDefault());
@@ -694,7 +827,11 @@ async function launch() {
     }
   });
   win.on('enter-full-screen', () => syncViewBounds());
-  win.on('resize', () => syncViewBounds());
+  win.on('resize', () => { syncViewBounds(); schedulePersistBounds(); });
+  win.on('move', schedulePersistBounds);
+  win.on('maximize', schedulePersistBounds);
+  win.on('unmaximize', schedulePersistBounds);
+  win.on('close', persistWindowBounds);
   win.on('leave-full-screen', () => {
     if (embed?.htmlFullScreen) exitGuestHtmlFullscreen(embed);
     if (siteView?.htmlFullScreen) exitGuestHtmlFullscreen(siteView);
@@ -705,13 +842,14 @@ async function launch() {
     }
     syncViewBounds();
   });
-  win.on('closed', () => { dropEmbed(); closeSiteView(); win = null; });
+  win.on('closed', () => { clearTimeout(saveBoundsTimer); dropEmbed(); closeSiteView(); win = null; });
   const sourceTimer = isSmoke ? null : setInterval(maintainSources, 10 * 60_000);
   sourceTimer?.unref();
   app.on('before-quit', () => {
     maintenance.abort();
+    findController?.abort();
+    clearTimeout(saveBoundsTimer);
     clearInterval(sourceTimer);
-    updater?.stop();
     dropEmbed();
     closeSiteView();
     resolver.close();
@@ -719,7 +857,9 @@ async function launch() {
   await win.loadURL(APP_URL);
   if (!isSmoke) {
     maintainSources();
-    updater = require('./updater.cjs').startAutoUpdate({ onChange: sendUpdateState });
+    updater = require('./updater.cjs').startAutoUpdate(state => {
+      if (win && !win.isDestroyed()) win.webContents.send('update:status', state);
+    });
   }
 
   if (isSmoke) {

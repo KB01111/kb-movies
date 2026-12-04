@@ -1,6 +1,64 @@
 import { isIP } from 'node:net';
+import { lookup } from 'node:dns/promises';
 
 export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const dnsCache = new Map();
+const DNS_CACHE_TTL_MS = 5 * 60_000;
+
+export function isPrivateIp(ip) {
+  if (typeof ip !== 'string' || !ip) return true;
+  let addr = ip.trim().toLowerCase();
+  if (addr.startsWith('::ffff:')) {
+    const mapped = addr.slice(7);
+    if (isIP(mapped) === 4) addr = mapped;
+  }
+  const family = isIP(addr);
+  if (family === 4) {
+    const parts = addr.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmark
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+  }
+  if (family === 6) {
+    const stripped = addr.split('%')[0];
+    if (stripped === '::' || stripped === '::1') return true;
+    const first = stripped.split(':')[0] || '0';
+    const head = Number.parseInt(first, 16);
+    if (!Number.isFinite(head)) return true;
+    if ((head & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((head & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((head & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
+  return true;
+}
+
+async function isBlockedByDns(hostname, lookupFn = lookup) {
+  const key = hostname.toLowerCase();
+  if (lookupFn === lookup) {
+    const cached = dnsCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.blocked;
+  }
+  try {
+    const records = await lookupFn(key, { all: true, verbatim: true });
+    const blocked = Array.isArray(records) && records.some(rec => isPrivateIp(rec.address));
+    if (lookupFn === lookup) {
+      dnsCache.set(key, { blocked, expires: Date.now() + DNS_CACHE_TTL_MS });
+      if (dnsCache.size > 512) dnsCache.delete(dnsCache.keys().next().value);
+    }
+    return blocked;
+  } catch {
+    return false;
+  }
+}
 
 export function publicHttpsUrl(raw) {
   if (typeof raw !== 'string') return '';
@@ -65,11 +123,14 @@ function combineSignals(signal, timeoutMs) {
   return controller.signal;
 }
 
-export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024, maxRedirects = 3, extraInit = {} } = {}) {
+export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024, maxRedirects = 3, extraInit = {}, checkDns = false, lookupFn = lookup } = {}) {
   let current = publicHttpsUrl(url);
   if (!current) return { ok: false, status: 0, url: '', contentType: '', headers: null, bytes: null };
   const combined = combineSignals(signal, timeoutMs);
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (checkDns && await isBlockedByDns(new URL(current).hostname, lookupFn)) {
+      return { ok: false, status: 0, url: current, contentType: '', headers: null, bytes: null, blocked: 'ssrf' };
+    }
     let response;
     try {
       response = await fetch(current, {
@@ -188,6 +249,14 @@ export async function probeHlsMaster(url, { headers = {}, timeoutMs = 5500, sign
   const res = await fetchText(url, { headers, timeoutMs, signal });
   if (!res.ok) return { valid: false, blocked: res.blocked };
   return parseHlsMaster(res.text);
+}
+
+export function srtToVtt(text) {
+  if (typeof text !== 'string') return 'WEBVTT\n\n';
+  if (/^\s*WEBVTT/i.test(text)) return text;
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const converted = normalized.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2 --> $3.$4');
+  return `WEBVTT\n\n${converted}`;
 }
 
 export function decodeHtmlEntities(str = '') {

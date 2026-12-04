@@ -45,6 +45,29 @@ function hiddenOrigin(media) {
   return Boolean(media?.excluded) || isIndianOrigin(media);
 }
 
+export function rankSearchResults(items, query) {
+  const needle = normTitle(query);
+  if (!needle || !Array.isArray(items) || items.length < 2) return items;
+  const words = needle.split(' ').filter(Boolean);
+  const score = item => {
+    const title = normTitle(item.title);
+    let pts = 0;
+    if (title === needle) pts += 120;
+    else if (title.startsWith(`${needle} `) || title.startsWith(needle)) pts += 70;
+    else if (title.includes(` ${needle} `) || title.endsWith(` ${needle}`)) pts += 45;
+    else if (title.includes(needle)) pts += 25;
+    else if (words.length > 1 && words.every(w => title.includes(w))) pts += 18;
+    if (item.maxQuality === '4K' || item.maxQuality === '2160p') pts += 6;
+    if (item.rating) pts += Math.min(item.rating, 10) * 0.6;
+    if (imdbId(item.id)) pts += 2;
+    return pts;
+  };
+  return items
+    .map((item, idx) => ({ item, idx, pts: score(item) }))
+    .sort((a, b) => b.pts - a.pts || a.idx - b.idx)
+    .map(entry => entry.item);
+}
+
 function pickHigherQuality(a = '', b = '') {
   return (QUALITY_RANK[b] || 0) > (QUALITY_RANK[a] || 0) ? b : a;
 }
@@ -92,11 +115,13 @@ export class Catalog {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS movie (id TEXT PRIMARY KEY, title TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS movie_title_lower ON movie (lower(title));
       CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, refreshed INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS saved (id TEXT PRIMARY KEY, changed INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS position (id TEXT PRIMARY KEY, seconds REAL NOT NULL, duration REAL NOT NULL, changed INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS position_changed ON position (changed DESC);
       CREATE TABLE IF NOT EXISTS source_probe (domain TEXT PRIMARY KEY, checked INTEGER NOT NULL, family TEXT);
+      CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS provider_item (
         provider TEXT NOT NULL,
         type TEXT NOT NULL,
@@ -150,11 +175,39 @@ export class Catalog {
       SELECT id, data FROM movie WHERE lower(title) = lower(?) AND coalesce(json_extract(data, '$.type'), 'movie') = ?
       ORDER BY CASE WHEN id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 5
     `);
+    this.readSettingStmt = this.db.prepare('SELECT value FROM setting WHERE key = ?');
+    this.writeSettingStmt = this.db.prepare('INSERT OR REPLACE INTO setting VALUES (?, ?)');
     this.upsertIndex = this.db.prepare('INSERT OR REPLACE INTO movie_index VALUES (?, ?, ?, ?, ?, ?, ?)');
     this.removeIndex = this.db.prepare('DELETE FROM movie_index WHERE id = ?');
     this.clearGenres = this.db.prepare('DELETE FROM movie_genre WHERE id = ?');
     this.addGenre = this.db.prepare('INSERT OR IGNORE INTO movie_genre VALUES (?, ?)');
     this.migrateIndex();
+  }
+
+  getSetting(key, fallback = null) {
+    const row = this.readSettingStmt.get(key);
+    if (!row) return fallback;
+    try { return JSON.parse(row.value); } catch { return fallback; }
+  }
+
+  setSetting(key, value) {
+    this.writeSettingStmt.run(key, JSON.stringify(value));
+  }
+
+  pruneCache(maxAgeMs = 7 * 86_400_000) {
+    const cutoff = Date.now() - maxAgeMs;
+    const result = this.db.prepare(`
+      DELETE FROM cache
+      WHERE refreshed < ?
+        AND key NOT LIKE 'fmhy-directory-%'
+        AND NOT (
+          key LIKE 'series:%' AND EXISTS (
+            SELECT 1 FROM position
+            WHERE substr(position.id, 1, instr(position.id || ':', ':') - 1) = substr(cache.key, 8)
+          )
+        )
+    `).run(cutoff);
+    return Number(result?.changes || 0);
   }
 
   providers() {
@@ -427,19 +480,27 @@ export class Catalog {
   }
 
   browse(section, query = '', offset = 0, type = 'movie', genre = '') {
+    const now = new Date();
+    const currentYear = now.getFullYear();
     const category = GENRES.includes(genre) ? genre : '';
     const extras = [];
     if (query) extras.push(`search=${encodeURIComponent(query)}`);
-    if (section === 'new') extras.push(`genre=${new Date().getFullYear()}`);
+    if (section === 'new') extras.push(`genre=${currentYear}`);
     else if (category) extras.push(`genre=${category}`);
     const path = `${section === 'new' ? 'year' : 'top'}/${extras.map(extra => `${extra}&`).join('')}skip=${offset}`;
     const cacheKey = `browse:${type}:${category}:${path}`;
     return this.cached(cacheKey, query ? 30 * 60_000 : 6 * 3_600_000, async () => {
       const { metas } = await fetchResource(`${CINEMETA}/catalog/${type}/${path}.json`);
+      let combined = Array.isArray(metas) ? metas : [];
+      // Early in the calendar year, current-year listings can be sparse; blend previous year's releases.
+      if (section === 'new' && offset === 0 && now.getMonth() < 2 && combined.length < 12) {
+        const prev = await fetchResource(`${CINEMETA}/catalog/${type}/year/genre=${currentYear - 1}&skip=0.json`).catch(() => null);
+        if (Array.isArray(prev?.metas)) combined = [...combined, ...prev.metas];
+      }
       const titles = new Map();
       this.db.exec('BEGIN');
       try {
-        for (const item of metas) {
+        for (const item of combined) {
           if (isIndianOrigin(item)) {
             this.markIndianOrigin(item);
             continue;
@@ -624,6 +685,11 @@ export class Catalog {
 
     let items = [...merged.values()];
     items = this.supplementLibrary(items, { query: trimmed, genre: category, type, offset: safeOffset });
+    // Relevance ordering last, so adapter hits, Cinemeta hits and library hits are
+    // ranked against each other rather than concatenated in arrival order.
+    if (trimmed && items.length > 1) {
+      items = rankSearchResults(items, trimmed);
+    }
 
     const cinemetaDelta = settled[0]?.offsetDelta || 0;
     const hasMore = settled.some(s => s.hasMore);
@@ -826,6 +892,12 @@ export class Catalog {
     return this.library();
   }
 
+  async movieDetails(id) {
+    const title = await this.movie(id);
+    const position = this.position(id);
+    return { title, position, watched: watched(position) };
+  }
+
   position(id) {
     return this.db.prepare('SELECT seconds, duration FROM position WHERE id = ?').get(id) ?? null;
   }
@@ -834,5 +906,27 @@ export class Catalog {
     if (Number.isFinite(duration) && duration > 0 && Number.isFinite(seconds) && seconds >= 0 && seconds <= duration) {
       this.db.prepare('INSERT OR REPLACE INTO position VALUES (?, ?, ?, ?)').run(id, seconds, duration, Date.now());
     }
+  }
+
+  clearPosition(id) {
+    if (titleId(id)) {
+      this.db.prepare('DELETE FROM position WHERE id = ? OR id GLOB ?').run(id, `${id}:*`);
+    } else if (playbackKey(id)) {
+      this.db.prepare('DELETE FROM position WHERE id = ?').run(id);
+    }
+    return this.library();
+  }
+
+  markWatched(key, isWatched = true) {
+    const parsed = playbackKey(key);
+    if (!parsed) throw new Error('Invalid title or episode.');
+    if (!isWatched) {
+      this.db.prepare('DELETE FROM position WHERE id = ?').run(key);
+    } else {
+      const existing = this.position(key);
+      const duration = existing?.duration > 0 ? existing.duration : (parsed.type === 'series' ? 2700 : 3600);
+      this.db.prepare('INSERT OR REPLACE INTO position VALUES (?, ?, ?, ?)').run(key, duration, duration, Date.now());
+    }
+    return this.library();
   }
 }
