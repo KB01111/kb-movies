@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes,
+  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, BROWSER_UA,
 } from '../src/providers/http.mjs';
 import { unsealPlay4u } from '../src/providers/play4u.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
@@ -52,6 +52,19 @@ test('isChallengeResponse detects Cloudflare, Turnstile, and Anubis without bypa
   assert.equal(isChallengeResponse(403, new Headers(), '<title>Just a moment...</title>'), true);
   assert.equal(isChallengeResponse(200, new Headers(), 'Making sure you&#39;re not a bot! /.within.website/x/cmd/anubis'), true);
   assert.equal(isChallengeResponse(200, new Headers(), '<html><title>Cno.to</title></html>'), false);
+});
+
+test('fetchSafeBytes sends only the caller User-Agent regardless of casing', async t => {
+  const userAgents = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    userAgents.push(new Request(url, init).headers.get('user-agent'));
+    return new Response(null);
+  });
+
+  for (const headers of [{ 'user-agent': 'KB Movies' }, { 'UsEr-AgEnT': 'KB Movies' }, {}]) {
+    assert.equal((await fetchSafeBytes('https://example.com/', { headers })).ok, true);
+  }
+  assert.deepEqual(userAgents, ['KB Movies', 'KB Movies', BROWSER_UA]);
 });
 
 test('fetchSafeBytes blocks SSRF redirect to loopback and enforces streaming byte limits', async () => {

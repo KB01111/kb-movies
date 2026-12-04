@@ -116,10 +116,10 @@ test('sync sampling bounds dense cue lists and keeps the whole timeline', () => 
   }));
   const sampled = sampleCues(dense);
   assert.equal(sampled.length, MAX_SYNC_CUES);
-  assert.equal(sampled[0], dense[0]);
-  assert.equal(sampled.at(-1), dense.at(-1));
+  assert.equal(sampled[0].start, dense[0].start);
+  assert.equal(sampled.at(-1).end, dense.at(-1).end);
   for (let index = 1; index < sampled.length; index += 1) {
-    assert.ok(sampled[index].start >= sampled[index - 1].start);
+    assert.ok(sampled[index].start > sampled[index - 1].end);
   }
   const short = dense.slice(0, 100);
   assert.equal(sampleCues(short), short);
@@ -133,6 +133,24 @@ test('automatic sync still finds an offset in a 20k-cue pair', () => {
   const estimate = estimateSync(shifted, dense);
   assert.equal(estimate.confident, true);
   assert.ok(Math.abs(estimate.offset + 7.5) <= 0.25, `offset ${estimate.offset}`);
+});
+
+test('dense tracks with different cue counts retain coverage at the correct offset', () => {
+  let end = 0;
+  const reference = Array.from({ length: 2300 }, (_, index) => {
+    const start = end + 0.5 + ((index * index + 19 * index) % 97) / 32;
+    end = start + 1;
+    return { start, end };
+  });
+  const candidate = reference.flatMap(({ start, end }) => [
+    { start: start + 7.5, end: start + 7.9375 },
+    { start: start + 8.0625, end: end + 7.5 },
+  ]);
+  const estimate = estimateSync(candidate, reference);
+  assert.ok(estimate.coverage >= 0.5, `coverage ${estimate.coverage}`);
+  assert.equal(estimate.confident, true);
+  assert.equal(estimate.scale, 1);
+  assert.ok(Math.abs(estimate.offset + 7.5) <= 0.05, `offset ${estimate.offset}`);
 });
 
 test('sync worker bounds dense reference work', { timeout: 20_000 }, async () => {

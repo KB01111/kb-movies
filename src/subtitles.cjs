@@ -337,7 +337,7 @@ function measureOverlap(reference, candidate, offset) {
   return overlap;
 }
 
-// Count each original reference cue against the union of candidate speech.
+// Count each reference interval against the union of candidate speech.
 function countMatches(reference, intervals, offset) {
   const totals = [0];
   for (const { start, end } of intervals) totals.push(totals.at(-1) + end - start);
@@ -371,16 +371,35 @@ function scaleCues(cues, scale) {
   return cues.map(cue => ({ start: cue.start * scale, end: cue.end * scale, text: cue.text }));
 }
 
-// Keep the estimator's cost bounded for pathological subtitle files. A uniform
-// sample preserves the first and last cue and spreads the rest across the full
-// runtime, which is what the offset and frame-rate search needs.
+// Bound the timing search without dropping speech from dense tracks.
 function sampleCues(cues, max = MAX_SYNC_CUES) {
   if (!Array.isArray(cues) || cues.length <= max) return cues;
-  const limit = Math.max(2, Math.floor(max));
-  const sampled = new Array(limit);
-  const stride = (cues.length - 1) / (limit - 1);
-  for (let index = 0; index < limit; index += 1) {
-    sampled[index] = cues[Math.round(index * stride)];
+  const limit = Math.max(1, Math.floor(max));
+  const intervals = mergeIntervals(cues);
+  if (intervals.length <= limit) return intervals;
+
+  const gaps = intervals.slice(1).map(({ start }, index) => start - intervals[index].end);
+  const ranked = [...gaps].sort((a, b) => a - b);
+  const mergeCount = intervals.length - limit;
+  const cutoff = ranked[mergeCount - 1];
+  const ties = ranked.filter(gap => gap === cutoff).length;
+  const tiesToKeep = ranked.slice(mergeCount).filter(gap => gap === cutoff).length;
+  let tieProgress = 0;
+
+  const sampled = [intervals[0]];
+  for (let index = 0; index < gaps.length; index += 1) {
+    const gap = gaps[index];
+    let keep = gap > cutoff;
+    if (gap === cutoff) {
+      // Spread the retained gaps across the track when several are equally small.
+      tieProgress += tiesToKeep;
+      if (tieProgress >= ties) {
+        keep = true;
+        tieProgress -= ties;
+      }
+    }
+    if (keep) sampled.push(intervals[index + 1]);
+    else sampled.at(-1).end = intervals[index + 1].end;
   }
   return sampled;
 }
@@ -772,7 +791,7 @@ function createSubtitleService({
     if (context.references.length) {
       const estimate = await alignInWorker(cues, context.references, {
         fps: context.fps, candidateFps: candidate.fps,
-      });
+      }).catch(() => null);
       if (estimate) return { ...estimate, source: 'reference' };
     }
     const scale = fpsScaleForCues(candidate.fps, context.fps, cues, context.duration);
