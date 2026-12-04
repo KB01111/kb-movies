@@ -77,10 +77,15 @@ export const flicxAdapter = {
   async search({ query = '', type = 'movie', page = 1, signal } = {}) {
     const q = String(query).trim();
     if (!q) return this.browse({ type, page, signal });
-    const res = await fetchText(`${ORIGIN}/search?q=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
+    let res = await fetchText(`${ORIGIN}/search?q=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
-    if (!res.ok) return { items: [], hasMore: false, nextPage: null };
-    const items = parseCards(res.text, type);
+    let items = res.ok ? parseCards(res.text, type) : [];
+    if (!items.length) {
+      // Older deployments accept the query as `query`; try it before reporting nothing.
+      const alt = await fetchText(`${ORIGIN}/search?query=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
+      if (alt.blocked) return { items: [], hasMore: false, nextPage: null, blocked: alt.blocked };
+      if (alt.ok) items = parseCards(alt.text, type);
+    }
     return { items, hasMore: false, nextPage: null };
   },
 

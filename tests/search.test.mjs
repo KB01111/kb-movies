@@ -1,0 +1,125 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Catalog } from '../src/catalog.mjs';
+import { canonicalGenre, canonicalGenres } from '../src/genres.mjs';
+import { isIndianOrigin } from '../src/region.mjs';
+import { bingebangAdapter } from '../src/providers/bingebang.mjs';
+
+const movie = (id, title, year, genres, extra = {}) => ({
+  id, type: 'movie', title, year, genres, tmdbId: null,
+  poster: '', backdrop: '', logo: '', description: '', runtime: '', rating: 7.5, ...extra,
+});
+
+test('provider genre spellings map onto one set of categories', () => {
+  assert.equal(canonicalGenre('Science Fiction'), 'Sci-Fi');
+  assert.equal(canonicalGenre('sci-fi'), 'Sci-Fi');
+  assert.equal(canonicalGenre('ACTION'), 'Action');
+  assert.equal(canonicalGenre('Anime'), 'Animation');
+  assert.equal(canonicalGenre('Nonsense'), '');
+  assert.deepEqual(canonicalGenres(['Science Fiction', 'action', 'Drama', 'Drama']), ['Sci-Fi', 'Action', 'Drama']);
+});
+
+test('Indian titles are recognised from country and language metadata', () => {
+  assert.equal(isIndianOrigin({ country: 'India' }), true);
+  assert.equal(isIndianOrigin({ country: 'United States, India' }), true);
+  assert.equal(isIndianOrigin({ origin_country: ['IN'] }), true);
+  assert.equal(isIndianOrigin({ original_language: 'hi' }), true);
+  assert.equal(isIndianOrigin({ language: 'Tamil' }), true);
+  assert.equal(isIndianOrigin({ country: 'United States', original_language: 'en' }), false);
+  assert.equal(isIndianOrigin({ country: 'United Kingdom' }), false);
+  assert.equal(isIndianOrigin(null), false);
+});
+
+test('the local index answers searches, ranks the closest title first and browses by category', () => {
+  const catalog = new Catalog(':memory:');
+  try {
+    catalog.store(movie('tt0133093', 'The Matrix', '1999', ['Action', 'Sci-Fi'], { rating: 8.7 }));
+    catalog.store(movie('tt0234215', 'The Matrix Reloaded', '2003', ['Action', 'Sci-Fi'], { rating: 7.2 }));
+    catalog.store(movie('tt0109830', 'Forrest Gump', '1994', ['Drama', 'Romance'], { rating: 8.8 }));
+
+    assert.equal(catalog.searchLocal('matrix')[0].id, 'tt0133093');
+    assert.equal(catalog.searchLocal('matr').length, 2);
+    assert.deepEqual(catalog.searchLocal('matrix rel').map(item => item.id), ['tt0234215']);
+    assert.deepEqual(catalog.searchLocal('matrix', { type: 'series' }), []);
+    assert.deepEqual(catalog.searchLocal('matrix', { genre: 'Drama' }), []);
+    assert.deepEqual(catalog.browseLibrary({ genre: 'Romance' }).map(item => item.id), ['tt0109830']);
+    assert.deepEqual(catalog.browseLibrary({ genre: 'Sci-Fi', type: 'movie' }).map(item => item.id),
+      ['tt0133093', 'tt0234215']);
+  } finally {
+    catalog.db.close();
+  }
+});
+
+test('an Indian title stays stored but never returns from search, categories or provider ingestion', () => {
+  const catalog = new Catalog(':memory:');
+  try {
+    catalog.store(movie('tt9000001', 'Mumbai Express', '2023', ['Action'], { country: 'India' }));
+    assert.deepEqual(catalog.searchLocal('mumbai'), []);
+    assert.deepEqual(catalog.browseLibrary({ genre: 'Action' }), []);
+
+    // A provider row for the same title inherits the stored origin and is rejected.
+    const ingested = catalog.ingestProviderItem({
+      provider: 'cno', externalId: '424242', type: 'movie', title: 'Mumbai Express', year: '2023',
+      imdbId: 'tt9000001', genres: ['Action'], pageUrl: 'https://cno.to/movie/424242',
+    });
+    assert.equal(ingested, null);
+
+    // A provider-only row that carries the language is rejected as well.
+    const rejected = catalog.ingestProviderItem({
+      provider: 'play4u', externalId: '515151', type: 'movie', title: 'Monsoon Wedding', year: '2001',
+      original_language: 'hi', genres: ['Drama'], pageUrl: 'https://play4u.org/watch/515151',
+    });
+    assert.equal(rejected, null);
+  } finally {
+    catalog.db.close();
+  }
+});
+
+test('browsing a category asks Cinemeta for that genre and drops Indian titles', async t => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    seen.push(String(url));
+    return Response.json({ metas: [
+      { type: 'movie', id: 'tt1000001', name: 'Mumbai Action', year: '2024', country: 'India', genres: ['Action'] },
+      { type: 'movie', id: 'tt1000002', name: 'Action Abroad', year: '2024', country: 'United States', genres: ['Action'], moviedb_id: 11 },
+      { type: 'movie', id: 'tt1000003', name: 'Quiet Drama', year: '2024', country: 'France', genres: ['Drama'], moviedb_id: 12 },
+    ] });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  const action = await catalog.browseCatalog({ section: 'popular', genre: 'Action' });
+  assert.deepEqual(action.items.map(item => item.title), ['Action Abroad']);
+  assert.ok(seen.some(url => url.includes('/catalog/movie/top/genre=Action&skip=0.json')), seen.join('\n'));
+
+  const releases = await catalog.browseCatalog({ section: 'new', genre: 'Action' });
+  assert.deepEqual(releases.items.map(item => item.title), ['Action Abroad']);
+  assert.ok(seen.some(url => /\/catalog\/movie\/year\/genre=\d{4}&skip=0\.json/.test(url)), seen.join('\n'));
+});
+
+test('search still answers from the local index when every provider is offline', async t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store(movie('tt0068646', 'The Godfather', '1972', ['Crime'], { rating: 9.2 }));
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+
+  const result = await catalog.browseCatalog({ section: 'popular', query: 'godfather' });
+  assert.deepEqual(result.items.map(item => item.title), ['The Godfather']);
+});
+
+test('bingebangAdapter.search falls back to the search page and keeps multi-word matches', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async url => {
+      const href = String(url);
+      const html = href.includes('/search')
+        ? '<a href="/movie/watch/dune-part-two-2024-abc123"><img alt="Dune Part Two" src="/img.jpg"></a>'
+        : '<html><body>no cards here</body></html>';
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    };
+    const res = await bingebangAdapter.search({ query: 'Dune Part', type: 'movie' });
+    assert.deepEqual(res.items.map(item => item.title), ['Dune Part Two']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

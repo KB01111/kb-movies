@@ -39,11 +39,14 @@
       <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-play"/></svg></span>
       <span class="brand-name">KB<span class="brand-light">Movies</span></span>
     </a>
-    <form id="search-form" role="search">
-      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-      <input id="search" type="search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Search movies and series across catalogs" aria-label="Search movies and series">
-      <kbd>Ctrl K</kbd>
-    </form>
+    <div class="search-wrap">
+      <form id="search-form" role="search">
+        <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+        <input id="search" type="search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="Search movies and series across catalogs" aria-label="Search movies and series" aria-controls="suggestions" aria-autocomplete="list">
+        <kbd>Ctrl K</kbd>
+      </form>
+      <div id="suggestions" class="suggestions" role="listbox" aria-label="Matches from your library" hidden></div>
+    </div>
     <div class="titlebar-spacer" aria-hidden="true"></div>
   </header>
 
@@ -58,9 +61,14 @@
         <button data-page="saved"><svg class="icon" aria-hidden="true"><use href="#i-saved"/></svg><span>Watchlist</span></button>
         <button data-page="sources"><svg class="icon" aria-hidden="true"><use href="#i-sources"/></svg><span>Sources</span></button>
       </nav>
+      <button id="update-check" class="update-check" type="button" data-state="idle" title="Check for updates">
+        <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+        <span>Check for updates</span>
+      </button>
       <div class="sidebar-footer"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> Ad blocking enabled</div>
     </aside>
     <main id="main">
+      <div id="update-banner" class="update-banner" role="status" hidden></div>
       <div id="content" class="content" aria-busy="true"></div>
     </main>
   </div>

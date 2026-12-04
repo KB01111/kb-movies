@@ -2,9 +2,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { FmhyDirectory } from './fmhy-directory.mjs';
 import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, released, watched } from './episodes.mjs';
 import { getProviders, getProvider, browseProvider, searchProviders, getProviderDetails } from './providers/registry.mjs';
+import { canonicalGenres, GENRES } from './genres.mjs';
+import { isIndianOrigin } from './region.mjs';
 
 const CINEMETA = 'https://v3-cinemeta.strem.io';
 const QUALITY_RANK = { '4K': 4, '2160p': 4, '1440p': 3, '1080p': 2, '720p': 1 };
+// Bumped whenever the derived index below is rebuilt, so a stored library is
+// reindexed once after an upgrade instead of on every launch.
+const INDEX_VERSION = '1';
+const LIBRARY_PAGE = 60;
 
 function httpsUrl(value) {
   if (typeof value !== 'string' || !value.startsWith('https://')) return '';
@@ -18,6 +24,19 @@ function httpsUrl(value) {
 
 function normTitle(value) {
   return String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, match => `\\${match}`);
+}
+
+function searchTokens(query) {
+  return [...new Set(normTitle(query).split(' ').filter(Boolean))].slice(0, 6);
+}
+
+function countryName(value) {
+  if (Array.isArray(value)) return value.filter(part => typeof part === 'string' && part.trim()).join(', ');
+  return typeof value === 'string' ? value.trim() : '';
 }
 
 function pickHigherQuality(a = '', b = '') {
@@ -44,8 +63,10 @@ function toTitle(item, type) {
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
     poster: httpsUrl(item.poster), backdrop: httpsUrl(item.background), logo: httpsUrl(item.logo),
     description: item.description ?? '', runtime: item.runtime ?? '',
-    genres: Array.isArray(item.genres) ? item.genres.slice(0, 6) : [],
+    genres: Array.isArray(item.genres) ? item.genres.slice(0, 6) : Array.isArray(item.genre) ? item.genre.slice(0, 6) : [],
     rating: Number(item.imdbRating) || null,
+    country: countryName(item.country),
+    popularity: Number(item.popularity) || 0,
     providers: [],
     maxQuality: '',
   };
@@ -83,6 +104,24 @@ export class Catalog {
       );
       CREATE INDEX IF NOT EXISTS provider_item_canonical ON provider_item (canonical_id);
       CREATE INDEX IF NOT EXISTS provider_item_norm ON provider_item (norm_title, type, year);
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS movie_index (
+        id TEXT PRIMARY KEY,
+        norm_title TEXT NOT NULL,
+        year TEXT NOT NULL,
+        type TEXT NOT NULL,
+        popularity REAL NOT NULL DEFAULT 0,
+        rating REAL NOT NULL DEFAULT 0,
+        updated INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS movie_index_norm ON movie_index (norm_title);
+      CREATE INDEX IF NOT EXISTS movie_index_type ON movie_index (type, popularity DESC);
+      CREATE TABLE IF NOT EXISTS movie_genre (
+        id TEXT NOT NULL,
+        genre TEXT NOT NULL,
+        PRIMARY KEY (id, genre)
+      );
+      CREATE INDEX IF NOT EXISTS movie_genre_genre ON movie_genre (genre, id);
     `);
     this.pending = new Map();
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
@@ -103,6 +142,10 @@ export class Catalog {
       SELECT id, data FROM movie WHERE lower(title) = lower(?) AND coalesce(json_extract(data, '$.type'), 'movie') = ?
       ORDER BY CASE WHEN id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 5
     `);
+    this.upsertIndex = this.db.prepare('INSERT OR REPLACE INTO movie_index VALUES (?, ?, ?, ?, ?, ?, ?)');
+    this.clearGenres = this.db.prepare('DELETE FROM movie_genre WHERE id = ?');
+    this.addGenre = this.db.prepare('INSERT OR IGNORE INTO movie_genre VALUES (?, ?)');
+    this.migrateIndex();
   }
 
   providers() {
@@ -149,7 +192,102 @@ export class Catalog {
       };
     }
     this.upsertMovie.run(movie.id, movie.title, JSON.stringify(movie));
+    this.indexMovie(movie);
     return movie;
+  }
+
+  // Every stored title is mirrored into the search index and its genre table, so
+  // search and category browsing answer from this device without a network round trip.
+  indexMovie(movie) {
+    const norm = normTitle(movie?.title);
+    if (!movie?.id || !norm) return;
+    this.upsertIndex.run(
+      movie.id, norm, String(movie.year || '').slice(0, 4), movie.type === 'series' ? 'series' : 'movie',
+      Number(movie.popularity) || 0, Number(movie.rating) || 0, Date.now(),
+    );
+    this.clearGenres.run(movie.id);
+    for (const genre of canonicalGenres(movie.genres)) this.addGenre.run(movie.id, genre);
+  }
+
+  // Titles stored by an earlier version are reindexed once, then kept in step by store().
+  migrateIndex() {
+    if (this.db.prepare("SELECT value FROM meta WHERE key = 'index'").get()?.value === INDEX_VERSION) return;
+    this.db.exec('BEGIN');
+    try {
+      this.db.exec('DELETE FROM movie_index; DELETE FROM movie_genre;');
+      for (const row of this.db.prepare('SELECT data FROM movie').iterate()) this.indexMovie(JSON.parse(row.data));
+      this.db.prepare('INSERT OR REPLACE INTO meta VALUES (?, ?)').run('index', INDEX_VERSION);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  browseLibrary({ query = '', genre = '', type = '', limit = LIBRARY_PAGE, offset = 0 } = {}) {
+    const category = GENRES.includes(genre) ? genre : '';
+    const kind = type === 'movie' || type === 'series' ? type : '';
+    const size = Math.min(Math.max(Number(limit) || LIBRARY_PAGE, 1), 120);
+    const start = Math.max(0, Number(offset) || 0);
+    const tokens = searchTokens(query);
+    const filters = [];
+    const params = [];
+    if (category) {
+      filters.push('EXISTS (SELECT 1 FROM movie_genre g WHERE g.id = m.id AND g.genre = ?)');
+      params.push(category);
+    }
+    if (kind) {
+      filters.push('i.type = ?');
+      params.push(kind);
+    }
+    for (const token of tokens) {
+      filters.push("i.norm_title LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(token)}%`);
+    }
+    const ranking = "CASE WHEN m.id LIKE 'tt%' THEN 0 ELSE 1 END, i.rating DESC, i.popularity DESC, i.norm_title";
+    const order = tokens.length
+      ? ` ORDER BY CASE WHEN i.norm_title = ? THEN 0 WHEN i.norm_title LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, ${ranking}`
+      : ` ORDER BY ${ranking}`;
+    const relevance = tokens.length ? [normTitle(query), `${escapeLike(normTitle(query))}%`] : [];
+    const rows = this.db.prepare(`
+      SELECT m.data FROM movie m JOIN movie_index i ON i.id = m.id
+      ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}${order} LIMIT ? OFFSET ?
+    `).all(...params, ...relevance, size, start);
+    return rows.map(row => JSON.parse(row.data)).filter(media => !isIndianOrigin(media));
+  }
+
+  searchLocal(query, { type = '', genre = '', limit = 8 } = {}) {
+    if (!searchTokens(query).length) return [];
+    return this.browseLibrary({ query, genre, type, limit });
+  }
+
+  // Cinema, series and provider results are thin on some pages; the local index
+  // fills the rest of the row so a search never ends without matches.
+  supplementLibrary(items, { query = '', genre = '', type = 'movie', offset = 0 } = {}) {
+    const goal = query || genre ? LIBRARY_PAGE : 0;
+    if (!goal || offset > 0 || items.length >= goal) return items;
+    const merged = [...items];
+    const ids = new Set(items.map(item => item.id));
+    const titles = new Set(items.map(item => `${normTitle(item.title)}::${item.year || ''}`));
+    for (const item of this.browseLibrary({ query, genre, type, limit: goal - items.length })) {
+      const key = `${normTitle(item.title)}::${item.year || ''}`;
+      if (ids.has(item.id) || (key !== '::' && titles.has(key))) continue;
+      ids.add(item.id);
+      titles.add(key);
+      merged.push(item);
+    }
+    return merged;
+  }
+
+  // A title stored before origin filtering existed is updated in place when
+  // discovery reports where it comes from, so the local index stops suggesting it.
+  markIndianOrigin(item) {
+    const id = item.imdb_id ?? item.id;
+    const known = imdbId(id) ? this.readMovie.get(id) : null;
+    if (!known) return;
+    const stored = JSON.parse(known.data);
+    if (countryName(stored.country)) return;
+    this.store({ ...stored, country: countryName(item.country) || 'India' });
   }
 
   ingestProviderItem(item) {
@@ -183,6 +321,12 @@ export class Catalog {
     }
     if (!canonicalId) return null;
 
+    // A provider item inherits the origin already known for its canonical title, so a
+    // title filtered out of Cinemeta cannot re-enter through another adapter.
+    const known = this.readMovie.get(canonicalId);
+    const country = countryName(item.country) || (known ? countryName(JSON.parse(known.data).country) : '');
+    if (isIndianOrigin({ ...item, country })) return null;
+
     const providerEntry = {
       id: item.provider,
       name: adapter?.name || item.provider,
@@ -205,6 +349,10 @@ export class Catalog {
       runtime: item.runtime || '',
       genres: Array.isArray(item.genres) ? item.genres.slice(0, 6) : [],
       rating: Number(item.rating) || null,
+      country,
+      // Adapters rarely report popularity; leaving it out keeps the ranking that
+      // discovery already recorded for the same title.
+      ...(Number(item.popularity) > 0 ? { popularity: Number(item.popularity) } : {}),
       providers: [providerEntry],
       maxQuality: providerEntry.maxQuality,
     });
@@ -233,19 +381,32 @@ export class Catalog {
     return [...stored.values()];
   }
 
-  browse(section, query = '', offset = 0, type = 'movie') {
-    const path = section === 'new'
-      ? `year/genre=${new Date().getFullYear()}&skip=${offset}`
-      : `top/${query ? `search=${encodeURIComponent(query)}&` : ''}skip=${offset}`;
-    const cacheKey = type === 'movie' ? `browse:${path}` : `browse:series:${path}`;
+  browse(section, query = '', offset = 0, type = 'movie', genre = '') {
+    const category = GENRES.includes(genre) ? genre : '';
+    const extras = [];
+    if (query) extras.push(`search=${encodeURIComponent(query)}`);
+    if (section === 'new') extras.push(`genre=${new Date().getFullYear()}`);
+    else if (category) extras.push(`genre=${category}`);
+    const path = `${section === 'new' ? 'year' : 'top'}/${extras.map(extra => `${extra}&`).join('')}skip=${offset}`;
+    const cacheKey = `browse:${type}:${category}:${path}`;
     return this.cached(cacheKey, query ? 30 * 60_000 : 6 * 3_600_000, async () => {
       const { metas } = await fetchResource(`${CINEMETA}/catalog/${type}/${path}.json`);
       const titles = new Map();
       this.db.exec('BEGIN');
       try {
         for (const item of metas) {
+          if (isIndianOrigin(item)) {
+            this.markIndianOrigin(item);
+            continue;
+          }
           const title = toTitle(item, type);
-          if (title) titles.set(title.id, this.store(title));
+          if (!title) continue;
+          const stored = this.store(title);
+          // Every title is indexed for local search; only the ones in the requested
+          // category are returned. New releases filter here because Cinemeta's year
+          // catalogue accepts a year rather than a genre.
+          if (category && !canonicalGenres(stored.genres).includes(category)) continue;
+          titles.set(stored.id, stored);
         }
         this.db.exec('COMMIT');
       } catch (error) {
@@ -254,25 +415,27 @@ export class Catalog {
       }
       return [...titles.values()];
     }).catch(error => {
-      if (!query || offset) throw error;
-      const rows = this.db.prepare(`
-        SELECT data FROM movie WHERE instr(lower(title), lower(?)) > 0
-        AND coalesce(json_extract(data, '$.type'), 'movie') = ? ORDER BY title LIMIT 100
-      `).all(query, type);
-      if (!rows.length) throw error;
-      return { items: rows.map(row => JSON.parse(row.data)), stale: true };
+      const local = this.browseLibrary({ query, genre: category, type, limit: 100 });
+      if (local.length) return { items: local, stale: true };
+      throw error;
     });
   }
 
-  async browseCatalog({ section = 'popular', query = '', offset = 0, page = 1, type = 'movie', source = 'all' } = {}) {
+  async browseCatalog({ section = 'popular', query = '', offset = 0, page = 1, type = 'movie', source = 'all', genre = '' } = {}) {
     const safePage = Math.max(1, Number(page) || 1);
     const safeOffset = Math.max(0, Number(offset) || 0);
     const trimmed = String(query || '').trim();
+    const category = GENRES.includes(genre) ? genre : '';
+    // Provider items without genre metadata stay in the row; only titles whose
+    // categories are known and do not match the requested one are dropped.
+    const byCategory = items => category
+      ? items.filter(item => !item.genres?.length || canonicalGenres(item.genres).includes(category))
+      : items;
 
     if (source === 'cinemeta') {
-      const res = await this.browse(section, trimmed, safeOffset, type);
+      const res = await this.browse(section, trimmed, safeOffset, type, category);
       return {
-        items: res.items,
+        items: this.supplementLibrary(res.items, { query: trimmed, genre: category, type, offset: safeOffset }),
         stale: Boolean(res.stale),
         hasMore: !res.stale && res.items.length >= 20,
         nextPage: safePage + 1,
@@ -284,7 +447,7 @@ export class Catalog {
     if (source !== 'all') {
       const provider = getProvider(source);
       if (!provider) throw new Error('Unknown catalog provider.');
-      const cacheKey = `prov:${source}:${type}:${section}:${trimmed || '_'}:p${safePage}`;
+      const cacheKey = `prov:${source}:${type}:${category}:${section}:${trimmed || '_'}:p${safePage}`;
       let blockedReason = null;
       try {
         const cachedRes = await this.cached(cacheKey, trimmed ? 15 * 60_000 : 2 * 3_600_000, async () => {
@@ -298,14 +461,14 @@ export class Catalog {
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
           return {
-            items: stored,
+            items: byCategory(stored),
             hasMore: Boolean(res.hasMore),
             nextPage: res.nextPage ?? null,
           };
         });
         const payload = cachedRes.items;
         return {
-          items: payload.items || [],
+          items: this.supplementLibrary(payload.items || [], { query: trimmed, genre: category, type, offset: safeOffset }),
           stale: Boolean(cachedRes.stale),
           hasMore: Boolean(payload.hasMore),
           nextPage: payload.nextPage ?? null,
@@ -327,7 +490,7 @@ export class Catalog {
     // Unified "all" mode: fan out across Cinemeta + custom direct providers in parallel!
     const providerStatus = {};
     const tasks = [
-      this.browse(section, trimmed, safeOffset, type).then(res => {
+      this.browse(section, trimmed, safeOffset, type, category).then(res => {
         providerStatus.cinemeta = res.stale ? 'cached' : 'ok';
         return { items: res.items, hasMore: !res.stale && res.items.length >= 20, stale: Boolean(res.stale), offsetDelta: res.items.length };
       }).catch(() => {
@@ -338,7 +501,7 @@ export class Catalog {
 
     const fanoutProviders = trimmed ? ['cno', 'play4u', 'bingebang', 'flicx'] : ['cno', 'play4u'];
     for (const pid of fanoutProviders) {
-      const pKey = `prov:${pid}:${type}:${section}:${trimmed || '_'}:p${safePage}`;
+      const pKey = `prov:${pid}:${type}:${category}:${section}:${trimmed || '_'}:p${safePage}`;
       tasks.push(
         this.cached(pKey, trimmed ? 15 * 60_000 : 2 * 3_600_000, async () => {
           const res = trimmed
@@ -348,7 +511,7 @@ export class Catalog {
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
           return {
-            items: stored,
+            items: byCategory(stored),
             hasMore: Boolean(res.hasMore),
           };
         }).then(r => {
@@ -404,13 +567,7 @@ export class Catalog {
     }
 
     let items = [...merged.values()];
-    if (!items.length && trimmed && safeOffset === 0) {
-      const rows = this.db.prepare(`
-        SELECT data FROM movie WHERE instr(lower(title), lower(?)) > 0
-        AND coalesce(json_extract(data, '$.type'), 'movie') = ? ORDER BY title LIMIT 100
-      `).all(trimmed, type);
-      items = rows.map(row => JSON.parse(row.data));
-    }
+    items = this.supplementLibrary(items, { query: trimmed, genre: category, type, offset: safeOffset });
 
     const cinemetaDelta = settled[0]?.offsetDelta || 0;
     const hasMore = settled.some(s => s.hasMore);

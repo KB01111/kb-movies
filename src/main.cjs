@@ -71,6 +71,7 @@ async function launch() {
   let embed;
   let siteView;
   let active;
+  let updater;
   let requestSequence = 0;
   const maintenance = new AbortController();
   let maintenanceTask;
@@ -91,6 +92,10 @@ async function launch() {
 
   function sendStatus(data) {
     if (win && !win.isDestroyed() && active) win.webContents.send('player:status', { id: active.id, ...data });
+  }
+
+  function sendUpdateState(state) {
+    if (win && !win.isDestroyed()) win.webContents.send('update:state', state);
   }
 
   function sendFullscreen() {
@@ -485,14 +490,31 @@ async function launch() {
     const query = typeof opts.filter === 'string' ? opts.filter : (typeof opts.query === 'string' ? opts.query : '');
     const type = opts.type || 'movie';
     const source = typeof opts.source === 'string' ? opts.source : 'all';
+    const genre = typeof opts.genre === 'string' ? opts.genre.slice(0, 32) : '';
     const offset = Number.isInteger(opts.offset) && opts.offset >= 0 ? opts.offset : 0;
     const page = Number.isInteger(opts.page) && opts.page >= 1 ? opts.page : 1;
     if (!['popular', 'new'].includes(section) || query.length > 120 || !['movie', 'series'].includes(type)) {
       throw new Error('Invalid catalog query');
     }
-    return catalog.browseCatalog({ section, query: query.trim(), offset, page, type, source });
+    return catalog.browseCatalog({ section, query: query.trim(), offset, page, type, source, genre });
+  });
+  handle('search:local', (opts = {}) => {
+    const query = typeof opts.query === 'string' ? opts.query.trim().slice(0, 120) : '';
+    const type = ['movie', 'series'].includes(opts.type) ? opts.type : '';
+    const genre = typeof opts.genre === 'string' ? opts.genre.slice(0, 32) : '';
+    const limit = Number.isInteger(opts.limit) ? Math.min(Math.max(opts.limit, 1), 24) : 8;
+    return query ? catalog.searchLocal(query, { type, genre, limit }) : [];
   });
   handle('providers:list', () => catalog.providers());
+  handle('update:state', () => updater?.state() ?? {
+    status: 'unsupported', currentVersion: app.getVersion(), version: '', progress: 0,
+    message: 'Updates apply to the installed build.', checkedAt: 0, automatic: false,
+  });
+  handle('update:check', () => updater?.check({ automatic: false }) ?? {
+    status: 'unsupported', currentVersion: app.getVersion(), version: '', progress: 0,
+    message: 'Updates apply to the installed build.', checkedAt: 0, automatic: false,
+  });
+  handle('update:install', () => Boolean(updater?.install()));
   handle('series:details', id => {
     if (!titleId(id)) throw new Error('Invalid series');
     return catalog.seriesDetails(id);
@@ -689,12 +711,16 @@ async function launch() {
   app.on('before-quit', () => {
     maintenance.abort();
     clearInterval(sourceTimer);
+    updater?.stop();
     dropEmbed();
     closeSiteView();
     resolver.close();
   });
   await win.loadURL(APP_URL);
-  if (!isSmoke) { maintainSources(); require('./updater.cjs').startAutoUpdate(); }
+  if (!isSmoke) {
+    maintainSources();
+    updater = require('./updater.cjs').startAutoUpdate({ onChange: sendUpdateState });
+  }
 
   if (isSmoke) {
     try {

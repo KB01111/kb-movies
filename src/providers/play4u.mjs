@@ -20,6 +20,13 @@ export function unsealPlay4u(raw, sealKey = 'pa4u-stream-seal-v1') {
   }
 }
 
+function origin(raw) {
+  if (typeof raw?.country === 'string') return raw.country;
+  if (typeof raw?.country_name === 'string') return raw.country_name;
+  if (Array.isArray(raw?.origin_country)) return raw.origin_country.filter(Boolean).join(', ');
+  return '';
+}
+
 function toCatalogItem(raw, fallbackType = 'movie') {
   if (!raw || !raw.title) return null;
   const imdb = raw.imdb_id || raw.imdb || (typeof raw.key === 'string' && /^tt\d{7,12}$/.test(raw.key) ? raw.key : null);
@@ -40,6 +47,10 @@ function toCatalogItem(raw, fallbackType = 'movie') {
     overview: typeof raw.overview === 'string' ? raw.overview : '',
     rating: Number(raw.rating || raw.imdb_rating) || null,
     genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 6) : [],
+    country: origin(raw),
+    language: typeof raw.original_language === 'string' ? raw.original_language
+      : typeof raw.language === 'string' ? raw.language : '',
+    popularity: Number(raw.popularity) || 0,
     imdbId: imdb && /^tt\d{7,12}$/.test(imdb) ? imdb : null,
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
     pageUrl: `${ORIGIN}/${type === 'series' ? 'series' : 'watch'}/${encodeURIComponent(imdb || externalId)}`,

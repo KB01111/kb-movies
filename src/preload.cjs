@@ -3,6 +3,11 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('movies', {
   browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
   browseCatalog: opts => ipcRenderer.invoke('browse:catalog', opts),
+  searchLocal: opts => ipcRenderer.invoke('search:local', opts),
+  updateState: () => ipcRenderer.invoke('update:state'),
+  checkForUpdate: () => ipcRenderer.invoke('update:check'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  onUpdateState: callback => ipcRenderer.on('update:state', (_event, state) => callback(state)),
   providers: () => ipcRenderer.invoke('providers:list'),
   seriesDetails: id => ipcRenderer.invoke('series:details', id),
   library: () => ipcRenderer.invoke('library'),
