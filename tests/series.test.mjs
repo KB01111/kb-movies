@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Catalog } from '../src/catalog.mjs';
-import { nextEpisode, normalizeEpisodes, playbackKey, released, releaseRefreshDue } from '../src/episodes.mjs';
+import { nextEpisode, nextReleaseAt, normalizeEpisodes, playbackKey, released, releaseRefreshDue } from '../src/episodes.mjs';
 import { embedSources } from '../src/selection.mjs';
 
 const seriesId = 'tt0903747';
@@ -100,6 +100,17 @@ test('a series refreshes when an episode release day or air time arrives', () =>
   assert.equal(releaseRefreshDue([{ aired: null }], 0, aired), false);
 });
 
+test('an open episode list can schedule its next release refresh', () => {
+  const dayStart = new Date(2026, 11, 4).getTime();
+  const aired = new Date(2026, 11, 4, 11, 0, 0).getTime();
+  const nextDay = new Date(2026, 11, 11).getTime();
+  const nextAired = new Date(2026, 11, 11, 11, 0, 0).getTime();
+  assert.equal(nextReleaseAt([{ aired }], dayStart - 1), dayStart);
+  assert.equal(nextReleaseAt([{ aired }], dayStart), null);
+  assert.equal(nextReleaseAt([{ aired }, { aired: nextAired }], dayStart - 1), dayStart);
+  assert.equal(nextReleaseAt([{ aired: nextAired }, { aired }], dayStart), nextDay);
+});
+
 test('Tulsa King season 4 episode 8 is playable on release day while later episodes stay locked', async t => {
   const dayStart = new Date(2026, 11, 4).getTime();
   const airTime = new Date(2026, 11, 4, 11, 0, 0).getTime();
@@ -125,6 +136,7 @@ test('Tulsa King season 4 episode 8 is playable on release day while later episo
 
   const before = await catalog.seriesDetails('tt16358384');
   assert.equal(before.episodes.find(episode => episode.key === 'tt16358384:4:8').playable, false);
+  assert.equal(before.nextRefreshAt, dayStart);
   assert.equal(episodeFetches, 1);
 
   episodeTitle = 'Storm Front (release day)';
@@ -133,9 +145,47 @@ test('Tulsa King season 4 episode 8 is playable on release day while later episo
   const episode = releaseDay.episodes.find(item => item.key === 'tt16358384:4:8');
   assert.equal(episode.playable, true);
   assert.equal(episode.title, 'Storm Front (release day)');
+  assert.equal(releaseDay.nextRefreshAt, new Date(2026, 11, 11).getTime());
   assert.equal(episodeFetches, 2);
   assert.equal(releaseDay.episodes.find(item => item.key === 'tt16358384:4:9').playable, false);
 
   await catalog.seriesDetails('tt16358384');
   assert.equal(episodeFetches, 2);
+});
+
+test('a failed release-day refresh backs off instead of retrying every request', async t => {
+  const dayStart = new Date(2026, 11, 4).getTime();
+  const airTime = new Date(2026, 11, 4, 11, 0, 0).getTime();
+  let now = dayStart - 3_600_000;
+  t.mock.method(Date, 'now', () => now);
+  let failing = false;
+  let episodeFetches = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    episodeFetches += 1;
+    if (failing) throw new Error('offline');
+    return Response.json({ meta: {
+      id: 'tt16358384', type: 'series', name: 'Tulsa King', imdb_id: 'tt16358384',
+      videos: [
+        { id: 'tt16358384:4:8', season: 4, episode: 8, name: 'Storm Front', released: new Date(airTime).toISOString() },
+      ],
+    } });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  await catalog.seriesDetails('tt16358384');
+  assert.equal(episodeFetches, 1);
+
+  failing = true;
+  now = dayStart + 60_000;
+  await catalog.seriesDetails('tt16358384');
+  assert.equal(episodeFetches, 2);
+
+  await catalog.seriesDetails('tt16358384');
+  assert.equal(episodeFetches, 2);
+
+  now += 61_000;
+  failing = false;
+  await catalog.seriesDetails('tt16358384');
+  assert.equal(episodeFetches, 3);
 });

@@ -84,6 +84,19 @@ export function releaseRefreshDue(episodes, refreshed, now = Date.now()) {
   });
 }
 
+// The earliest upcoming moment an episode becomes playable. An open details
+// dialog uses this to refresh itself at the release boundary instead of polling.
+export function nextReleaseAt(episodes, now = Date.now()) {
+  let next = null;
+  for (const episode of Array.isArray(episodes) ? episodes : []) {
+    const aired = episode?.aired;
+    if (!Number.isFinite(aired) || released(episode, now)) continue;
+    const dayStart = startOfLocalDay(aired);
+    if (dayStart > now && (next == null || dayStart < next)) next = dayStart;
+  }
+  return next;
+}
+
 export function watched(position) {
   return Boolean(position?.duration > 0 && position.seconds >= position.duration - Math.min(30, position.duration * 0.05));
 }

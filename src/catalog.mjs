@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { FmhyDirectory } from './fmhy-directory.mjs';
-import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, released, releaseRefreshDue, watched } from './episodes.mjs';
+import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, nextReleaseAt, released, releaseRefreshDue, watched } from './episodes.mjs';
 import { getProviders, getProvider, browseProvider, searchProviders, getProviderDetails } from './providers/registry.mjs';
 import { canonicalGenres, GENRES } from './genres.mjs';
 import { isIndianOrigin } from './region.mjs';
@@ -157,6 +157,7 @@ export class Catalog {
       CREATE INDEX IF NOT EXISTS movie_genre_genre ON movie_genre (genre, id);
     `);
     this.pending = new Map();
+    this.seriesRefreshAttempts = new Map();
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
     this.writeCache = this.db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)');
     this.sources = new FmhyDirectory(this.readCache, this.writeCache);
@@ -757,11 +758,13 @@ export class Catalog {
     }
   }
 
-  seriesRefreshDue(key) {
+  seriesRefreshDue(key, now = Date.now()) {
+    const attempted = this.seriesRefreshAttempts.get(key);
+    if (attempted && now - attempted < 60_000) return false;
     const cached = this.readCache.get(key);
     if (!cached) return false;
     try {
-      return releaseRefreshDue(JSON.parse(cached.data)?.episodes, cached.refreshed);
+      return releaseRefreshDue(JSON.parse(cached.data)?.episodes, cached.refreshed, now);
     } catch {
       return false;
     }
@@ -769,6 +772,8 @@ export class Catalog {
 
   series(id) {
     const cacheKey = `series:${id}`;
+    const force = this.seriesRefreshDue(cacheKey);
+    if (force) this.seriesRefreshAttempts.set(cacheKey, Date.now());
     return this.cached(cacheKey, 6 * 3_600_000, async () => {
       const providerKey = parseProviderTitleId(id);
       if (providerKey) {
@@ -821,22 +826,23 @@ export class Catalog {
       const title = toTitle(meta, 'series');
       if (!title || title.id !== id) throw new Error('Series metadata did not match.');
       return { title: this.store(title), episodes: normalizeEpisodes(id, meta.videos) };
-    }, this.seriesRefreshDue(cacheKey)).then(result => result.items);
+    }, force).then(result => result.items);
   }
 
   async seriesDetails(id) {
     const { title, episodes } = await this.series(id);
+    const now = Date.now();
     const positions = this.seriesPositions.all(`${id}:*`);
     const byId = new Map(positions.map(position => [position.id, position]));
-    const latest = positions.find(position => episodes.some(episode => episode.key === position.id && released(episode)));
+    const latest = positions.find(position => episodes.some(episode => episode.key === position.id && released(episode, now)));
     const last = latest && episodes.find(episode => episode.key === latest.id);
     const suggested = last
-      ? (watched(latest) ? nextEpisode(episodes, last) ?? last : last)
-      : episodes.find(episode => released(episode));
+      ? (watched(latest) ? nextEpisode(episodes, last, now) ?? last : last)
+      : episodes.find(episode => released(episode, now));
     return {
-      title, suggestedKey: suggested?.key,
+      title, suggestedKey: suggested?.key, nextRefreshAt: nextReleaseAt(episodes, now),
       episodes: episodes.map(episode => ({
-        ...episode, playable: released(episode), watched: watched(byId.get(episode.key)),
+        ...episode, playable: released(episode, now), watched: watched(byId.get(episode.key)),
         position: byId.get(episode.key) ?? null,
       })),
     };
