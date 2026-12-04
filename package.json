@@ -46,7 +46,7 @@
       "package.json"
     ],
     "win": {
-      "signAndEditExecutable": false,
+      "icon": "assets/icon.ico",
       "artifactName": "KB-Movies-${version}-${arch}.${ext}",
       "target": "nsis"
     },
@@ -58,7 +58,9 @@
     },
     "nsis": {
       "oneClick": true,
-      "perMachine": false
+      "perMachine": false,
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico"
     }
   }
 }

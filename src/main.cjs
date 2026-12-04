@@ -28,6 +28,7 @@ const staticFiles = new Map([
   ['/ui.js', ['src/ui/ui.js', 'text/javascript']],
   ['/hls.js', ['app-build/hls.js', 'text/javascript']],
   ['/icon.svg', ['assets/icon.svg', 'image/svg+xml']],
+  ['/icon.png', ['assets/icon.png', 'image/png']],
 ]);
 
 function stripFullscreenPolicy(headers) {
@@ -674,6 +675,7 @@ async function launch() {
     ...(Number.isFinite(initialBounds.x) ? { x: initialBounds.x, y: initialBounds.y } : {}),
     minWidth: 820, minHeight: 580,
     backgroundColor: mica ? '#00000000' : '#0d1016', show: !isSmoke, title: 'KB Movies',
+    icon: join(__dirname, '..', 'assets', 'icon.ico'),
     autoHideMenuBar: true,
     ...(mica ? { backgroundMaterial: 'mica' } : {}),
     titleBarStyle: 'hidden',
