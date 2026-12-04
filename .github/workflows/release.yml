@@ -57,35 +57,43 @@ jobs:
 
       # Step outputs are passed in through the environment rather than written into
       # the script text, so nothing from the repository is ever executed as code.
-      - name: Look for an existing release
+      # Only a published release counts as done: a draft left behind by a failed run
+      # is reused by the next attempt. Counting by tag also ignores duplicates.
+      - name: Look for a published release
         id: released
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp \
+            --jq "[.[][] | select(.tag_name == \"v$VERSION\" and .draft == false)] | length")
+          if [ "$published" -gt 0 ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # electron-builder publishes to an existing tag: GitHub rejects a published
-      # (non-draft) release whose tag is not there yet. Create the tag first, and
-      # reuse it when it is already present.
-      - name: Create the release tag
+      # GitHub rejects a published release whose tag is missing, and electron-builder
+      # can create two releases when two artifacts race to publish the first one.
+      # Create the tag and one draft release up front so every upload lands together.
+      - name: Create the release tag and draft
         if: steps.released.outputs.exists == 'false'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
-            echo "::notice::Tag v$VERSION already exists."
-          else
+          if ! git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f ref="refs/tags/v$VERSION" \
               -f sha="$GITHUB_SHA"
+          fi
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Draft release v$VERSION already exists; reusing it."
+          else
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "KB Movies $VERSION" --notes "KB Movies $VERSION"
           fi
 
       - name: Build the installer
@@ -103,6 +111,16 @@ jobs:
           else
             npx electron-builder --win nsis --x64 --publish always
           fi
+
+      # electron-builder uploads into the draft; publishing it here makes the
+      # release, and its latest.yml, visible to the in-app updater.
+      - name: Publish the release
+        if: steps.released.outputs.exists == 'false' && steps.build.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
 
       # Also keeps the installer reachable from the run when publishing is skipped
       # or the upload to GitHub Releases fails.
