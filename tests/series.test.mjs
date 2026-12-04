@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Catalog } from '../src/catalog.mjs';
-import { nextEpisode, normalizeEpisodes, playbackKey } from '../src/episodes.mjs';
+import { nextEpisode, normalizeEpisodes, playbackKey, released, releaseRefreshDue } from '../src/episodes.mjs';
 import { embedSources } from '../src/selection.mjs';
 
 const seriesId = 'tt0903747';
@@ -70,4 +70,72 @@ test('series and movies share the library while episode progress and availabilit
   assert.equal(complete.suggestedKey, episodeKey(2, 1));
   assert.equal(catalog.library().recent.find(item => item.id === seriesId).resumeEpisode.key, episodeKey(2, 1));
   assert.equal(catalog.library().recent.find(item => item.id === movieId).seconds, 120);
+});
+
+test('episodes unlock from the start of their local release day instead of the exact air time', () => {
+  const aired = new Date(2026, 11, 4, 11, 0, 0).getTime();
+  const dayStart = new Date(2026, 11, 4).getTime();
+  const episode = { aired };
+  assert.equal(released(episode, dayStart - 1), false);
+  assert.equal(released(episode, dayStart), true);
+  assert.equal(released(episode, aired), true);
+  assert.equal(released({ aired: null }, 0), true);
+});
+
+test('date-only air dates keep their calendar day in the local time zone', () => {
+  const [episode] = normalizeEpisodes('tt1234567', [
+    { id: 'tt1234567:1:1', season: 1, number: 1, firstAired: '2026-12-04' },
+  ]);
+  assert.equal(episode.aired, new Date(2026, 11, 4).getTime());
+});
+
+test('a series refreshes when an episode release day or air time arrives', () => {
+  const aired = new Date(2026, 11, 4, 11, 0, 0).getTime();
+  const dayStart = new Date(2026, 11, 4).getTime();
+  const episodes = [{ aired }];
+  assert.equal(releaseRefreshDue(episodes, dayStart - 1, dayStart), true);
+  assert.equal(releaseRefreshDue(episodes, dayStart, dayStart + 60_000), false);
+  assert.equal(releaseRefreshDue(episodes, aired - 60_000, aired), true);
+  assert.equal(releaseRefreshDue(episodes, aired, aired + 60_000), false);
+  assert.equal(releaseRefreshDue([{ aired: null }], 0, aired), false);
+});
+
+test('Tulsa King season 4 episode 8 is playable on release day while later episodes stay locked', async t => {
+  const dayStart = new Date(2026, 11, 4).getTime();
+  const airTime = new Date(2026, 11, 4, 11, 0, 0).getTime();
+  let now = dayStart - 3_600_000;
+  t.mock.method(Date, 'now', () => now);
+  let episodeTitle = 'Storm Front';
+  let episodeFetches = 0;
+  const meta = () => ({
+    id: 'tt16358384', type: 'series', name: 'Tulsa King', imdb_id: 'tt16358384',
+    videos: [
+      { id: 'tt16358384:4:7', season: 4, episode: 7, name: 'Black Diamonds', released: new Date(2026, 10, 27, 11).toISOString() },
+      { id: 'tt16358384:4:8', season: 4, episode: 8, name: episodeTitle, released: new Date(airTime).toISOString() },
+      { id: 'tt16358384:4:9', season: 4, episode: 9, name: 'Nerved Up', released: new Date(2026, 11, 11, 11).toISOString() },
+    ],
+  });
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (!url.includes('/meta/series/tt16358384')) throw new Error(`Unexpected URL: ${url}`);
+    episodeFetches += 1;
+    return Response.json({ meta: meta() });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  const before = await catalog.seriesDetails('tt16358384');
+  assert.equal(before.episodes.find(episode => episode.key === 'tt16358384:4:8').playable, false);
+  assert.equal(episodeFetches, 1);
+
+  episodeTitle = 'Storm Front (release day)';
+  now = dayStart + 60_000;
+  const releaseDay = await catalog.seriesDetails('tt16358384');
+  const episode = releaseDay.episodes.find(item => item.key === 'tt16358384:4:8');
+  assert.equal(episode.playable, true);
+  assert.equal(episode.title, 'Storm Front (release day)');
+  assert.equal(episodeFetches, 2);
+  assert.equal(releaseDay.episodes.find(item => item.key === 'tt16358384:4:9').playable, false);
+
+  await catalog.seriesDetails('tt16358384');
+  assert.equal(episodeFetches, 2);
 });

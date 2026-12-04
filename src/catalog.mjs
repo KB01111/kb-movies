@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { FmhyDirectory } from './fmhy-directory.mjs';
-import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, released, watched } from './episodes.mjs';
+import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, released, releaseRefreshDue, watched } from './episodes.mjs';
 import { getProviders, getProvider, browseProvider, searchProviders, getProviderDetails } from './providers/registry.mjs';
 import { canonicalGenres, GENRES } from './genres.mjs';
 import { isIndianOrigin } from './region.mjs';
@@ -757,8 +757,19 @@ export class Catalog {
     }
   }
 
+  seriesRefreshDue(key) {
+    const cached = this.readCache.get(key);
+    if (!cached) return false;
+    try {
+      return releaseRefreshDue(JSON.parse(cached.data)?.episodes, cached.refreshed);
+    } catch {
+      return false;
+    }
+  }
+
   series(id) {
-    return this.cached(`series:${id}`, 6 * 3_600_000, async () => {
+    const cacheKey = `series:${id}`;
+    return this.cached(cacheKey, 6 * 3_600_000, async () => {
       const providerKey = parseProviderTitleId(id);
       if (providerKey) {
         const existing = this.readMovie.get(id);
@@ -810,7 +821,7 @@ export class Catalog {
       const title = toTitle(meta, 'series');
       if (!title || title.id !== id) throw new Error('Series metadata did not match.');
       return { title: this.store(title), episodes: normalizeEpisodes(id, meta.videos) };
-    }).then(result => result.items);
+    }, this.seriesRefreshDue(cacheKey)).then(result => result.items);
   }
 
   async seriesDetails(id) {
