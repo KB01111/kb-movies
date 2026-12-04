@@ -55,8 +55,8 @@
       "repo": "kb-movies"
     },
     "nsis": {
-      "oneClick": "true",
-      "perMachine": "false"
+      "oneClick": true,
+      "perMachine": false
     }
   }
 }
