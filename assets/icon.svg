@@ -1,4 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0284c7"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">KM</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="KB Movies">
+  <title>KB Movies</title>
+  <defs>
+    <linearGradient id="amber" x1=".08" y1="0" x2=".92" y2="1">
+      <stop offset="0" stop-color="#ffb268"/>
+      <stop offset=".5" stop-color="#ee8f45"/>
+      <stop offset="1" stop-color="#bc5a1c"/>
+    </linearGradient>
+    <linearGradient id="amberPlay" x1="0" y1="0" x2=".7" y2="1">
+      <stop offset="0" stop-color="#ffcb94"/>
+      <stop offset=".55" stop-color="#f5a15b"/>
+      <stop offset="1" stop-color="#de7f36"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2=".5" y2="1">
+      <stop offset="0" stop-color="#2a1709"/>
+      <stop offset="1" stop-color="#120a04"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".24" cy=".12" r=".85">
+      <stop offset="0" stop-color="#fff3e2" stop-opacity=".3"/>
+      <stop offset=".5" stop-color="#fff3e2" stop-opacity=".03"/>
+      <stop offset="1" stop-color="#fff3e2" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".18"/>
+      <stop offset=".28" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#4a2104" flood-opacity=".38"/>
+    </filter>
+  </defs>
+  <path d="M 260 40 H 764 A 220 220 0 0 1 984 260 V 764 A 220 220 0 0 1 764 984 H 260 A 220 220 0 0 1 40 764 V 260 A 220 220 0 0 1 260 40 Z" fill="url(#amber)"/>
+  <path d="M 260 40 H 764 A 220 220 0 0 1 984 260 V 764 A 220 220 0 0 1 764 984 H 260 A 220 220 0 0 1 40 764 V 260 A 220 220 0 0 1 260 40 Z" fill="url(#glow)"/>
+  <path d="M 260 40 H 764 A 220 220 0 0 1 984 260 V 764 A 220 220 0 0 1 764 984 H 260 A 220 220 0 0 1 40 764 V 260 A 220 220 0 0 1 260 40 Z" fill="url(#sheen)"/>
+  <path d="M 260 40 H 764 A 220 220 0 0 1 984 260 V 764 A 220 220 0 0 1 764 984 H 260 A 220 220 0 0 1 40 764 V 260 A 220 220 0 0 1 260 40 Z" fill="none" stroke="#ffe4c4" stroke-opacity=".3" stroke-width="5"/>
+  <g filter="url(#soft)"><rect x="204" y="240" width="616" height="544" rx="88" fill="url(#ink)"/></g>
+  <rect x="204" y="240" width="616" height="544" rx="88" fill="none" stroke="#ffffff1f" stroke-width="4"/>
+  <rect x="250" y="328" width="46" height="84" rx="16" fill="url(#amberPlay)"/><rect x="728" y="328" width="46" height="84" rx="16" fill="url(#amberPlay)"/><rect x="250" y="472" width="46" height="84" rx="16" fill="url(#amberPlay)"/><rect x="728" y="472" width="46" height="84" rx="16" fill="url(#amberPlay)"/><rect x="250" y="616" width="46" height="84" rx="16" fill="url(#amberPlay)"/><rect x="728" y="616" width="46" height="84" rx="16" fill="url(#amberPlay)"/>
+  <path d="M 432.93 363.10 L 663.07 496.90 Q 695.92 516.00 663.07 535.10 L 432.93 668.90 Q 400.08 688.00 400.08 650.00 L 400.08 382.00 Q 400.08 344.00 432.93 363.10 Z" fill="url(#amberPlay)"/>
 </svg>
