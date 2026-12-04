@@ -11,10 +11,7 @@ for (const text of references) {
   const reference = sampleCues(parseSubtitleCues(text), MAX_SYNC_CUES);
   if (reference.length < 5) continue;
   const estimate = estimateSync(boundedCues, reference, options);
-  if (estimate.identityConfirmed) {
-    best = estimate;
-    break;
-  }
-  if (estimate.confident && (!best || estimate.dice > best.dice)) best = estimate;
+  if ((estimate.confident || estimate.identityConfirmed) && (!best || estimate.dice > best.dice)) best = estimate;
 }
 parentPort.postMessage(best);
+parentPort.close();

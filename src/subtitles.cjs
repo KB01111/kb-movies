@@ -19,6 +19,7 @@ const API_ROOT = 'https://api.opensubtitles.com/api/v1';
 const API_ORIGINS = new Set(['https://api.opensubtitles.com', 'https://vip-api.opensubtitles.com']);
 const LEGACY_ROOT = 'https://rest.opensubtitles.org/search';
 const DEFAULT_LANGUAGE = 'en';
+const SUBTITLE_HOSTS = ['opensubtitles.org', 'opensubtitles.com'];
 const SEARCH_TTL = 6 * 60 * 60_000;
 const TEXT_TTL = 24 * 60 * 60_000;
 const MAX_CACHE_ITEMS = 80;
@@ -31,26 +32,54 @@ const LANGUAGE_NAMES = {
   he: 'Hebrew', hi: 'Hindi', ja: 'Japanese', ko: 'Korean', zh: 'Chinese', sv: 'Swedish',
   no: 'Norwegian', da: 'Danish', fi: 'Finnish', cs: 'Czech', el: 'Greek', hu: 'Hungarian',
   ro: 'Romanian', id: 'Indonesian', vi: 'Vietnamese', th: 'Thai', fa: 'Persian',
+  sk: 'Slovak', sl: 'Slovenian', hr: 'Croatian', sr: 'Serbian', bg: 'Bulgarian', bs: 'Bosnian',
+  mk: 'Macedonian', sq: 'Albanian', af: 'Afrikaans', is: 'Icelandic', ga: 'Irish', cy: 'Welsh',
+  lt: 'Lithuanian', lv: 'Latvian', et: 'Estonian', be: 'Belarusian', ka: 'Georgian', hy: 'Armenian',
+  az: 'Azerbaijani', kk: 'Kazakh', ky: 'Kyrgyz', uz: 'Uzbek', mn: 'Mongolian', bn: 'Bengali',
+  ta: 'Tamil', te: 'Telugu', ml: 'Malayalam', kn: 'Kannada', mr: 'Marathi', gu: 'Gujarati',
+  pa: 'Punjabi', ur: 'Urdu', ne: 'Nepali', si: 'Sinhala', ms: 'Malay', tl: 'Tagalog', my: 'Burmese',
+  km: 'Khmer', lo: 'Lao', sw: 'Swahili', so: 'Somali', zu: 'Zulu', am: 'Amharic', eo: 'Esperanto',
+  la: 'Latin', ca: 'Catalan', gl: 'Galician', eu: 'Basque', ht: 'Haitian Creole', mt: 'Maltese',
+  ps: 'Pashto', ku: 'Kurdish', fil: 'Filipino',
 };
 
 const LANGUAGE_CODES = {
   en: 'eng', fr: 'fre', de: 'ger', es: 'spa', it: 'ita', pt: 'por', nl: 'dut', pl: 'pol',
   ru: 'rus', uk: 'ukr', tr: 'tur', ar: 'ara', he: 'heb', hi: 'hin', ja: 'jpn', ko: 'kor',
   zh: 'chi', sv: 'swe', no: 'nor', da: 'dan', fi: 'fin', cs: 'cze', el: 'ell', hu: 'hun',
-  ro: 'rum', id: 'ind', vi: 'vie', th: 'tha', fa: 'per',
+  ro: 'rum', id: 'ind', vi: 'vie', th: 'tha', fa: 'per', sk: 'slo', sl: 'slv', hr: 'hrv',
+  sr: 'srp', bg: 'bul', bs: 'bos', mk: 'mac', sq: 'alb', af: 'afr', is: 'ice', ga: 'gle',
+  cy: 'wel', lt: 'lit', lv: 'lav', et: 'est', be: 'bel', ka: 'geo', hy: 'arm', az: 'aze',
+  kk: 'kaz', ky: 'kir', uz: 'uzb', mn: 'mon', bn: 'ben', ta: 'tam', te: 'tel', ml: 'mal',
+  kn: 'kan', mr: 'mar', gu: 'guj', pa: 'pan', ur: 'urd', ne: 'nep', si: 'sin', ms: 'may',
+  tl: 'tgl', my: 'bur', km: 'khm', lo: 'lao', sw: 'swa', so: 'som', zu: 'zul', am: 'amh',
+  eo: 'epo', la: 'lat', ca: 'cat', gl: 'glg', eu: 'baq', ht: 'hat', mt: 'mlt', ps: 'pus',
+  ku: 'kur', fil: 'fil',
 };
 
 const CODE_TO_LANGUAGE = Object.fromEntries(Object.entries(LANGUAGE_CODES).map(([two, three]) => [three, two]));
-CODE_TO_LANGUAGE.eng = 'en';
-CODE_TO_LANGUAGE.en = 'en';
+Object.assign(CODE_TO_LANGUAGE, {
+  eng: 'en', fra: 'fr', deu: 'de', nld: 'nl', zho: 'zh', cze: 'cs', rum: 'ro', slo: 'sk',
+  slv: 'sl', hrv: 'hr', srp: 'sr', bul: 'bg', bos: 'bs', mac: 'mk', alb: 'sq', ice: 'is',
+  gle: 'ga', wel: 'cy', geo: 'ka', arm: 'hy', may: 'ms', bur: 'my', per: 'fa', tgl: 'tl',
+  baq: 'eu',
+});
+const NAME_TO_LANGUAGE = Object.fromEntries(Object.entries(LANGUAGE_NAMES).map(([code, name]) => [name.toLowerCase(), code]));
+Object.assign(NAME_TO_LANGUAGE, {
+  español: 'es', espanol: 'es', français: 'fr', francais: 'fr', deutsch: 'de', italiano: 'it',
+  português: 'pt', portugues: 'pt', nederlands: 'nl', english: 'en', 'farsi': 'fa',
+});
 
 const SYNC_SCALES = [1, 25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25, 24 / 23.976, 23.976 / 24];
 
 function normalizeLanguage(value) {
   const raw = String(value || '').trim().toLowerCase();
   if (!raw) return '';
+  if (NAME_TO_LANGUAGE[raw]) return NAME_TO_LANGUAGE[raw];
   if (/^[a-z]{2}$/.test(raw)) return raw;
-  return CODE_TO_LANGUAGE[raw] || raw.slice(0, 2);
+  if (CODE_TO_LANGUAGE[raw]) return CODE_TO_LANGUAGE[raw];
+  if (/^[a-z]{3}$/.test(raw)) return raw;
+  return raw.slice(0, 2);
 }
 
 function languageName(code) {
@@ -74,19 +103,29 @@ function cleanTitle(value) {
   return String(value || '').replace(/[^\w\s'-]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
+function approvedSubtitleUrl(raw) {
+  const safe = publicHttpsUrl(String(raw || ''));
+  if (!safe) return '';
+  const host = new URL(safe).hostname.toLowerCase();
+  if (!SUBTITLE_HOSTS.some(domain => host === domain || host.endsWith(`.${domain}`))) return '';
+  return safe;
+}
+
 function searchKey({ title, episode }) {
   const imdb = cleanImdb(title?.imdbId || title?.id);
   const tmdb = Number(title?.tmdbId) || 0;
   const name = cleanTitle(title?.title || title?.name);
   const year = String(title?.year || '').trim();
-  return [imdb || tmdb || name, year, episode?.season ?? '', episode?.episode ?? ''].join('|');
+  const identity = imdb ? `imdb:${imdb}` : tmdb ? `tmdb:${tmdb}` : `title:${name}`;
+  return [identity, year, episode?.season ?? '', episode?.episode ?? ''].join('|');
 }
 
-function cached(map, key, now) {
+function cached(map, key, now, onExpire) {
   const entry = map.get(key);
   if (!entry) return null;
   if (entry.expires <= now) {
     map.delete(key);
+    onExpire?.(entry);
     return null;
   }
   return entry.value;
@@ -108,7 +147,10 @@ function apiBase(value) {
   }
 }
 
-async function defaultRequest(url, { method = 'GET', headers = {}, body, timeoutMs = 9000, maxBytes = MAX_SUBTITLE_BYTES } = {}) {
+async function defaultRequest(url, {
+  method = 'GET', headers = {}, body, timeoutMs = 9000, maxBytes = MAX_SUBTITLE_BYTES,
+  maxRedirects, signal,
+} = {}) {
   const clean = {};
   for (const [key, value] of Object.entries(headers)) {
     if (value !== undefined && value !== null && value !== '') clean[key] = String(value);
@@ -121,7 +163,8 @@ async function defaultRequest(url, { method = 'GET', headers = {}, body, timeout
     timeoutMs,
     maxBytes,
     checkDns: true,
-    maxRedirects: authenticated ? 0 : 3,
+    maxRedirects: maxRedirects ?? (authenticated ? 0 : 3),
+    ...(signal ? { signal } : {}),
     extraInit: { method, ...(body ? { body } : {}) },
   });
   const bytes = response.bytes || null;
@@ -216,50 +259,87 @@ function pushCue(cues, start, end, text) {
   cues.push({ start: from, end: to, text: body });
 }
 
+function forEachBlock(text, callback) {
+  // Walk one block at a time instead of splitting the whole file into an array.
+  // The separator accepts blank lines that contain spaces or tabs, and multiple
+  // consecutive blank lines.
+  const separator = /\n(?:[ \t]*\n)+/g;
+  let start = 0;
+  let match;
+  while ((match = separator.exec(text))) {
+    if (callback(text.slice(start, match.index)) === false) return;
+    start = match.index + match[0].length;
+  }
+  callback(text.slice(start));
+}
+
 function parseSrt(text) {
   const cues = [];
-  const blocks = text.split(/\n{2,}/);
-  for (const block of blocks) {
-    const lines = block.split('\n').filter((line, index) => index > 0 || line.trim() !== '');
-    if (!lines.length) continue;
-    const timingIndex = /-->/.test(lines[0]) ? 0 : /-->/.test(lines[1] || '') ? 1 : -1;
-    if (timingIndex < 0) continue;
+  forEachBlock(text, block => {
+    if (cues.length >= MAX_CUES) return false;
+    const lines = block.split('\n');
+    let offset = 0;
+    while (offset < lines.length && !lines[offset].trim()) offset += 1;
+    if (offset >= lines.length) return;
+    const timingIndex = /-->/.test(lines[offset]) ? offset
+      : /-->/.test(lines[offset + 1] || '') ? offset + 1 : -1;
+    if (timingIndex < 0) return;
     const match = /^\s*([\d:,.]+)\s*-->\s*([\d:,.]+)(?:\s+.*)?$/.exec(lines[timingIndex]);
-    if (!match) continue;
-    const start = parseClock(match[1]);
-    const end = parseClock(match[2]);
-    pushCue(cues, start, end, lines.slice(timingIndex + 1).join('\n'));
-  }
+    if (!match) return;
+    pushCue(cues, parseClock(match[1]), parseClock(match[2]), lines.slice(timingIndex + 1).join('\n'));
+    return undefined;
+  });
   return cues;
 }
 
 function parseVtt(text) {
   const cues = [];
-  const blocks = text.replace(/^WEBVTT[^\n]*\n?/, '').split(/\n{2,}/);
-  for (const block of blocks) {
-    const lines = block.split('\n');
-    if (!lines.length) continue;
+  forEachBlock(text.replace(/^WEBVTT[^\n]*(?:\n|$)/, ''), block => {
+    if (cues.length >= MAX_CUES) return false;
     const trimmed = block.trim();
-    if (!trimmed || /^(?:NOTE|STYLE|REGION)(?:\s|$)/.test(trimmed)) continue;
-    const timingIndex = /-->/.test(lines[0]) ? 0 : /-->/.test(lines[1] || '') ? 1 : -1;
-    if (timingIndex < 0) continue;
+    if (!trimmed || /^(?:NOTE|STYLE|REGION)(?:\s|$)/.test(trimmed)) return;
+    const lines = block.split('\n');
+    let offset = 0;
+    while (offset < lines.length && !lines[offset].trim()) offset += 1;
+    if (offset >= lines.length) return;
+    const timingIndex = /-->/.test(lines[offset]) ? offset
+      : /-->/.test(lines[offset + 1] || '') ? offset + 1 : -1;
+    if (timingIndex < 0) return;
     const match = /^\s*([\d:.]+)\s*-->\s*([\d:.]+)(?:\s+.*)?$/.exec(lines[timingIndex]);
-    if (!match) continue;
+    if (!match) return;
     pushCue(cues, parseClock(match[1], true), parseClock(match[2], true), lines.slice(timingIndex + 1).join('\n'));
-  }
+    return undefined;
+  });
   return cues;
 }
 
 function parseAss(text) {
   const cues = [];
+  let section = '';
+  let format = null;
   for (const line of text.split('\n')) {
+    const header = /^\s*\[([^\]]+)\]/.exec(line);
+    if (header) {
+      section = header[1].trim().toLowerCase();
+      continue;
+    }
+    if (section !== 'events') continue;
+    if (/^\s*Format\s*:/i.test(line)) {
+      const fields = line.replace(/^\s*Format\s*:\s*/i, '').split(',').map(field => field.trim().toLowerCase());
+      format = fields.includes('start') && fields.includes('end') && fields.includes('text') ? fields : null;
+      continue;
+    }
     if (!/^\s*Dialogue\s*:/i.test(line)) continue;
+    if (cues.length >= MAX_CUES) break;
     const rest = line.replace(/^\s*Dialogue\s*:\s*/i, '');
     const fields = rest.split(',');
-    if (fields.length < 10) continue;
-    const start = parseClock(fields[1], true);
-    const end = parseClock(fields[2], true);
-    pushCue(cues, start, end, fields.slice(9).join(','));
+    const startIndex = format ? format.indexOf('start') : 1;
+    const endIndex = format ? format.indexOf('end') : 2;
+    const textIndex = format ? format.indexOf('text') : 9;
+    if (fields.length <= Math.max(startIndex, endIndex, textIndex)) continue;
+    const textLast = !format || format.lastIndexOf('text') === format.length - 1;
+    const textFields = textLast ? fields.slice(textIndex) : [fields[textIndex]];
+    pushCue(cues, parseClock(fields[startIndex], true), parseClock(fields[endIndex], true), textFields.join(','));
   }
   return cues;
 }
@@ -594,12 +674,12 @@ function legacyCandidate(item) {
   };
 }
 
-function modernSearchUrl({ title, episode, language }) {
+function modernSearchUrl({ title, episode, language, page = 1 }) {
   const params = new URLSearchParams();
   params.set('languages', language);
   params.set('order_by', 'download_count');
   params.set('order_direction', 'desc');
-  params.set('page', '1');
+  params.set('page', String(page));
   const imdb = cleanImdb(title?.imdbId || title?.id);
   if (episode?.season != null && episode?.episode != null) {
     params.set('season_number', String(episode.season));
@@ -633,18 +713,34 @@ function legacySearchUrl({ title, episode, language }) {
       path += `/season-${episode.season}/episode-${episode.episode}`;
     }
   }
-  const code = LANGUAGE_CODES[language] || 'eng';
+  const code = LANGUAGE_CODES[language] || language;
   return `${LEGACY_ROOT}${path}/sublanguageid-${code}`;
 }
 
-function alignInWorker(cues, references, options) {
+function alignInWorker(cues, references, options, signal) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      resolve(null);
+      return;
+    }
     const worker = new Worker(join(__dirname, 'subtitle-sync-worker.cjs'), {
       workerData: { cues: cues.map(({ start, end }) => ({ start, end })), references, options },
     });
-    worker.once('message', resolve);
-    worker.once('error', reject);
-    worker.once('exit', code => reject(new Error(`Subtitle sync worker exited without a result (${code})`)));
+    let settled = false;
+    const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      worker.terminate().catch(() => {});
+      settle(value);
+    };
+    const onAbort = () => finish(resolve, null);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    worker.once('message', value => finish(resolve, value));
+    worker.once('error', error => finish(reject, error));
+    worker.once('exit', code => {
+      if (!settled) finish(reject, new Error(`Subtitle sync worker exited without a result (${code})`));
+    });
   });
 }
 
@@ -685,8 +781,9 @@ function createSubtitleService({
     accept: 'application/json',
   });
 
-  async function login() {
+  async function login(signal) {
     if (!apiKey || !username || !password) return '';
+    if (signal?.aborted) return '';
     const stamp = now();
     if (token && tokenExpires > stamp + 60_000) return token;
     const response = await request(`${API_ROOT}/login`, {
@@ -695,6 +792,7 @@ function createSubtitleService({
       body: JSON.stringify({ username, password }),
       timeoutMs: 8000,
       maxBytes: 256 * 1024,
+      ...(signal ? { signal } : {}),
     });
     const body = jsonBody(response);
     if (!body?.token) return '';
@@ -705,26 +803,39 @@ function createSubtitleService({
     return token;
   }
 
-  async function modernSearch(target, language) {
+  async function modernSearch(target, language, signal, page = 1) {
     if (!apiKey || modernDisabled) return null;
-    const response = await request(modernSearchUrl({ ...target, language }), {
+    const response = await request(modernSearchUrl({ ...target, language, page }), {
       headers: { ...headers(), 'api-key': apiKey },
       timeoutMs: 9000,
       maxBytes: 3 * 1024 * 1024,
+      ...(signal ? { signal } : {}),
     });
     const body = jsonBody(response);
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) modernDisabled = true;
       return null;
     }
-    const data = Array.isArray(body?.data) ? body.data : [];
-    return { provider: 'modern', candidates: data.map(modernCandidate).filter(candidate => candidate.id) };
+    if (!body || !Array.isArray(body.data)) return null;
+    const currentPage = Number(body.page) || page;
+    const totalPages = Number(body.total_pages) || 0;
+    const nextPage = currentPage < totalPages && currentPage < 3 ? currentPage + 1 : null;
+    return {
+      provider: 'modern',
+      candidates: body.data.map(modernCandidate).filter(candidate => candidate.id),
+      nextPage,
+    };
   }
 
-  async function legacySearch(target, language) {
+  async function legacySearch(target, language, signal) {
     const url = legacySearchUrl({ ...target, language });
     if (!url) return null;
-    const response = await request(url, { headers: headers(), timeoutMs: 9000, maxBytes: 4 * 1024 * 1024 });
+    const response = await request(url, {
+      headers: headers(),
+      timeoutMs: 9000,
+      maxBytes: 4 * 1024 * 1024,
+      ...(signal ? { signal } : {}),
+    });
     if (!response.ok) return null;
     let body;
     try { body = JSON.parse(response.text); } catch { return null; }
@@ -732,12 +843,36 @@ function createSubtitleService({
     return { provider: 'legacy', candidates: body.map(legacyCandidate).filter(candidate => candidate.id || candidate.downloadLink) };
   }
 
-  async function downloadModern(candidate) {
+  async function downloadSubtitleFile(raw, signal) {
+    let link = approvedSubtitleUrl(raw);
+    if (!link) return '';
+    for (let hop = 0; hop < 4; hop += 1) {
+      const response = await request(link, {
+        headers: headers(),
+        timeoutMs: 15_000,
+        maxBytes: MAX_SUBTITLE_BYTES,
+        maxRedirects: 0,
+        ...(signal ? { signal } : {}),
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers?.get?.('location');
+        const next = location ? approvedSubtitleUrl(new URL(location, link).href) : '';
+        if (!next) return '';
+        link = next;
+        continue;
+      }
+      if (!response.ok || !response.bytes) return '';
+      return decodeSubtitleBytes(response.bytes);
+    }
+    return '';
+  }
+
+  async function downloadModern(candidate, signal) {
     const stamp = now();
     if (stamp < quotaUntil) return '';
     const id = Number(candidate.id);
     if (!Number.isInteger(id) || id <= 0) return '';
-    const session = await login().catch(() => '');
+    const session = await login(signal).catch(() => '');
     if (!session) return '';
     const response = await request(`${session.base}/download`, {
       method: 'POST',
@@ -749,6 +884,7 @@ function createSubtitleService({
       body: JSON.stringify({ file_id: id }),
       timeoutMs: 10_000,
       maxBytes: 512 * 1024,
+      ...(signal ? { signal } : {}),
     });
     const body = jsonBody(response);
     if (!response.ok || !body?.link) {
@@ -761,84 +897,111 @@ function createSubtitleService({
       }
       return '';
     }
-    const link = publicHttpsUrl(String(body.link));
-    if (!link) return '';
-    const file = await request(link, { headers: headers(), timeoutMs: 15_000, maxBytes: MAX_SUBTITLE_BYTES });
-    if (!file.ok || !file.bytes) return '';
-    return decodeSubtitleBytes(file.bytes);
+    return downloadSubtitleFile(String(body.link), signal);
   }
 
-  async function downloadLegacy(candidate) {
+  async function downloadLegacy(candidate, signal) {
     let link = String(candidate.downloadLink || '');
     if (/^http:\/\//i.test(link)) link = link.replace(/^http:/i, 'https:');
-    if (!publicHttpsUrl(link)) return '';
-    const response = await request(link, { headers: headers(), timeoutMs: 15_000, maxBytes: MAX_SUBTITLE_BYTES });
-    if (!response.ok || !response.bytes) return '';
-    return decodeSubtitleBytes(response.bytes);
+    return downloadSubtitleFile(link, signal);
   }
 
-  async function download(provider, candidate) {
+  async function download(provider, candidate, signal) {
+    if (signal?.aborted) return '';
     const key = `${provider}:${candidate.id || candidate.downloadLink}`;
     const stamp = now();
-    const cachedText = cached(texts, key, stamp);
+    const cachedText = cached(texts, key, stamp, entry => { textBytes -= entry.size || 0; });
     if (cachedText) return cachedText;
-    const text = provider === 'modern' ? await downloadModern(candidate) : await downloadLegacy(candidate);
+    const text = provider === 'modern'
+      ? await downloadModern(candidate, signal)
+      : await downloadLegacy(candidate, signal);
     if (text) rememberText(key, text, stamp);
     return text;
   }
 
   async function align(cues, candidate, context) {
+    if (context.signal?.aborted) return { scale: 1, offset: 0, dice: 0, confident: false, source: 'none' };
     if (context.references.length) {
       const estimate = await alignInWorker(cues, context.references, {
         fps: context.fps, candidateFps: candidate.fps,
-      }).catch(() => null);
+      }, context.signal).catch(() => null);
       if (estimate) return { ...estimate, source: 'reference' };
     }
+    if (context.signal?.aborted) return { scale: 1, offset: 0, dice: 0, confident: false, source: 'none' };
     const scale = fpsScaleForCues(candidate.fps, context.fps, cues, context.duration);
     if (scale) return { scale, offset: 0, dice: 0, confident: true, source: 'fps' };
     return { scale: 1, offset: 0, dice: 0, confident: false, source: 'none' };
   }
 
-  async function resolve(target, language, context, key) {
-    const ranking = { language, episode: target.episode, year: target.title?.year, fps: context.fps };
-    for (const provider of ['modern', 'legacy']) {
-      if (provider === 'modern' && !apiKey) continue;
-      const cacheKey = `${provider}:${key}`;
-      const stamp = now();
-      let found = cached(searches, cacheKey, stamp);
-      if (!found) {
-        found = await (provider === 'modern' ? modernSearch(target, language) : legacySearch(target, language))
-          .catch(() => null);
-        if (found) remember(searches, cacheKey, found, stamp, SEARCH_TTL);
-      }
-      for (const candidate of chooseCandidate(found?.candidates || [], ranking)) {
-        const raw = await download(provider, candidate).catch(() => '');
-        if (!raw) continue;
-        const cues = parseSubtitleCues(raw);
-        if (!cues.length) continue;
-        const sync = await align(cues, candidate, context);
-        const timed = transformCues(cues, sync);
-        if (!timed.length) continue;
-        const text = cuesToVtt(timed);
-        if (Buffer.byteLength(text) > MAX_VTT_BYTES) continue;
-        const label = `${languageName(language)}${candidate.hearingImpaired ? ' (SDH)' : ''} · OpenSubtitles`;
-        return {
-          text,
-          label,
-          language,
-          release: candidate.release || candidate.name || '',
-          offset: sync.offset,
-          scale: sync.scale,
-          score: sync.dice,
-          synced: Boolean(sync.confident),
-          syncSource: sync.source,
-        };
-      }
+  async function tryCandidates(provider, candidates, ranking, context, language) {
+    for (const candidate of chooseCandidate(candidates, ranking)) {
+      if (context.signal?.aborted) return null;
+      const raw = await download(provider, candidate, context.signal).catch(() => '');
+      if (!raw) continue;
+      if (context.signal?.aborted) return null;
+      const cues = parseSubtitleCues(raw);
+      if (!cues.length) continue;
+      const sync = await align(cues, candidate, context);
+      if (context.signal?.aborted) return null;
+      const timed = transformCues(cues, sync);
+      if (!timed.length) continue;
+      const text = cuesToVtt(timed);
+      if (Buffer.byteLength(text) > MAX_VTT_BYTES) continue;
+      const label = `${languageName(language)}${candidate.hearingImpaired ? ' (SDH)' : ''} · OpenSubtitles`;
+      return {
+        text,
+        label,
+        language,
+        release: candidate.release || candidate.name || '',
+        offset: sync.offset,
+        scale: sync.scale,
+        score: sync.dice,
+        synced: Boolean(sync.confident),
+        syncSource: sync.source,
+      };
     }
     return null;
   }
 
-  async function find({ title, episode = null, language = DEFAULT_LANGUAGE, fps = 0, duration = 0, references = [] } = {}) {
+  async function resolve(target, language, context, key) {
+    if (context.signal?.aborted) return null;
+    let searchFailed = false;
+    const ranking = { language, episode: target.episode, year: target.title?.year, fps: context.fps };
+    for (const provider of ['modern', 'legacy']) {
+      if (provider === 'modern' && !apiKey) continue;
+      if (context.signal?.aborted) return null;
+      const cacheKey = `${provider}:${key}`;
+      const stamp = now();
+      let found = cached(searches, cacheKey, stamp);
+      if (!found) {
+        found = await (provider === 'modern'
+          ? modernSearch(target, language, context.signal)
+          : legacySearch(target, language, context.signal))
+          .catch(() => null);
+        if (found) remember(searches, cacheKey, found, stamp, SEARCH_TTL);
+        else searchFailed = true;
+      }
+      let page = 1;
+      while (true) {
+        const result = await tryCandidates(provider, found?.candidates || [], ranking, context, language);
+        if (result) return result;
+        if (context.signal?.aborted) return null;
+        if (provider !== 'modern' || !found?.nextPage || found.nextPage <= page) break;
+        page = found.nextPage;
+        found = await modernSearch(target, language, context.signal, page).catch(() => null);
+        if (!found) {
+          searchFailed = true;
+          break;
+        }
+      }
+    }
+    return searchFailed ? { failed: true } : null;
+  }
+
+  async function find({
+    title, episode = null, language = DEFAULT_LANGUAGE, fps = 0, duration = 0, references = [], signal,
+  } = {}) {
+    if (signal?.aborted) return null;
     const lang = normalizeLanguage(language) || DEFAULT_LANGUAGE;
     const target = { title: title || {}, episode };
     const key = `${searchKey(target)}|${lang}`;
@@ -846,16 +1009,22 @@ function createSubtitleService({
       fps: Number(fps) >= 10 && Number(fps) <= 120 ? Number(fps) : 0,
       duration: Number(duration) > 0 ? Number(duration) : 0,
       references: (Array.isArray(references) ? references : []).slice(0, 4).filter(text => typeof text === 'string' && Buffer.byteLength(text) <= MAX_VTT_BYTES),
+      signal,
     };
     // Alignment depends on the stream's reference track, so only requests with
     // the same title, language, frame rate, duration and reference text share a result.
     const digest = createHash('sha256');
     for (const text of context.references) digest.update(`${Buffer.byteLength(text)}:`).update(text);
     const activeKey = JSON.stringify([key, context.fps, context.duration, digest.digest('hex')]);
-    const active = inflight.get(activeKey);
-    if (active) return active;
-    const task = resolve(target, lang, context, key).catch(() => null).finally(() => inflight.delete(activeKey));
-    inflight.set(activeKey, task);
+    if (!signal) {
+      const active = inflight.get(activeKey);
+      if (active) return active;
+    }
+    let task;
+    task = resolve(target, lang, context, key).catch(() => null).finally(() => {
+      if (inflight.get(activeKey) === task) inflight.delete(activeKey);
+    });
+    if (!signal) inflight.set(activeKey, task);
     return task;
   }
 
@@ -882,4 +1051,6 @@ module.exports = {
   modernSearchUrl,
   legacySearchUrl,
   cleanImdb,
+  searchKey,
+  approvedSubtitleUrl,
 };

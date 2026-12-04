@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 import {
   parseSubtitleCues, cuesToVtt, transformCues, estimateSync, sampleCues, autoScaleForFps,
   fpsScaleForCues, chooseCandidate, modernSearchUrl, legacySearchUrl, legacyCandidate, createSubtitleService,
-  decodeSubtitleBytes,
+  decodeSubtitleBytes, normalizeLanguage, searchKey, approvedSubtitleUrl,
 } from '../src/subtitles.cjs';
 import { MAX_SYNC_CUES } from '../src/subtitle-limits.cjs';
 
@@ -62,6 +62,24 @@ Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,Another, with comma`);
   assert.equal(ass.length, 2);
   assert.equal(ass[0].text, 'Ass line\nsecond row');
   assert.equal(ass[1].text, 'Another, with comma');
+});
+
+test('SRT parsing accepts whitespace-only separators and reordered ASS fields', () => {
+  const srtCues = parseSubtitleCues('1\n00:00:01,000 --> 00:00:02,000\nOne\n \t\n2\n00:00:03,000 --> 00:00:04,000\nTwo');
+  assert.equal(srtCues.length, 2);
+  assert.equal(srtCues[1].text, 'Two');
+
+  const many = `1\n00:00:01,000 --> 00:00:02,000\nOne${'\n \n'.repeat(10_000)}`;
+  assert.equal(parseSubtitleCues(many).length, 1);
+
+  const ass = parseSubtitleCues(`[Events]
+Format: Start, End, Text, Layer, Style, Name, MarginL, MarginR, MarginV, Effect
+Dialogue: 0:00:05.00,0:00:07.00,Reordered text,0,Default,,0,0,0,
+`);
+  assert.equal(ass.length, 1);
+  assert.equal(ass[0].start, 5);
+  assert.equal(ass[0].end, 7);
+  assert.equal(ass[0].text, 'Reordered text');
 });
 
 test('converted WebVTT is regenerated, timing transformed and unsafe tags removed', () => {
@@ -153,22 +171,24 @@ test('dense tracks with different cue counts retain coverage at the correct offs
   assert.ok(Math.abs(estimate.offset + 7.5) <= 0.05, `offset ${estimate.offset}`);
 });
 
-test('sync worker bounds dense reference work', { timeout: 20_000 }, async () => {
+test('sync worker bounds dense reference work and exits', { timeout: 20_000 }, async () => {
   const dense = Array.from({ length: 20_000 }, (_, index) => ({
     start: index * 10, end: index * 10 + 2, text: `Line ${index}`,
   }));
   const reference = dense.map(cue => ({ ...cue, start: cue.start + 7.5, end: cue.end + 7.5 }));
+  const worker = new Worker(new URL('../src/subtitle-sync-worker.cjs', import.meta.url), {
+    workerData: {
+      cues: dense,
+      references: [vtt(reference)],
+      options: {},
+    },
+  });
+  const exited = new Promise(resolve => worker.once('exit', resolve));
   const result = await new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('../src/subtitle-sync-worker.cjs', import.meta.url), {
-      workerData: {
-        cues: dense,
-        references: [vtt(reference)],
-        options: {},
-      },
-    });
     worker.once('message', resolve);
     worker.once('error', reject);
   });
+  assert.equal(await exited, 0);
   assert.ok(result);
   assert.equal(result.confident, true);
   assert.ok(Math.abs(result.offset - 7.5) <= 0.25, `offset ${result.offset}`);
@@ -203,6 +223,9 @@ test('candidate ranking prefers English, non-SDH, popular and matching episodes'
   assert.equal(ranked[0].id, 'good');
   assert.ok(ranked.findIndex(item => item.id === 'hi') > 0);
   assert.ok(!ranked.some(item => item.id === 'fr'));
+  assert.deepEqual(chooseCandidate([{ ...base, id: 'fr-only', language: 'fr', downloads: 99_999 }], {
+    language: 'en', episode: { season: 1, episode: 2 }, year: 2010, fps: 24,
+  }), []);
 });
 
 test('search URLs use IMDb and episode filters for both APIs', () => {
@@ -216,6 +239,7 @@ test('search URLs use IMDb and episode filters for both APIs', () => {
   assert.equal(modern.searchParams.get('season_number'), '1');
   assert.equal(modern.searchParams.get('episode_number'), '2');
   assert.equal(modern.searchParams.get('languages'), 'en');
+  assert.equal(new URL(modernSearchUrl({ ...target, language: 'en', page: 2 })).searchParams.get('page'), '2');
   assert.equal(legacySearchUrl({ ...target, language: 'en' }),
     'https://rest.opensubtitles.org/search/imdbid-0903747/season-1/episode-2/sublanguageid-eng');
 
@@ -226,6 +250,107 @@ test('search URLs use IMDb and episode filters for both APIs', () => {
   assert.equal(movie.searchParams.get('year'), '2010');
   assert.equal(legacySearchUrl({ title: { imdbId: 'tt1375666', title: 'Inception' }, language: 'en' }),
     'https://rest.opensubtitles.org/search/imdbid-1375666/sublanguageid-eng');
+});
+
+test('language codes map service codes and preserve unknown selections', () => {
+  assert.equal(normalizeLanguage('slo'), 'sk');
+  assert.equal(normalizeLanguage('sk'), 'sk');
+  assert.equal(normalizeLanguage('xx'), 'xx');
+  assert.equal(normalizeLanguage('Spanish'), 'es');
+  assert.equal(legacySearchUrl({ title: { imdbId: 'tt1375666' }, language: 'sk' }),
+    'https://rest.opensubtitles.org/search/imdbid-1375666/sublanguageid-slo');
+  assert.equal(legacySearchUrl({ title: { imdbId: 'tt1375666' }, language: 'xx' }),
+    'https://rest.opensubtitles.org/search/imdbid-1375666/sublanguageid-xx');
+});
+
+test('search keys separate IMDb and TMDb namespaces', () => {
+  const imdb = searchKey({ title: { imdbId: 'tt1234567', year: '2010' }, episode: { season: 1, episode: 1 } });
+  const tmdb = searchKey({ title: { tmdbId: 1234567, year: '2010' }, episode: { season: 1, episode: 1 } });
+  assert.notEqual(imdb, tmdb);
+  assert.match(imdb, /^imdb:1234567\|/);
+  assert.match(tmdb, /^tmdb:1234567\|/);
+});
+
+test('only OpenSubtitles download hosts are accepted', () => {
+  assert.equal(approvedSubtitleUrl('https://dl.opensubtitles.org/file.gz'), 'https://dl.opensubtitles.org/file.gz');
+  assert.equal(approvedSubtitleUrl('https://dl.opensubtitles.com/file.srt'), 'https://dl.opensubtitles.com/file.srt');
+  assert.equal(approvedSubtitleUrl('https://sub.opensubtitles.com/file.srt'), 'https://sub.opensubtitles.com/file.srt');
+  assert.equal(approvedSubtitleUrl('https://evil.example/file.srt'), '');
+  assert.equal(approvedSubtitleUrl('http://dl.opensubtitles.org/file.gz'), '');
+});
+
+test('an aborted lookup stops before downloading', async () => {
+  const controller = new AbortController();
+  let downloads = 0;
+  const service = createSubtitleService({
+    apiKey: 'test-key',
+    request: async url => {
+      if (url.includes('/subtitles?')) {
+        controller.abort();
+        return {
+          ok: true,
+          status: 200,
+          text: JSON.stringify({ data: [{ attributes: { language: 'en', files: [{ file_id: 7 }] } }] }),
+        };
+      }
+      downloads += 1;
+      throw new Error('should not download');
+    },
+  });
+  const result = await service.find({ title: { title: 'Test' }, signal: controller.signal });
+  assert.equal(result, null);
+  assert.equal(downloads, 0);
+});
+
+test('modern search falls back to a later result page', async () => {
+  const requests = [];
+  const request = async (url, options = {}) => {
+    const parsed = new URL(url);
+    requests.push(parsed);
+    if (parsed.pathname === '/api/v1/subtitles') {
+      const page = Number(parsed.searchParams.get('page'));
+      return {
+        ok: true,
+        status: 200,
+        text: JSON.stringify({
+          page,
+          total_pages: 2,
+          data: [{
+            attributes: {
+              language: 'en', download_count: 10,
+              files: [{ file_id: page, file_name: 'movie.srt', file_format: 'srt' }],
+            },
+          }],
+        }),
+      };
+    }
+    if (url.endsWith('/login')) {
+      return { ok: true, text: JSON.stringify({ token: 'token', base_url: 'api.opensubtitles.com' }) };
+    }
+    if (options.method === 'POST' && url.endsWith('/download')) {
+      const fileId = JSON.parse(options.body).file_id;
+      return { ok: true, status: 200, text: JSON.stringify({ link: `https://dl.opensubtitles.com/${fileId}.srt` }) };
+    }
+    if (url === 'https://dl.opensubtitles.com/1.srt') {
+      return { ok: true, status: 200, bytes: Buffer.from('not subtitles') };
+    }
+    if (url === 'https://dl.opensubtitles.com/2.srt') {
+      return { ok: true, status: 200, bytes: Buffer.from(srt([{ start: 1, end: 3, text: 'Second page' }])) };
+    }
+    throw new Error(`unexpected request ${url}`);
+  };
+  const service = createSubtitleService({ apiKey: 'key', username: 'user', password: 'pass', request });
+  const result = await service.find({ title: { title: 'Test' } });
+  assert.match(result?.text, /Second page/);
+  assert.ok(requests.some(url => url.pathname === '/api/v1/subtitles' && url.searchParams.get('page') === '2'));
+});
+
+test('provider failures surface as failed lookups', async () => {
+  const service = createSubtitleService({
+    request: async () => { throw new Error('network unavailable'); },
+  });
+  const result = await service.find({ title: { title: 'Test' } });
+  assert.deepEqual(result, { failed: true });
 });
 
 test('legacy result normalization maps OpenSubtitles fields', () => {
@@ -276,9 +401,9 @@ test('service downloads, aligns and labels an OpenSubtitles track', async () => 
       assert.equal(new URL(url).origin, 'https://vip-api.opensubtitles.com');
       assert.equal(options.headers['api-key'], 'test-key');
       assert.equal(options.headers.authorization, 'Bearer test-token');
-      return { ok: true, status: 200, text: JSON.stringify({ link: 'https://dl.example/subtitle.srt', remaining: 4 }) };
+      return { ok: true, status: 200, text: JSON.stringify({ link: 'https://dl.opensubtitles.com/subtitle.srt', remaining: 4 }) };
     }
-    if (url === 'https://dl.example/subtitle.srt') {
+    if (url === 'https://dl.opensubtitles.com/subtitle.srt') {
       return { ok: true, status: 200, bytes: new TextEncoder().encode(srt(candidate)) };
     }
     throw new Error(`unexpected request ${url}`);
@@ -333,9 +458,9 @@ test('service falls back to frame-rate correction when no reference exists', asy
       assert.equal(new URL(url).origin, 'https://vip-api.opensubtitles.com');
       assert.equal(options.headers['api-key'], 'test-key');
       assert.equal(options.headers.authorization, 'Bearer test-token');
-      return { ok: true, status: 200, text: JSON.stringify({ link: 'https://dl.example/fps.srt' }) };
+      return { ok: true, status: 200, text: JSON.stringify({ link: 'https://dl.opensubtitles.com/fps.srt' }) };
     }
-    if (url === 'https://dl.example/fps.srt') {
+    if (url === 'https://dl.opensubtitles.com/fps.srt') {
       return { ok: true, status: 200, bytes: new TextEncoder().encode(srt(candidate)) };
     }
     throw new Error(`unexpected request ${url}`);
@@ -398,7 +523,7 @@ test('overlapping speech is counted once while each reference cue can match', ()
 
 const legacyId = id => ({
   IDSubtitleFile: String(id), SubLanguageID: 'eng', SubFormat: 'srt',
-  SubDownloadLink: `https://dl.example/${id}.srt`,
+  SubDownloadLink: `https://dl.opensubtitles.com/${id}.srt`,
 });
 const json = value => ({ ok: true, text: JSON.stringify(value) });
 const subtitleBytes = cues => ({ ok: true, bytes: Buffer.from(srt(cues)) });

@@ -81,12 +81,17 @@ async function launch() {
 
   // Read a subtitle the relay already serves for the chosen stream. These URLs
   // are local and signed by the resolver, so only that prefix is accepted.
-  async function readRelaySubtitle(url) {
+  async function readRelaySubtitle(url, signal) {
     if (typeof url !== 'string' || !url.startsWith(`${resolver.base}/`)) return '';
+    if (signal?.aborted) return '';
     try {
       const parsed = new URL(url);
       if (!parsed.pathname.startsWith('/sub-vtt/') && !parsed.pathname.startsWith('/hls-relay/')) return '';
-      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      const timeout = AbortSignal.timeout(5000);
+      const combined = signal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, timeout])
+        : (signal || timeout);
+      const response = await fetch(url, { signal: combined });
       return await readVttBody(response);
     } catch {
       return '';
@@ -110,6 +115,7 @@ async function launch() {
   let requestSequence = 0;
   let findController = null;
   let selectionController = null;
+  let subtitleController = null;
   const maintenance = new AbortController();
   let maintenanceTask;
   let fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
@@ -538,6 +544,8 @@ async function launch() {
     const sequence = requestSequence;
     findController?.abort();
     selectionController?.abort();
+    subtitleController?.abort();
+    subtitleController = null;
     const controller = new AbortController();
     findController = controller;
     closeSiteView();
@@ -591,6 +599,10 @@ async function launch() {
     if (viewing?.id !== id || !Number.isInteger(index) || !viewing.sources[index]) return null;
     selectionController?.abort();
     viewing.selectionGeneration = (viewing.selectionGeneration || 0) + 1;
+    subtitleController?.abort();
+    const subtitleRequest = new AbortController();
+    subtitleController = subtitleRequest;
+    viewing.subtitleController = subtitleRequest;
     const chosen = viewing.sources[index];
     viewing.referenceSubtitles = [];
     if (chosen.type === 'hls' || chosen.type === 'file') {
@@ -615,9 +627,11 @@ async function launch() {
     const fps = Number(options.fps);
     const language = typeof options.language === 'string' && /^[a-z]{2,3}$/i.test(options.language)
       ? options.language.toLowerCase() : 'en';
+    const signal = viewing.subtitleController?.signal;
+    if (signal?.aborted) return { tracks: [] };
     const references = (await Promise.all((viewing.referenceSubtitles || [])
       .slice(0, 3)
-      .map(url => readRelaySubtitle(url))))
+      .map(url => readRelaySubtitle(url, signal))))
       .filter(Boolean);
     if (!current()) return { tracks: [] };
     if (typeof options.reference === 'string' && Buffer.byteLength(options.reference) <= MAX_VTT_BYTES &&
@@ -633,11 +647,14 @@ async function launch() {
         fps: Number.isFinite(fps) && fps >= 10 && fps <= 120 ? fps : 0,
         duration: Number.isFinite(duration) && duration > 0 ? Math.min(duration, 6 * 3600) : 0,
         references,
+        signal,
       });
-    } catch {
-      return { tracks: [] };
+    } catch (error) {
+      console.warn('OpenSubtitles lookup failed:', error?.message || error);
+      return { tracks: [], failed: true };
     }
     if (!found || !current()) return { tracks: [] };
+    if (found.failed) return { tracks: [], failed: true };
     let url;
     try {
       url = resolver.storeSubtitle(found.text);
@@ -673,6 +690,8 @@ async function launch() {
     findController = null;
     selectionController?.abort();
     selectionController = null;
+    subtitleController?.abort();
+    subtitleController = null;
     if (fullscreen.active && fullscreen.target === 'app') {
       setFullscreenState('app', false, fullscreen.mode || 'app');
     }
@@ -814,6 +833,7 @@ async function launch() {
     clearTimeout(saveBoundsTimer);
     findController?.abort();
     selectionController?.abort();
+    subtitleController?.abort();
     closeSiteView();
     win = null;
   });
@@ -825,6 +845,7 @@ async function launch() {
     clearTimeout(saveBoundsTimer);
     clearInterval(sourceTimer);
     selectionController?.abort();
+    subtitleController?.abort();
     closeSiteView();
     resolver.close();
   });
