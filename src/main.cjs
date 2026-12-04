@@ -554,12 +554,20 @@ async function launch() {
     const query = typeof opts.filter === 'string' ? opts.filter : (typeof opts.query === 'string' ? opts.query : '');
     const type = opts.type || 'movie';
     const source = typeof opts.source === 'string' ? opts.source : 'all';
+    const genre = typeof opts.genre === 'string' ? opts.genre.slice(0, 32) : '';
     const offset = Number.isInteger(opts.offset) && opts.offset >= 0 ? opts.offset : 0;
     const page = Number.isInteger(opts.page) && opts.page >= 1 ? opts.page : 1;
     if (!['popular', 'new'].includes(section) || query.length > 120 || !['movie', 'series'].includes(type)) {
       throw new Error('Invalid catalog query');
     }
-    return catalog.browseCatalog({ section, query: query.trim(), offset, page, type, source });
+    return catalog.browseCatalog({ section, query: query.trim(), offset, page, type, source, genre });
+  });
+  handle('search:local', (opts = {}) => {
+    const query = typeof opts.query === 'string' ? opts.query.trim().slice(0, 120) : '';
+    const type = ['movie', 'series'].includes(opts.type) ? opts.type : '';
+    const genre = typeof opts.genre === 'string' ? opts.genre.slice(0, 32) : '';
+    const limit = Number.isInteger(opts.limit) ? Math.min(Math.max(opts.limit, 1), 24) : 8;
+    return query ? catalog.searchLocal(query, { type, genre, limit }) : [];
   });
   handle('providers:list', () => catalog.providers());
   handle('movie:details', id => {

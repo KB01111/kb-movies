@@ -1,4 +1,4 @@
-import { BROWSER_UA, fetchJson, fetchText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, fetchJson, fetchText, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://play4u.org';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -18,6 +18,10 @@ export function unsealPlay4u(raw, sealKey = 'pa4u-stream-seal-v1') {
   } catch {
     return '';
   }
+}
+
+function origin(raw) {
+  return firstText(raw?.country, raw?.country_name, raw?.origin_country);
 }
 
 function toCatalogItem(raw, fallbackType = 'movie') {
@@ -40,6 +44,9 @@ function toCatalogItem(raw, fallbackType = 'movie') {
     overview: typeof raw.overview === 'string' ? raw.overview : '',
     rating: Number(raw.rating || raw.imdb_rating) || null,
     genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 6) : [],
+    country: origin(raw),
+    language: firstText(raw.original_language, raw.language),
+    popularity: Number(raw.popularity) || 0,
     imdbId: imdb && /^tt\d{7,12}$/.test(imdb) ? imdb : null,
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
     pageUrl: `${ORIGIN}/${type === 'series' ? 'series' : 'watch'}/${encodeURIComponent(imdb || externalId)}`,

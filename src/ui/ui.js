@@ -21,13 +21,21 @@ const siteStage = $('site-stage');
 const METAHUB = 'https://images.metahub.space';
 const IMDB = /^tt\d{7,12}$/;
 const DIRECT_IMG_HOSTS = new Set(['images.metahub.space', 'live.metahub.space', 'episodes.metahub.space', 'image.tmdb.org']);
+// The categories the catalog filters on, kept in the order the chips are shown.
+const GENRES = ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama',
+  'Family', 'Fantasy', 'Horror', 'Mystery', 'Romance', 'Sci-Fi', 'Thriller'];
 
 let page = 'popular';
 let viewRevision = 0;
 let query = '';
 let activeSource = 'all';
+let activeGenre = '';
 let availableProviders = [];
 let searchDelay;
+let suggestDelay;
+let suggestRevision = 0;
+let suggestionNodes = [];
+let suggestionIndex = -1;
 let sourceQuery = '';
 let sourceFilterChip = 'all';
 let watchlistFilter = 'all';
@@ -183,6 +191,24 @@ function providerBar(onSelect) {
       if (activeSource === opt.id) return;
       activeSource = opt.id;
       onSelect(opt.id);
+    });
+    bar.append(pill);
+  }
+  return bar;
+}
+
+function categoryBar(onSelect) {
+  const bar = element('div', '', 'category-bar');
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', 'Category');
+  for (const id of ['', ...GENRES]) {
+    const label = id || 'All categories';
+    const pill = element('button', label, 'provider-pill');
+    pill.setAttribute('aria-pressed', String(activeGenre === id));
+    pill.addEventListener('click', () => {
+      if (activeGenre === id) return;
+      activeGenre = id;
+      onSelect(id);
     });
     bar.append(pill);
   }
@@ -514,13 +540,20 @@ function providerStatusBanner(providerStatus, source) {
 }
 
 function titleGrid(section, filter, type, result, revision, source = activeSource) {
+  const genre = activeGenre;
   const block = element('section');
   const statusBanner = providerStatusBanner(result.providerStatus, source);
   if (statusBanner) block.append(statusBanner);
   if (result.stale) block.append(element('p', 'Showing cached titles.', 'notice'));
   if (!result.items.length) {
-    block.append(filter ? element('p', 'No matches.', 'notice')
-      : empty('film', 'Nothing here yet', 'No titles are available in this section.'));
+    if (filter) {
+      block.append(element('p', `No ${genre ? `${genre} ` : ''}matches.`, 'notice'));
+    } else if (genre) {
+      block.append(empty('film', `Nothing in ${genre} yet`, 'Try another category, or search for a title by name.'),
+        button('All categories', () => { activeGenre = ''; void showPage(page, query); }, 'control load-more'));
+    } else {
+      block.append(empty('film', 'Nothing here yet', 'No titles are available in this section.'));
+    }
     return block;
   }
   const grid = element('div', '', 'movies-grid');
@@ -540,7 +573,7 @@ function titleGrid(section, filter, type, result, revision, source = activeSourc
     more.disabled = true;
     more.textContent = 'Loading…';
     try {
-      const nextRes = await api.browseCatalog({ section, filter, offset, page: nextPage, type, source });
+      const nextRes = await api.browseCatalog({ section, filter, offset, page: nextPage, type, source: activeSource, genre });
       if (revision !== viewRevision) return;
       offset = nextRes.nextOffset ?? (offset + nextRes.items.length);
       nextPage = nextRes.nextPage ?? (nextPage + 1);
@@ -639,20 +672,26 @@ async function showPage(next = page, filter = '', force = false) {
     if (filter) {
       const [results, latestLibrary] = await Promise.all([
         Promise.allSettled(['movie', 'series'].map(type =>
-          api.browseCatalog({ section: 'popular', filter, offset: 0, page: 1, type, source: activeSource })
+          api.browseCatalog({ section: 'popular', filter, offset: 0, page: 1, type, source: activeSource, genre: activeGenre })
         )),
         api.library(),
       ]);
       if (revision !== viewRevision) return;
       library = latestLibrary;
+      const categorySuffix = activeGenre ? ` in ${activeGenre}` : '';
+      const total = results.reduce((sum, result) => sum + (result.status === 'fulfilled' ? result.value.items.length : 0), 0);
       content.replaceChildren(
-        heading(`Results for “${filter}”`, null, 'h1'),
+        heading(`Results for “${filter}”${categorySuffix}`,
+          element('p', total ? `${total} ${total === 1 ? 'title' : 'titles'}` : 'No matches'), 'h1'),
         providerBar(() => void showPage('popular', filter)),
+        categoryBar(() => void showPage('popular', filter)),
       );
       results.forEach((result, index) => {
         const type = index ? 'series' : 'movie';
-        content.append(heading(index ? 'Series' : 'Movies'),
-          result.status === 'fulfilled' ? titleGrid('popular', filter, type, result.value, revision, activeSource)
+        const items = result.status === 'fulfilled' ? result.value.items : [];
+        const count = items.length ? element('p', `${items.length} ${items.length === 1 ? 'title' : 'titles'}`) : null;
+        content.append(heading(index ? 'Series' : 'Movies', count),
+          result.status === 'fulfilled' ? titleGrid('popular', filter, type, result.value, revision)
             : button('Retry', () => showPage('popular', filter)));
       });
       return;
@@ -661,7 +700,7 @@ async function showPage(next = page, filter = '', force = false) {
     const type = next.startsWith('series') ? 'series' : 'movie';
     const section = next === 'new' || next === 'series-new' ? 'new' : 'popular';
     const [result, latestLibrary] = await Promise.all([
-      api.browseCatalog({ section, filter: '', offset: 0, page: 1, type, source: activeSource }),
+      api.browseCatalog({ section, filter: '', offset: 0, page: 1, type, source: activeSource, genre: activeGenre }),
       api.library(),
     ]);
     if (revision !== viewRevision) return;
@@ -697,11 +736,13 @@ async function showPage(next = page, filter = '', force = false) {
       : null;
     const activeProviderObj = availableProviders.find(p => p.id === activeSource);
     const sourceSuffix = activeProviderObj ? ` · ${activeProviderObj.name}` : activeSource === 'cinemeta' ? ' · Cinemeta' : '';
-    const title = (section === 'new' ? (type === 'series' ? 'New series' : 'New movies') : type === 'series' ? 'Popular series' : 'Popular movies') + sourceSuffix;
+    const title = (section === 'new' ? (type === 'series' ? 'New series' : 'New movies') : type === 'series' ? 'Popular series' : 'Popular movies')
+      + sourceSuffix + (activeGenre ? ` · ${activeGenre}` : '');
     content.append(
       heading(title, switchSeries, 'h1'),
       providerBar(() => void showPage(next)),
-      titleGrid(section, '', type, result, revision, activeSource),
+      categoryBar(() => void showPage(next)),
+      titleGrid(section, '', type, result, revision),
     );
   } catch {
     if (revision !== viewRevision) return;
@@ -1171,15 +1212,84 @@ function finishPlayback() {
   if ((page === 'popular' || page === 'series') && !query && state?.started) void showPage(page);
 }
 
+// Instant matches answered by this device's own index, before any network search.
+function hideSuggestions() {
+  suggestRevision += 1;
+  const panel = $('suggestions');
+  panel.hidden = true;
+  panel.replaceChildren();
+  suggestionNodes = [];
+  suggestionIndex = -1;
+}
+
+function paintSuggestion() {
+  suggestionNodes.forEach((node, index) => {
+    if (index === suggestionIndex) node.setAttribute('aria-selected', 'true');
+    else node.removeAttribute('aria-selected');
+  });
+}
+
+function renderSuggestions(items) {
+  const panel = $('suggestions');
+  panel.replaceChildren();
+  suggestionNodes = [];
+  suggestionIndex = -1;
+  if (!items.length) {
+    panel.hidden = true;
+    return;
+  }
+  panel.append(element('p', 'In your library', 'suggestion-head'));
+  for (const item of items) {
+    const row = element('button', '', 'suggestion');
+    row.type = 'button';
+    row.setAttribute('role', 'option');
+    row.title = item.title;
+    const art = element('img', '', 'suggestion-art');
+    art.alt = '';
+    artwork(art, posterUrls(item));
+    const copy = element('span', '', 'suggestion-copy');
+    copy.append(element('strong', item.title), element('span', movieMeta(item)));
+    row.append(art, copy);
+    row.addEventListener('mousedown', event => event.preventDefault());
+    row.addEventListener('click', () => {
+      hideSuggestions();
+      search.value = '';
+      showDetails(item);
+    });
+    panel.append(row);
+    suggestionNodes.push(row);
+  }
+  panel.hidden = false;
+}
+
+async function loadSuggestions() {
+  const value = search.value.trim();
+  const revision = ++suggestRevision;
+  if (value.length < 2 || typeof api.searchLocal !== 'function') {
+    hideSuggestions();
+    return;
+  }
+  const items = await api.searchLocal({ query: value, limit: 8 }).catch(() => []);
+  if (revision !== suggestRevision || search.value.trim() !== value) return;
+  renderSuggestions(items);
+}
+
+function openSuggestion(index) {
+  const node = suggestionNodes[index];
+  if (node) node.click();
+}
+
 document.querySelector('.brand').addEventListener('click', event => {
   event.preventDefault();
   search.value = '';
   clearTimeout(searchDelay);
+  hideSuggestions();
   void showPage('popular');
 });
 document.querySelectorAll('[data-page]').forEach(node => node.addEventListener('click', () => {
   clearTimeout(searchDelay);
   search.value = '';
+  hideSuggestions();
   void showPage(node.dataset.page);
 }));
 function searchMovies() {
@@ -1189,18 +1299,52 @@ function searchMovies() {
 $('search-form').addEventListener('submit', event => {
   event.preventDefault();
   clearTimeout(searchDelay);
+  clearTimeout(suggestDelay);
+  hideSuggestions();
   searchMovies();
 });
 search.addEventListener('input', () => {
   clearTimeout(searchDelay);
-  searchDelay = setTimeout(searchMovies, 320);
+  searchDelay = setTimeout(searchMovies, 340);
+  clearTimeout(suggestDelay);
+  suggestDelay = setTimeout(() => void loadSuggestions(), 150);
 });
 search.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && search.value) {
-    search.value = '';
-    clearTimeout(searchDelay);
-    searchMovies();
+  if (event.key === 'Escape') {
+    if (suggestionNodes.length) {
+      hideSuggestions();
+      return;
+    }
+    if (search.value) {
+      search.value = '';
+      clearTimeout(searchDelay);
+      searchMovies();
+    }
+    return;
   }
+  if (!suggestionNodes.length) return;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    // The first press selects an end of the list; later presses wrap around.
+    suggestionIndex = suggestionIndex < 0
+      ? (step > 0 ? 0 : suggestionNodes.length - 1)
+      : (suggestionIndex + step + suggestionNodes.length) % suggestionNodes.length;
+    paintSuggestion();
+    suggestionNodes[suggestionIndex].scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (event.key === 'Enter' && suggestionIndex >= 0) {
+    event.preventDefault();
+    clearTimeout(searchDelay);
+    openSuggestion(suggestionIndex);
+  }
+});
+search.addEventListener('blur', () => { setTimeout(hideSuggestions, 120); });
+search.addEventListener('focus', () => { if (search.value.trim().length >= 2) void loadSuggestions(); });
+document.addEventListener('pointerdown', event => {
+  if ($('suggestions').contains(event.target) || $('search-form').contains(event.target)) return;
+  hideSuggestions();
 });
 window.addEventListener('keydown', event => {
   const tag = event.target?.tagName;

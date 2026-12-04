@@ -82,12 +82,21 @@ export const bingebangAdapter = {
     if (!q) return this.browse({ type, page, signal });
     const safePage = Math.max(1, Number(page) || 1);
     const apiType = type === 'series' ? 'tv' : 'movie';
-    const res = await fetchText(`${ORIGIN}/explore?type=${apiType}&q=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
+    let res = await fetchText(`${ORIGIN}/explore?type=${apiType}&q=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
-    if (!res.ok) return { items: [], hasMore: false, nextPage: null };
+    let cards = res.ok ? parseCards(res.text, type) : [];
+    if (!cards.length) {
+      // The site moved its search box around before; the dedicated page is the fallback.
+      res = await fetchText(`${ORIGIN}/search?type=${apiType}&q=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
+      if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
+      if (res.ok) cards = parseCards(res.text, type);
+    }
     const needle = q.toLowerCase();
-    const parsed = parseCards(res.text, type);
-    const items = parsed.filter(item => item.title.toLowerCase().includes(needle));
+    const tokens = needle.split(/\s+/).filter(Boolean);
+    const items = cards.filter(item => {
+      const title = item.title.toLowerCase();
+      return title.includes(needle) || tokens.every(token => title.includes(token));
+    });
     return { items, hasMore: false, nextPage: null };
   },
 

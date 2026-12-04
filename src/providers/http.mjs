@@ -79,6 +79,20 @@ export function sanitizeExternalId(raw) {
   return String(raw ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 96);
 }
 
+// Provider payloads disagree on field names and often send an empty string for the
+// one they do have, so metadata falls through to the next spelling instead of
+// stopping at a blank value.
+export function firstText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (Array.isArray(value)) {
+      const joined = value.filter(part => typeof part === 'string' && part.trim()).join(', ');
+      if (joined) return joined;
+    }
+  }
+  return '';
+}
+
 export function qualityLabelFor(height) {
   const n = Number(height) || 0;
   if (n >= 2160) return '4K';

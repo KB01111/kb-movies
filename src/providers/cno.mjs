@@ -1,4 +1,4 @@
-import { BROWSER_UA, fetchJson, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, fetchJson, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://cno.to';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -10,11 +10,16 @@ function tmdbImage(path, size = 'w500') {
   return '';
 }
 
+function origin(raw) {
+  return firstText(raw?.country, raw?.origin_country);
+}
+
 function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
   const rawTitle = raw?.title || raw?.name;
   const rawIdVal = raw?.id ?? fallbackId;
   if (!raw || !rawTitle || rawIdVal == null) return null;
-  const isTv = raw.type === 'tv' || raw.type === 'series' || fallbackType === 'series';
+  const declared = raw.type || raw.media_type;
+  const isTv = declared === 'tv' || declared === 'series' || fallbackType === 'series';
   const type = isTv ? 'series' : 'movie';
   const rawId = String(rawIdVal);
   const externalId = sanitizeExternalId(rawId);
@@ -32,6 +37,9 @@ function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
     overview: typeof raw.overview === 'string' ? raw.overview : '',
     rating: Number(raw.rating) || null,
     genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 6) : [],
+    country: origin(raw),
+    language: firstText(raw.original_language, raw.language),
+    popularity: Number(raw.popularity) || 0,
     imdbId,
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
     pageUrl: `${ORIGIN}/${type === 'series' ? 'show' : 'movie'}/${encodeURIComponent(rawId)}`,
@@ -71,8 +79,13 @@ export const cnoAdapter = {
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
     if (!res.ok || !Array.isArray(res.data?.results)) return { items: [], hasMore: false, nextPage: null };
     const wantApiType = type === 'series' ? 'tv' : 'movie';
+    // Results without a type field are kept: the search endpoint omits it for some
+    // rows, and dropping them hid whole titles from search.
     const items = res.data.results
-      .filter(item => item?.type === wantApiType)
+      .filter(item => {
+        const declared = item?.type || item?.media_type;
+        return !declared || declared === wantApiType;
+      })
       .map(item => toCatalogItem(item, type))
       .filter(Boolean);
     const totalPages = Number(res.data.totalPages) || 1;

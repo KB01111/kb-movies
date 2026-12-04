@@ -9,6 +9,7 @@ function subscribe(channel, callback) {
 contextBridge.exposeInMainWorld('movies', {
   browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
   browseCatalog: opts => ipcRenderer.invoke('browse:catalog', opts),
+  searchLocal: opts => ipcRenderer.invoke('search:local', opts),
   providers: () => ipcRenderer.invoke('providers:list'),
   movieDetails: id => ipcRenderer.invoke('movie:details', id),
   seriesDetails: id => ipcRenderer.invoke('series:details', id),

@@ -1,0 +1,101 @@
+name: Release
+
+# Every push to master builds the Windows installer. When package.json carries a
+# version that has not been released yet, the same build is published to GitHub
+# Releases with the latest.yml the in-app updater verifies against.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# electron-builder creates the tag and the release, so the workflow token writes.
+permissions:
+  contents: write
+
+concurrency:
+  group: release-master
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      # Each action is pinned to the commit hash of the tag named in the comment, so a
+      # moved tag cannot change what this workflow runs.
+      - name: Check out master
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Electron and the NSIS toolchain are large; a cache keeps runs short.
+      - name: Cache the Electron and NSIS downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Run the test suite
+        run: npm test
+
+      - name: Read the package version
+        id: version
+        shell: bash
+        run: echo "value=$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
+
+      # Step outputs are passed in through the environment rather than written into
+      # the script text, so nothing from the repository is ever executed as code.
+      - name: Look for an existing release
+        id: released
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the installer
+        id: build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.value }}
+          RELEASED: ${{ steps.released.outputs.exists }}
+        run: |
+          npm run prepare:app
+          if [ "$RELEASED" = "true" ]; then
+            echo "::notice::v$VERSION is already published; building without publishing."
+            npx electron-builder --win nsis --x64 --publish never
+          else
+            npx electron-builder --win nsis --x64 --publish always
+          fi
+
+      # Also keeps the installer reachable from the run when publishing is skipped
+      # or the upload to GitHub Releases fails.
+      - name: Attach the installer to this run
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kb-movies-${{ steps.version.outputs.value }}
+          path: |
+            release/*.exe
+            release/*.exe.blockmap
+            release/latest.yml
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,6 +1,6 @@
 # KB Movies
 
-Windows desktop app for finding and streaming movies and series from a single library. The Windows x64 NSIS installer is built into `release/`.
+Windows desktop app for finding and streaming movies and series from a single library. The Windows x64 NSIS installer is built into `release/`, and published from `master` by CI.
 
 ## Run from source
 
@@ -11,7 +11,7 @@ npm ci
 npm start
 ```
 
-`npm run dist` builds the Windows x64 NSIS installer (`release/KB-Movies-<version>-x64.exe`). `npm test` checks directory parsing, source ranking, and local persistence. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` checks live movies, source fallback, and resume. `npm run smoke:series` checks series discovery, season selection, episode playback, seeking, resume, and playback of the next episode.
+`npm run dist` builds the Windows x64 NSIS installer (`release/KB-Movies-<version>-x64.exe`). Pushes to `master` build and publish it from CI; see [Releases](#releases). `npm test` checks directory parsing, source ranking, and local persistence. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` checks live movies, source fallback, and resume. `npm run smoke:series` checks series discovery, season selection, episode playback, seeking, resume, and playback of the next episode.
 
 If Electron reports that the workspace ACL prevents its sandbox from reading the development binary, grant read and execute access on that directory.
 
@@ -24,6 +24,9 @@ On Windows 11 the window uses a translucent Mica title bar and sidebar with nati
 ## Catalog and playback
 
 - Cinemeta supplies title metadata, artwork, and episode listings. SQLite keeps one title record per IMDb ID, caches discovery and search, and stores the watchlist and per-title or per-episode playback positions on this device.
+- Every discovered title is also mirrored into a local search index (normalised title, year, category, rating) that backs search suggestions, category browsing, and the rest of a result row. Search asks Cinemeta and each direct adapter at the same time, then fills any remaining slots from the index, so a provider outage leaves results intact and repeat finds never wait on the network.
+- Discover, Series, and New releases carry category chips (Action, Comedy, Horror, and the rest). They map onto Cinemeta genre catalogues and filter adapter and local results the same way, and the same chips narrow search results.
+- Suggestions exclude titles from the Indian film industries. Cinemeta's country metadata and the adapters' original-language metadata are checked when a title is stored and again when search, category browsing, or the grid reads it back.
 - Series has popular and new releases views. Search checks both catalogues. Use the season selector to play episodes, and use Next episode or turn on Autoplay next in the player. Continue watching suggests the latest in-progress episode or the next released episode after a completed one.
 - The app syncs FMHY’s official Streaming Sites document in the background on launch and rechecks it every six hours while running. Conditional requests skip unchanged downloads, and an outage leaves the last successful snapshot available. The Sources page has a manual refresh and groups the complete listings by category, including mirrors and distinct paths on the same domain.
 - Background compatibility checks reuse the pinned MIT-licensed FMHY WebStream engine. The app checks at most 16 on-demand hosts per batch, with four concurrent requests and cached results. Newly recognized hosts and mirrors are eligible for lookup while their entries remain in FMHY. The remaining listings can be opened in the default browser from Sources.
@@ -33,6 +36,18 @@ On Windows 11 the window uses a translucent Mica title bar and sidebar with nati
 - Embedded players run in a sandboxed Electron session with bundled Ghostery ad and tracker filters. Popups, downloads, and unrelated top-level navigation are blocked. Ads delivered within the same video stream can still play.
 
 Provider coverage and the resolution available for a title depend on current upstream availability. The catalog loads on demand and does not use a remote KB Movies service.
+
+## Updates
+
+The installed app updates itself from this repository's GitHub Releases. `electron-updater` checks about eight seconds after launch and every four hours after that, downloads a newer release in the background, and installs it on quit. The sidebar shows the running version with a **Check for updates** action, a banner reports download progress, and **Restart and update** installs a downloaded build immediately. A failed background check stays silent so an offline launch is not interrupted; a check you start yourself always reports its result.
+
+## Releases
+
+`.github/workflows/release.yml` builds the installer for every push to `master`: it installs dependencies, runs `npm test`, builds the NSIS package on `windows-latest`, and publishes it, with the `latest.yml` the updater verifies against, as a GitHub release tagged `v<version>` from `package.json`. Releases are published rather than left as drafts, so installed copies pick them up on their next check.
+
+A push whose version has already been released still builds, and keeps the installer as a workflow artifact on the run, but does not overwrite the existing release. So a change ships by bumping `version` and `package-lock.json` in the pull request that carries it: merging that request publishes the new version. `npm run release` does the same from a local Windows checkout with `GH_TOKEN` set, and **Release** can also be started by hand from the Actions tab.
+
+The updater reads the release feed anonymously, so the repository holding the releases has to be public: `electron-updater` cannot sign in to a private repository.
 
 ## Sources
 
