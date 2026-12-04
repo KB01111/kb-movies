@@ -43,9 +43,9 @@ The installed app updates itself from this repository's GitHub Releases. `electr
 
 ## Releases
 
-`.github/workflows/release.yml` builds the installer for every push to `master`: it installs dependencies, runs `npm test`, builds the NSIS package on `windows-latest`, and publishes it, with the `latest.yml` the updater verifies against, as a GitHub release tagged `v<version>` from `package.json`. Releases are published rather than left as drafts, so installed copies pick them up on their next check.
+`.github/workflows/release.yml` builds and publishes the installer for every push to `master`: it installs dependencies, runs `npm test`, moves to the next patch version when `package.json` points at an already-published release, tags that version at the pushed commit, and publishes the NSIS package with the `latest.yml` the updater verifies against. Releases are published rather than left as drafts, so installed copies pick them up on their next check.
 
-A push whose version has already been released still builds, and keeps the installer as a workflow artifact on the run, but does not overwrite the existing release. So a change ships by bumping `version` and `package-lock.json` in the pull request that carries it: merging that request publishes the new version. `npm run release` does the same from a local Windows checkout with `GH_TOKEN` set, and **Release** can also be started by hand from the Actions tab.
+A pull request can still bump `version` and `package-lock.json` to publish a deliberate minor or major release; the workflow uses that version as-is. Re-running the workflow for a commit that already has a release tag rebuilds without publishing a second release. `npm run release` publishes the version currently in `package.json` from a local Windows checkout with `GH_TOKEN` set, and **Release** can also be started by hand from the Actions tab.
 
 The updater reads the release feed anonymously, so the repository holding the releases has to be public: `electron-updater` cannot sign in to a private repository.
 
