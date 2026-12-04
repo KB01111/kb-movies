@@ -90,8 +90,7 @@ export function releaseRefreshDue(episodes, refreshed, now = Date.now()) {
   });
 }
 
-// The earliest upcoming moment an episode becomes playable. An open details
-// dialog uses this to refresh itself at the release boundary instead of polling.
+// The earliest upcoming moment an episode becomes playable.
 export function nextReleaseAt(episodes, now = Date.now()) {
   let next = null;
   for (const episode of Array.isArray(episodes) ? episodes : []) {

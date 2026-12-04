@@ -158,18 +158,23 @@ test('Tulsa King season 4 episode 8 is playable on release day while later episo
   const episode = releaseDay.episodes.find(item => item.key === 'tt16358384:4:8');
   assert.equal(episode.playable, true);
   assert.equal(episode.title, 'Storm Front (release day)');
-  assert.equal(releaseDay.nextRefreshAt, new Date(2026, 11, 11).getTime());
+  assert.equal(releaseDay.nextRefreshAt, airTime);
   assert.equal(episodeFetches, 2);
   assert.equal(releaseDay.episodes.find(item => item.key === 'tt16358384:4:9').playable, false);
 
   await catalog.seriesDetails('tt16358384');
   assert.equal(episodeFetches, 2);
+
+  now = airTime;
+  const aired = await catalog.seriesDetails('tt16358384');
+  assert.equal(aired.nextRefreshAt, new Date(2026, 11, 11).getTime());
+  assert.equal(episodeFetches, 3);
 });
 
-test('a failed release-day refresh backs off instead of retrying every request', async t => {
+test('a failed refresh serves expired series data with a retry deadline until backoff ends', async t => {
   const dayStart = new Date(2026, 11, 4).getTime();
   const airTime = new Date(2026, 11, 4, 11, 0, 0).getTime();
-  let now = dayStart - 3_600_000;
+  let now = dayStart - 7 * 3_600_000;
   t.mock.method(Date, 'now', () => now);
   let failing = false;
   let episodeFetches = 0;
@@ -190,15 +195,28 @@ test('a failed release-day refresh backs off instead of retrying every request',
   assert.equal(episodeFetches, 1);
 
   failing = true;
-  now = dayStart + 60_000;
-  await catalog.seriesDetails('tt16358384');
+  now = airTime;
+  const failed = await catalog.seriesDetails('tt16358384');
+  assert.equal(failed.stale, true);
+  assert.equal(failed.retryAt, now + 60_000);
+  assert.equal(failed.nextRefreshAt, null);
+  assert.equal(failed.episodes[0].playable, true);
   assert.equal(episodeFetches, 2);
 
-  await catalog.seriesDetails('tt16358384');
+  now = failed.retryAt - 1;
+  const backedOff = await catalog.seriesDetails('tt16358384');
+  assert.equal(backedOff.stale, true);
+  assert.equal(backedOff.retryAt, failed.retryAt);
   assert.equal(episodeFetches, 2);
 
-  now += 61_000;
+  now = failed.retryAt;
   failing = false;
-  await catalog.seriesDetails('tt16358384');
+  const recovered = await catalog.seriesDetails('tt16358384');
+  assert.equal(recovered.stale, false);
+  assert.equal(recovered.retryAt, null);
   assert.equal(episodeFetches, 3);
+
+  now += 6 * 3_600_000;
+  assert.equal((await catalog.seriesDetails('tt16358384')).stale, false);
+  assert.equal(episodeFetches, 4);
 });

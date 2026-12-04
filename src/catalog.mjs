@@ -157,7 +157,7 @@ export class Catalog {
       CREATE INDEX IF NOT EXISTS movie_genre_genre ON movie_genre (genre, id);
     `);
     this.pending = new Map();
-    this.seriesRefreshAttempts = new Map();
+    this.seriesRetryAt = new Map();
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
     this.writeCache = this.db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)');
     this.sources = new FmhyDirectory(this.readCache, this.writeCache);
@@ -759,8 +759,6 @@ export class Catalog {
   }
 
   seriesRefreshDue(key, now = Date.now()) {
-    const attempted = this.seriesRefreshAttempts.get(key);
-    if (attempted && now - attempted < 60_000) return false;
     const cached = this.readCache.get(key);
     if (!cached) return false;
     try {
@@ -823,18 +821,27 @@ export class Catalog {
     return { title: this.store(title), episodes: normalizeEpisodes(id, meta.videos) };
   }
 
-  series(id) {
+  async series(id) {
     const cacheKey = `series:${id}`;
-    const force = this.seriesRefreshDue(cacheKey);
-    if (force) this.seriesRefreshAttempts.set(cacheKey, Date.now());
-    return this.cached(cacheKey, 6 * 3_600_000, () => {
+    const now = Date.now();
+    const retryAt = this.seriesRetryAt.get(cacheKey);
+    if (retryAt > now) {
+      const cached = this.readCache.get(cacheKey);
+      if (cached) return { ...JSON.parse(cached.data), stale: true, retryAt };
+    }
+    const force = this.seriesRefreshDue(cacheKey, now);
+    const result = await this.cached(cacheKey, 6 * 3_600_000, () => {
       const providerKey = parseProviderTitleId(id);
       return providerKey ? this.providerSeries(id, providerKey) : this.cinemetaSeries(id);
-    }, force).then(result => result.items);
+    }, force);
+    const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
+    if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);
+    else this.seriesRetryAt.delete(cacheKey);
+    return { ...result.items, stale: result.stale, retryAt: nextRetryAt };
   }
 
   async seriesDetails(id) {
-    const { title, episodes } = await this.series(id);
+    const { title, episodes, stale, retryAt } = await this.series(id);
     const now = Date.now();
     const positions = this.seriesPositions.all(`${id}:*`);
     const byId = new Map(positions.map(position => [position.id, position]));
@@ -843,8 +850,14 @@ export class Catalog {
     const suggested = last
       ? (watched(latest) ? nextEpisode(episodes, last, now) ?? last : last)
       : episodes.find(episode => released(episode, now));
+    let nextRefreshAt = nextReleaseAt(episodes, now);
+    for (const { aired } of episodes) {
+      if (Number.isFinite(aired) && aired > now && (nextRefreshAt == null || aired < nextRefreshAt)) {
+        nextRefreshAt = aired;
+      }
+    }
     return {
-      title, suggestedKey: suggested?.key, nextRefreshAt: nextReleaseAt(episodes, now),
+      title, suggestedKey: suggested?.key, nextRefreshAt, stale, retryAt,
       episodes: episodes.map(episode => ({
         ...episode, playable: released(episode, now), watched: watched(byId.get(episode.key)),
         position: byId.get(episode.key) ?? null,

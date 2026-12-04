@@ -1,7 +1,7 @@
 name: Release
 
 # Every push to master builds and publishes the Windows installer. The workflow
-# bumps the version itself when package.json still points at a published release,
+# bumps the version itself when package.json is at or below a reserved version,
 # tags that version at the pushed commit, and publishes the build.
 on:
   push:
@@ -51,8 +51,8 @@ jobs:
         run: npm test
 
       # A tag already pointing at this commit wins so a re-run cannot publish a
-      # second release. Otherwise an explicit package version wins, and a version
-      # that is already published moves on to the next patch automatically.
+      # second release. Otherwise use the package version if it is higher than
+      # every version reserved by a release, draft, or tag.
       - name: Choose the release version
         id: version
         shell: bash
@@ -60,14 +60,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           current=$(node -p 'require("./package.json").version')
-          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
-            --json tagName,isDraft \
-            --jq '.[] | select(.isDraft == false) | .tagName' |
-            sed 's/^v//' | sort -V | tail -n 1)
-          tagged=$(git ls-remote --tags origin |
+          highest_version() {
+            sed 's/^v//' | awk '/^[0-9]+\.[0-9]+\.[0-9]+$/' | sort -V | tail -n 1
+          }
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | [.tag_name, .draft] | @tsv')
+          tags=$(git ls-remote --tags origin)
+          published=$(printf '%s\n' "$releases" | awk -F '\t' '$2 == "false" { print $1 }' | highest_version)
+          drafts=$(printf '%s\n' "$releases" | awk -F '\t' '$2 == "true" { print $1 }' | highest_version)
+          reserved=$(printf '%s\n' "$tags" |
+            awk '$2 ~ /^refs\/tags\/v[0-9]/ { sub(/^refs\/tags\//, "", $2); print $2 }' |
+            highest_version)
+          latest=$(printf '%s\n' "$published" "$drafts" "$reserved" | highest_version)
+          tagged=$(printf '%s\n' "$tags" |
             awk -v sha="$GITHUB_SHA" \
               '$1 == sha && $2 ~ /^refs\/tags\/v[0-9]/ { name=$2; sub("refs/tags/", "", name); sub(/\^\{\}$/, "", name); print name }' |
-            sed 's/^v//' | sort -V | tail -n 1)
+            highest_version)
           version=$(node scripts/release-version.mjs --current "$current" --latest "$latest" --tagged "$tagged")
           npm version "$version" --no-git-tag-version --allow-same-version >/dev/null
           echo "value=$version" >> "$GITHUB_OUTPUT"
@@ -83,10 +91,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          published=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
-            --json tagName,isDraft \
-            --jq "[.[] | select(.tagName == \"v$VERSION\" and .isDraft == false)] | length")
-          if [ "$published" -gt 0 ]; then
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"v$VERSION\" and .draft == false) | .tag_name")
+          if [ -n "$published" ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -102,10 +109,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          if ! git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; then
+          ref="refs/tags/v$VERSION"
+          tag=$(git ls-remote --tags origin "$ref" "$ref^{}")
+          if [ -z "$tag" ]; then
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f ref="refs/tags/v$VERSION" \
+              -f ref="$ref" \
               -f sha="$GITHUB_SHA"
+          elif [ "$(printf '%s\n' "$tag" | awk '$2 ~ /\^\{\}$/ { peeled=$1; next } { raw=$1 } END { print (peeled ? peeled : raw) }')" != "$GITHUB_SHA" ]; then
+            echo "::error::v$VERSION points to a different commit."
+            exit 1
           fi
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::notice::Draft release v$VERSION already exists; reusing it."

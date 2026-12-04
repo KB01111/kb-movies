@@ -25,8 +25,8 @@ export function bumpPatch(value) {
 
 // A commit that already received a tag in an earlier workflow run keeps that
 // version so a re-run cannot publish a second release. Otherwise an explicit
-// version in package.json wins, and a version that has already been published
-// moves on to the next patch.
+// version in package.json wins if it is higher than all reserved versions;
+// otherwise move on to the next patch.
 export function nextReleaseVersion({ current, latest = '', tagged = '' } = {}) {
   const taggedVersion = String(tagged ?? '').trim().replace(/^v/, '');
   if (VERSION.test(taggedVersion)) return taggedVersion;

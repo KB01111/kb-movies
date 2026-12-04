@@ -827,6 +827,7 @@ async function loadEpisodes(movie, { silent = false } = {}) {
     metaRow($('details-meta'), result.title, false);
     genreChips(result.title);
     $('details-desc').textContent = result.title.description;
+    scheduleEpisodeRefresh(movie, result.stale ? result.retryAt : result.nextRefreshAt);
     const seasons = [...new Set(result.episodes.map(episode => episode.season))];
     if (!seasons.length) {
       list.replaceChildren(element('p', 'Episode listings are unavailable.', 'notice'), button('Retry', () => loadEpisodes(movie)));
@@ -842,7 +843,6 @@ async function loadEpisodes(movie, { silent = false } = {}) {
     select.value = String(season);
     select.hidden = false;
     renderSeason(season, key);
-    scheduleEpisodeRefresh(movie, result.nextRefreshAt);
   } catch {
     if (selected === movie && details.open) {
       if (silent) scheduleEpisodeRefresh(movie, Date.now() + 60_000);
@@ -856,7 +856,7 @@ function clearEpisodeRefresh() {
   episodeRefreshTimer = undefined;
 }
 
-// Keep an open episode list current when the next release day starts. The timer
+// Keep an open episode list current at release boundaries. The timer
 // is capped for long waits and rescheduled, and a failed silent refresh retries
 // after the catalog's own refresh backoff.
 function scheduleEpisodeRefresh(movie, at) {
