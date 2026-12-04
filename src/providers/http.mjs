@@ -33,10 +33,9 @@ export function isPrivateIp(ip) {
     const first = stripped.split(':')[0] || '0';
     const head = Number.parseInt(first, 16);
     if (!Number.isFinite(head)) return true;
-    if ((head & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
-    if ((head & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((head & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    return false;
+    // Restrict media destinations to global unicast. This also excludes
+    // alternate IPv4-mapped forms that were not handled by the dotted parser.
+    return (head & 0xe000) !== 0x2000 || head === 0x2002;
   }
   return true;
 }

@@ -1,0 +1,67 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { classifyMedia, mediaHeaders } from '../src/media-discovery.cjs';
+import { rewritePlaylist } from '../src/media-relay.cjs';
+
+test('media discovery accepts successful manifests and video responses, excluding HTML and segment requests', () => {
+  const request = {
+    method: 'GET', statusCode: 200, resourceType: 'xhr',
+    url: 'https://cdn.example.com/watch?token=short-lived',
+    responseHeaders: { 'Content-Type': ['application/vnd.apple.mpegurl'] },
+  };
+  assert.equal(classifyMedia(request), 'hls');
+  assert.equal(classifyMedia({ ...request, url: 'https://cdn.example.com/play.m3u8', responseHeaders: { 'content-type': ['text/html'] } }), null);
+  assert.equal(classifyMedia({ ...request, resourceType: 'script' }), null);
+  assert.equal(classifyMedia({ ...request, url: 'https://127.0.0.1/stream.m3u8' }), null);
+  assert.equal(classifyMedia({ ...request, statusCode: 403 }), null);
+  const mp4 = { ...request, statusCode: 206, responseHeaders: { 'content-type': ['video/mp4'] } };
+  assert.equal(classifyMedia(mp4), null, 'HLS XHR segments must not become progressive sources');
+  assert.equal(classifyMedia({ ...mp4, resourceType: 'media' }), 'file');
+});
+
+test('discovery replays playback headers without cookies, authorization or browser byte ranges', () => {
+  assert.deepEqual(mediaHeaders({
+    Referer: 'https://player.example.com/watch',
+    Origin: 'https://player.example.com',
+    'User-Agent': 'browser',
+    Cookie: 'private',
+    Authorization: 'Bearer private',
+    Range: 'bytes=100-',
+  }), {
+    referer: 'https://player.example.com/watch',
+    origin: 'https://player.example.com',
+    'user-agent': 'browser',
+  });
+});
+
+test('HLS relay routes renditions, timed text, keys, initializations and segments through signed requests', () => {
+  const upstream = new URL('https://cdn.example.com/show/master.m3u8');
+  const mapped = [];
+  function relay(url, resource) {
+    mapped.push({ url: url.href, ...resource });
+    return `http://127.0.0.1/signed/${mapped.length}`;
+  }
+  const master = rewritePlaylist(`#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",URI="captions/en.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=640x360
+video/index.m3u8`, upstream, relay);
+  const variant = rewritePlaylist(`#EXTM3U
+#EXT-X-KEY:METHOD=AES-128,URI="/key"
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-BYTERANGE:32000@0
+#EXTINF:6.0,
+../chunk.bin`, new URL(mapped[1].url), relay);
+  assert.match(master, /URI="http:\/\/127\.0\.0\.1\/signed\/1"/);
+  assert.match(variant, /#EXT-X-KEY:METHOD=AES-128,URI="http:\/\/127\.0\.0\.1\/signed\/3"/);
+  assert.match(variant, /#EXT-X-MAP:URI="http:\/\/127\.0\.0\.1\/signed\/4"/);
+  assert.match(variant, /#EXT-X-BYTERANGE:32000@0/);
+  assert.match(variant, /#EXTINF:6\.0,\nhttp:\/\/127\.0\.0\.1\/signed\/5/);
+  assert.deepEqual(mapped, [
+    { url: 'https://cdn.example.com/show/captions/en.m3u8', kind: 'playlist', format: 'vtt' },
+    { url: 'https://cdn.example.com/show/video/index.m3u8', kind: 'playlist' },
+    { url: 'https://cdn.example.com/key', kind: 'file' },
+    { url: 'https://cdn.example.com/show/video/init.mp4', kind: 'initialization', format: 'fmp4' },
+    { url: 'https://cdn.example.com/show/chunk.bin', kind: 'segment', format: 'fmp4' },
+  ]);
+  assert.throws(() => rewritePlaylist('#EXTM3U\n#EXTINF:6,\nhttp://127.0.0.1/segment', upstream, relay), /non-public/);
+});

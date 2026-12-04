@@ -6,7 +6,6 @@ const search = $('search');
 const details = $('details');
 const player = $('player');
 const video = $('video');
-const screen = $('screen');
 const sources = $('source-select');
 const qualities = $('quality-select');
 const subtitleSelect = $('subtitle-select');
@@ -379,7 +378,7 @@ async function openInAppSite(url, title = '') {
 
 function showDirectory(directory) {
   const rows = directory.items;
-  const modes = { direct: 'Direct adapter', embed: 'Embedded player', pending: 'Check pending', listed: 'In-app browser' };
+  const modes = { direct: 'Direct adapter', embed: 'Media discovery', pending: 'Check pending', listed: 'In-app browser' };
   const count = new Set(rows.map(site => site.listing ?? site.domain)).size;
   const supported = new Set(rows.filter(site => ['direct', 'embed'].includes(site.mode)).map(site => site.domain)).size;
   const controls = element('div', '', 'actions');
@@ -432,7 +431,7 @@ function showDirectory(directory) {
     ['direct', 'Direct adapters'],
     ['4k', '4K'],
     ['dedicated', 'Dedicated-Server'],
-    ['embed', 'Embed'],
+    ['embed', 'Media discovery'],
   ];
   const chipNodes = chips.map(([id, label]) => {
     const c = element('button', label, 'provider-pill');
@@ -448,7 +447,7 @@ function showDirectory(directory) {
 
   const list = element('div');
   const stats = element('div', '', 'stats');
-  for (const [value, label] of [[count, 'Listings'], [rows.length, 'Links'], [supported, 'Direct / Embed'], [availableProviders.length, 'Custom Adapters']]) {
+  for (const [value, label] of [[count, 'Listings'], [rows.length, 'Links'], [supported, 'Player sources'], [availableProviders.length, 'Custom Adapters']]) {
     const stat = element('div', '', 'stat');
     stat.append(element('strong', value.toLocaleString()), element('span', label));
     stats.append(stat);
@@ -883,7 +882,7 @@ async function loadMovieDetails(movie) {
     const siteBtn = $('details-watch-site');
     if (siteRef) {
       siteBtn.hidden = false;
-      siteBtn.querySelector('span').textContent = `Open on ${siteRef.name || siteRef.id}`;
+      siteBtn.querySelector('span').textContent = `Play using ${siteRef.name || siteRef.id}`;
     }
     if (!movie.backdrop && selected.backdrop) artwork($('details-image'), backdropUrls(selected));
     if (!movie.poster && selected.poster) artwork($('details-poster'), posterUrls(selected));
@@ -906,11 +905,11 @@ function showDetails(movie) {
   $('details-desc').textContent = movie.description || '';
   $('details-play').disabled = movie.type === 'series';
   $('details-play').querySelector('span').textContent = movie.type === 'series' ? 'Select an episode' : movie.seconds ? 'Resume movie' : 'Play movie';
-  const siteRef = (movie.providers || []).find(p => p.pageUrl);
+  const siteRef = movie.type === 'movie' && (movie.providers || []).find(p => p.pageUrl);
   const siteBtn = $('details-watch-site');
   if (siteRef) {
     siteBtn.hidden = false;
-    siteBtn.querySelector('span').textContent = `Open on ${siteRef.name || siteRef.id}`;
+    siteBtn.querySelector('span').textContent = `Play using ${siteRef.name || siteRef.id}`;
   } else {
     siteBtn.hidden = true;
   }
@@ -1018,7 +1017,7 @@ function setupSubtitles(subtitles = []) {
 }
 
 function formatSourceOption(source) {
-  return `${source.source} · ${source.height ? formatQuality(source.height) : source.type === 'embed' ? source.domain : (source.qualityLabel || 'Adaptive')}`;
+  return `${source.source} · ${source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive')}`;
 }
 
 function resetVideo() {
@@ -1043,12 +1042,6 @@ function resetVideo() {
   speedLabel.hidden = true;
 }
 
-function bounds() {
-  if (!playback || !player.open || isPlayerFullscreen()) return Promise.resolve();
-  const rect = screen.getBoundingClientRect();
-  return api.bounds(playback.key, { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
-}
-
 function advance(state, index) {
   if (playback !== state || state.index !== index || state.failed.has(index)) return;
   state.failed.add(index);
@@ -1057,56 +1050,59 @@ function advance(state, index) {
     void selectSource(state, next);
   } else {
     resetVideo();
-    void api.close();
     state.exhausted = true;
-    sources.disabled = true;
-    const siteRef = (state.movie.providers || []).find(p => p.pageUrl);
-    const fallbackBtn = siteRef
-      ? button(`Watch on ${siteRef.name || siteRef.id} (In-App)`, () => openInAppSite(siteRef.pageUrl, state.movie.title), 'primary', 'globe')
-      : null;
-    playerStatus('No source started playback', 'The available sources did not respond. Close the player and try again.', false, fallbackBtn);
+    playerStatus('No playable stream', 'The sources checked so far did not provide a stream the player could open.', false);
   }
 }
 
 async function selectSource(state, index) {
+  const attempt = {};
+  state.attempt = attempt;
+  const current = () => playback === state && state.attempt === attempt;
+  if (state.started && !video.hidden && !video.seeking && video.currentTime > 0) {
+    state.resume = { seconds: video.currentTime, duration: video.duration };
+    void saveVideoPosition(state);
+  }
+  state.exhausted = false;
   state.index = index;
   state.failed.delete(index);
   state.started = false;
   resetVideo();
-  const candidate = state.candidates[index];
   sources.value = String(index);
-  if (candidate.type === 'site' && candidate.pageUrl) {
-    void openInAppSite(candidate.pageUrl, state.movie.title);
-    return;
-  }
-  playerStatus(`Connecting to ${candidate.source}`, 'Starting playback…');
+  playerStatus(`Connecting to ${state.candidates[index].source}`, 'Looking for playable media…');
   try {
-    await bounds();
-    if (playback !== state || state.index !== index) return;
-    if (!await api.select(state.key, index)) throw new Error('Playback session ended.');
-    if (playback !== state || state.index !== index) return;
-    deadline = setTimeout(() => advance(state, index), candidate.type === 'embed' ? 23_000 : 16_000);
-    if (candidate.type === 'embed') return;
+    const candidate = await api.select(state.key, index);
+    if (!current()) return;
+    if (!candidate) throw new Error('No playable media found.');
+    state.candidates[index] = candidate;
+    sources.options[index].text = formatSourceOption(candidate);
+    playerStatus(`Connecting to ${candidate.source}`, 'Starting playback…');
+    deadline = setTimeout(() => advance(state, index), 16_000);
     video.hidden = false;
     speedLabel.hidden = false;
     setupSubtitles(candidate.subtitles ?? []);
     if (candidate.type === 'hls') {
       if (!window.Hls.isSupported()) throw new Error('HLS is unsupported.');
-      hls = new window.Hls({ startLevel: -1, capLevelToPlayerSize: false, maxBufferLength: 35 });
+      const engine = new window.Hls({
+        startLevel: -1, capLevelToPlayerSize: false, maxBufferLength: 35, enableInterstitialPlayback: false,
+      });
+      hls = engine;
       let networkRecoveries = 0;
       let mediaRecoveries = 0;
       const syncAudioTracks = () => {
-        if (!hls || !Array.isArray(hls.audioTracks) || hls.audioTracks.length < 2) {
+        if (!current() || engine !== hls) return;
+        if (engine.audioTracks.length < 2) {
           audioLabel.hidden = true;
           return;
         }
-        audioSelect.replaceChildren(...hls.audioTracks.map((t, i) =>
+        audioSelect.replaceChildren(...engine.audioTracks.map((t, i) =>
           new Option(t.name || t.lang || `Track ${i + 1}`, String(i))
         ));
-        audioSelect.value = String(Math.max(0, hls.audioTrack));
+        audioSelect.value = String(Math.max(0, engine.audioTrack));
         audioLabel.hidden = false;
       };
-      hls.on(window.Hls.Events.MANIFEST_PARSED, (_event, data) => {
+      engine.on(window.Hls.Events.MANIFEST_PARSED, (_event, data) => {
+        if (!current() || engine !== hls) return;
         data.levels.forEach((level, levelIndex) => qualities.add(new Option(
           level.height ? formatQuality(level.height) : `Level ${levelIndex + 1}`,
           levelIndex,
@@ -1115,38 +1111,38 @@ async function selectSource(state, index) {
         syncAudioTracks();
         void video.play().catch(() => {});
       });
-      hls.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, syncAudioTracks);
-      hls.on(window.Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal) return;
+      engine.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, syncAudioTracks);
+      engine.on(window.Hls.Events.ERROR, (_event, data) => {
+        if (!data.fatal || !current() || engine !== hls) return;
         if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR && networkRecoveries < 1 && state.started) {
           networkRecoveries += 1;
-          hls.startLoad();
+          engine.startLoad();
           return;
         }
         if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries < 1) {
           mediaRecoveries += 1;
-          hls.recoverMediaError();
+          engine.recoverMediaError();
           return;
         }
         advance(state, index);
       });
-      hls.attachMedia(video);
-      hls.loadSource(candidate.url);
+      engine.attachMedia(video);
+      engine.loadSource(candidate.url);
     } else {
       video.src = candidate.url;
       void video.play().catch(() => {});
     }
   } catch {
-    advance(state, index);
+    if (current()) advance(state, index);
   }
 }
 
-async function play(movie, episode = null) {
+async function play(movie, episode = null, preferredProvider = null) {
   if (details.open) details.close();
   if (siteDialog.open) siteDialog.close();
   const state = {
     movie, episode, key: episode?.key ?? movie.id,
-    index: -1, candidates: [], failed: new Set(), started: false, resume: null, next: null,
+    index: -1, candidates: [], pendingSources: [], failed: new Set(), started: false, resume: null, next: null,
   };
   playback = state;
   lastProgress = 0;
@@ -1154,7 +1150,6 @@ async function play(movie, episode = null) {
   $('next-episode').hidden = true;
   $('next-episode').disabled = false;
   $('autoplay-next-label').hidden = true;
-  $('blocked').replaceChildren(icon('shield'), document.createTextNode('Ad blocking enabled'));
   sources.replaceChildren(new Option('Finding sources…', ''));
   sources.disabled = true;
   resetVideo();
@@ -1163,25 +1158,24 @@ async function play(movie, episode = null) {
   try {
     const result = await api.find(state.key);
     if (playback !== state || !result) return;
+    state.candidates = [...result.sources, ...state.pendingSources];
+    state.pendingSources = null;
+    state.resume = result.resume;
     state.next = result.next;
     if (state.next) {
       $('next-episode').hidden = false;
       $('next-episode').title = `${episodeNumber(state.next)} · ${state.next.title}`;
       $('autoplay-next-label').hidden = false;
     }
-    if (!result.sources.length) {
-      const siteRef = (movie.providers || []).find(p => p.pageUrl);
-      const fallbackBtn = siteRef
-        ? button(`Watch on ${siteRef.name || siteRef.id} (In-App)`, () => openInAppSite(siteRef.pageUrl, movie.title), 'primary', 'globe')
-        : null;
-      playerStatus('No sources found', 'No integrated source returned a playable candidate for this title.', false, fallbackBtn);
+    if (!state.candidates.length) {
+      playerStatus('No sources found', 'No integrated source found a stream for this title.', false);
       return;
     }
-    state.candidates = result.sources;
-    state.resume = result.resume;
-    sources.replaceChildren(...result.sources.map((source, index) => new Option(formatSourceOption(source), index)));
+    sources.replaceChildren(...state.candidates.map((source, index) => new Option(formatSourceOption(source), index)));
     sources.disabled = false;
-    await selectSource(state, 0);
+    const preferred = preferredProvider ? state.candidates.findIndex(source =>
+      source.providerId === preferredProvider.id || source.domain === preferredProvider.domain) : -1;
+    await selectSource(state, Math.max(0, preferred));
   } catch {
     if (playback === state) playerStatus('Unable to look up sources', 'Close the player and try again.', false);
   }
@@ -1415,7 +1409,7 @@ details.addEventListener('click', event => { if (event.target === details) detai
 $('details-play').addEventListener('click', () => play(selected, selectedEpisode));
 $('details-watch-site').addEventListener('click', () => {
   const siteRef = (selected?.providers || []).find(p => p.pageUrl);
-  if (siteRef) void openInAppSite(siteRef.pageUrl, selected.title);
+  if (siteRef) void play(selected, null, siteRef);
 });
 $('season-select').addEventListener('change', event => renderSeason(Number(event.target.value)));
 $('details-save').addEventListener('click', async () => {
@@ -1465,7 +1459,7 @@ player.addEventListener('cancel', event => {
 });
 player.addEventListener('close', finishPlayback);
 sources.addEventListener('change', () => {
-  if (playback && !playback.exhausted) void selectSource(playback, Number(sources.value));
+  if (playback) void selectSource(playback, Number(sources.value));
 });
 qualities.addEventListener('change', () => {
   if (hls) hls.currentLevel = Number(qualities.value);
@@ -1485,14 +1479,10 @@ speedSelect.addEventListener('change', () => {
   video.playbackRate = rate;
   showOsd(`Speed ${rate}×`);
 });
-document.addEventListener('fullscreenchange', () => {
-  syncFullscreenUi();
-  void bounds();
-});
+document.addEventListener('fullscreenchange', syncFullscreenUi);
 api.onFullscreen?.(state => {
   mainFullscreen = Boolean(state?.active);
   syncFullscreenUi();
-  if (!mainFullscreen) void bounds();
 });
 
 // In-App Site Browser controls
@@ -1527,10 +1517,13 @@ api.onSiteState?.(next => {
 new ResizeObserver(() => { void syncSiteBounds(); }).observe(siteStage);
 siteDialog.addEventListener('animationend', () => { void syncSiteBounds(); });
 
-new ResizeObserver(() => { void bounds(); }).observe(screen);
-window.addEventListener('resize', () => { void bounds(); void syncSiteBounds(); });
-player.addEventListener('animationend', () => { void bounds(); });
+window.addEventListener('resize', syncSiteBounds);
 video.addEventListener('loadedmetadata', () => {
+  const candidate = playback?.candidates[playback.index];
+  if (!video.hidden && candidate?.discovered && Number.isFinite(video.duration) && video.duration < 90) {
+    advance(playback, playback.index);
+    return;
+  }
   const seconds = playback?.resume?.seconds;
   if (seconds > 10 && seconds < video.duration - 30) video.currentTime = seconds;
 });
@@ -1571,29 +1564,19 @@ video.addEventListener('ended', () => {
   if (autoplayNext.checked && state.next) void playNext(state);
   else void saveVideoPosition(state);
 });
-api.onStatus(status => {
-  if (!playback || status.id !== playback.key) return;
-  const candidate = playback.candidates[playback.index];
-  if (status.blocked) $('blocked').replaceChildren(icon('shield'), document.createTextNode(`${status.blocked} blocked`));
-  if (candidate?.type !== 'embed') return;
-  if (status.ended && autoplayNext.checked) void playNext(playback);
-  if (status.failed) advance(playback, playback.index);
-  else if (status.ready) {
-    playback.started = true;
-    clearTimeout(deadline);
-    playerStatus(`${candidate.source} · ${formatQuality(status.height)}`);
-  }
-});
 api.onSources?.(payload => {
   if (!playback || !payload || payload.id !== playback.key || !Array.isArray(payload.appended) || !payload.appended.length) return;
+  if (playback.pendingSources) {
+    playback.pendingSources.push(...payload.appended);
+    return;
+  }
   const startIndex = playback.candidates.length;
   playback.candidates.push(...payload.appended);
   payload.appended.forEach((source, offset) => {
     sources.add(new Option(formatSourceOption(source), String(startIndex + offset)));
   });
   sources.disabled = false;
-  if (playback.exhausted) {
-    playback.exhausted = false;
+  if (playback.exhausted || playback.index < 0) {
     void selectSource(playback, startIndex);
   }
 });
