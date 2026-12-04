@@ -12,21 +12,42 @@ const { resolveDirectStreams } = require('./providers/registry.mjs');
 const { BROWSER_UA, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
 const { createMediaRelay, probePlaylist, readSubtitle } = require('./media-relay.cjs');
 
+const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
+
+const MAX_SUBTITLE_STORE_BYTES = 32 * 1024 * 1024;
+
 async function createResolver({ blocked = () => false } = {}) {
   const relay = new HlsRelay();
   const subKey = randomBytes(32);
   const subTargets = new Map();
   let subSeq = 0;
+  let subTargetBytes = 0;
 
-  function createSubUrl(base, targetUrl, headers = {}) {
+  function dropSubTarget() {
+    const oldest = subTargets.keys().next().value;
+    if (oldest === undefined) return;
+    const entry = subTargets.get(oldest);
+    subTargets.delete(oldest);
+    if (typeof entry?.text === 'string') subTargetBytes -= Buffer.byteLength(entry.text);
+  }
+
+  function storeSubTarget(target) {
     const id = `${++subSeq}`;
     const sig = createHmac('sha256', subKey).update(id).digest('hex').slice(0, 24);
-    subTargets.set(id, { url: targetUrl, headers });
-    if (subTargets.size > 400) {
-      const oldest = subTargets.keys().next().value;
-      subTargets.delete(oldest);
-    }
+    subTargets.set(id, target);
+    if (typeof target.text === 'string') subTargetBytes += Buffer.byteLength(target.text);
+    while (subTargets.size > 400 || subTargetBytes > MAX_SUBTITLE_STORE_BYTES) dropSubTarget();
     return `${base}/sub-vtt/${id}/${sig}.vtt`;
+  }
+
+  function createSubUrl(targetUrl, headers = {}) {
+    return storeSubTarget({ url: targetUrl, headers });
+  }
+
+  function storeSubtitle(text) {
+    const body = String(text || '');
+    if (!body.startsWith('WEBVTT') || Buffer.byteLength(body) > MAX_VTT_BYTES) throw new Error('Invalid subtitle');
+    return storeSubTarget({ text: body });
   }
 
   const transport = new TransportDirector({ perHostConcurrency: 2 });
@@ -53,11 +74,15 @@ async function createResolver({ blocked = () => false } = {}) {
     const expBuf = Buffer.from(expected);
     if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) return res.sendStatus(403);
     const target = subTargets.get(id);
-    if (!target || !publicHttpsUrl(target.url)) return res.sendStatus(404);
+    if (!target) return res.sendStatus(404);
+    res.set('Content-Type', 'text/vtt; charset=utf-8');
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    if (typeof target.text === 'string') return res.send(target.text);
+    if (!target.url || !publicHttpsUrl(target.url)) return res.sendStatus(404);
     try {
       const raw = await readSubtitle(target.url, target.headers, blocked);
       if (raw === null) return res.sendStatus(502);
-      res.set('Content-Type', 'text/vtt; charset=utf-8');
       return res.send(srtToVtt(raw));
     } catch {
       return res.sendStatus(502);
@@ -100,7 +125,7 @@ async function createResolver({ blocked = () => false } = {}) {
       const isVtt = /\.vtt(?:$|\?)/i.test(safe) && track.format !== 'srt';
       const subUrl = isVtt
         ? relay.createUrl(base, { url: new URL(safe), headers: mergedHeaders, resource: { kind: 'file' } }).href
-        : createSubUrl(base, safe, mergedHeaders);
+        : createSubUrl(safe, mergedHeaders);
       return [{
         url: subUrl,
         label: track.label || track.language || 'Subtitles',
@@ -126,6 +151,7 @@ async function createResolver({ blocked = () => false } = {}) {
   return {
     base,
     relayDirectStream,
+    storeSubtitle,
     probePlaylist: (url, headers, signal) => probePlaylist(url, headers, signal, blocked),
     inspect: createAdapterChecks(),
     compatible: (sites, probes) => adaptersFor(sites, probes).compatible,

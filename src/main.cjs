@@ -4,6 +4,8 @@ const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
 const { createMediaDiscovery } = require('./media-discovery.cjs');
+const { MAX_VTT_BYTES, readVttBody } = require('./subtitle-limits.cjs');
+const { createSubtitleService } = require('./subtitles.cjs');
 
 const APP_URL = 'kb-app://library/';
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -70,6 +72,38 @@ async function launch() {
   const resolver = await createResolver({
     blocked: (url, headers) => matchesFilter({ url: url.href, resourceType: 'media', referrer: headers.referer }),
   });
+  const subtitleService = createSubtitleService({
+    apiKey: process.env.OPENSUBTITLES_API_KEY || '',
+    username: process.env.OPENSUBTITLES_USERNAME || '',
+    password: process.env.OPENSUBTITLES_PASSWORD || '',
+    userAgent: `KB Movies v${app.getVersion()}`,
+  });
+
+  // Read a subtitle the relay already serves for the chosen stream. These URLs
+  // are local and signed by the resolver, so only that prefix is accepted.
+  async function readRelaySubtitle(url, signal) {
+    if (typeof url !== 'string' || !url.startsWith(`${resolver.base}/`)) return '';
+    if (signal?.aborted) return '';
+    try {
+      const parsed = new URL(url);
+      if (!parsed.pathname.startsWith('/sub-vtt/') && !parsed.pathname.startsWith('/hls-relay/')) return '';
+      const timeout = AbortSignal.timeout(5000);
+      const combined = signal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, timeout])
+        : (signal || timeout);
+      const response = await fetch(url, { signal: combined });
+      return await readVttBody(response);
+    } catch {
+      return '';
+    }
+  }
+
+  function useSubtitleReferences(viewing, stream) {
+    viewing.referenceSubtitles = (Array.isArray(stream?.subtitles) ? stream.subtitles : [])
+      .map(track => track?.url)
+      .filter(url => typeof url === 'string' && url.startsWith(`${resolver.base}/`))
+      .slice(0, 4);
+  }
   const discoverMedia = createMediaDiscovery(
     session.fromPartition('kb-media-discovery', { cache: false }), matchesFilter, resolver.probePlaylist,
   );
@@ -81,6 +115,7 @@ async function launch() {
   let requestSequence = 0;
   let findController = null;
   let selectionController = null;
+  let subtitleController = null;
   const maintenance = new AbortController();
   let maintenanceTask;
   let fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
@@ -509,6 +544,8 @@ async function launch() {
     const sequence = requestSequence;
     findController?.abort();
     selectionController?.abort();
+    subtitleController?.abort();
+    subtitleController = null;
     const controller = new AbortController();
     findController = controller;
     closeSiteView();
@@ -551,7 +588,7 @@ async function launch() {
     const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
     const position = catalog.position(id);
-    active = { id, sources };
+    active = { id, sources, media };
     return {
       sources: sources.map(serializeSource),
       resume: media.episode && watched(position) ? null : position, next: media.next,
@@ -561,15 +598,83 @@ async function launch() {
     const viewing = active;
     if (viewing?.id !== id || !Number.isInteger(index) || !viewing.sources[index]) return null;
     selectionController?.abort();
+    viewing.selectionGeneration = (viewing.selectionGeneration || 0) + 1;
+    subtitleController?.abort();
+    const subtitleRequest = new AbortController();
+    subtitleController = subtitleRequest;
+    viewing.subtitleController = subtitleRequest;
     const chosen = viewing.sources[index];
-    if (chosen.type === 'hls' || chosen.type === 'file') return chosen;
+    viewing.referenceSubtitles = [];
+    if (chosen.type === 'hls' || chosen.type === 'file') {
+      useSubtitleReferences(viewing, chosen);
+      return chosen;
+    }
     const controller = new AbortController();
     selectionController = controller;
     const media = await discoverMedia(chosen, controller.signal);
     if (!media || active !== viewing || controller.signal.aborted) return null;
     const stream = { ...resolver.relayDirectStream({ ...chosen, ...media }), discovered: true };
     viewing.sources[index] = stream;
+    useSubtitleReferences(viewing, stream);
     return stream;
+  });
+  handle('subtitles:search', async (id, options = {}) => {
+    const viewing = active;
+    if (!viewing || viewing.id !== id || !viewing.media) return { tracks: [] };
+    const generation = viewing.selectionGeneration;
+    const current = () => active === viewing && viewing.selectionGeneration === generation;
+    const duration = Number(options.duration);
+    const fps = Number(options.fps);
+    const language = typeof options.language === 'string' && /^[a-z]{2,3}$/i.test(options.language)
+      ? options.language.toLowerCase() : 'en';
+    const signal = viewing.subtitleController?.signal;
+    if (signal?.aborted) return { tracks: [] };
+    const references = (await Promise.all((viewing.referenceSubtitles || [])
+      .slice(0, 3)
+      .map(url => readRelaySubtitle(url, signal))))
+      .filter(Boolean);
+    if (!current()) return { tracks: [] };
+    if (typeof options.reference === 'string' && Buffer.byteLength(options.reference) <= MAX_VTT_BYTES &&
+        /^\s*WEBVTT/i.test(options.reference)) {
+      references.push(options.reference);
+    }
+    let found = null;
+    try {
+      found = await subtitleService.find({
+        title: viewing.media.title,
+        episode: viewing.media.episode,
+        language,
+        fps: Number.isFinite(fps) && fps >= 10 && fps <= 120 ? fps : 0,
+        duration: Number.isFinite(duration) && duration > 0 ? Math.min(duration, 6 * 3600) : 0,
+        references,
+        signal,
+      });
+    } catch (error) {
+      console.warn('OpenSubtitles lookup failed:', error?.message || error);
+      return { tracks: [], failed: true };
+    }
+    if (!found || !current()) return { tracks: [] };
+    if (found.failed) return { tracks: [], failed: true };
+    let url;
+    try {
+      url = resolver.storeSubtitle(found.text);
+    } catch {
+      return { tracks: [] };
+    }
+    return {
+      tracks: [{
+        url,
+        label: found.label,
+        language: found.language,
+        source: 'opensubtitles',
+        offset: found.offset,
+        scale: found.scale,
+        score: found.score,
+        synced: found.synced,
+        syncSource: found.syncSource,
+        release: String(found.release || '').slice(0, 200),
+      }],
+    };
   });
   handle('play:fullscreen', enabled => {
     const next = typeof enabled === 'boolean' ? enabled : !(fullscreen.active && fullscreen.target === 'app');
@@ -585,6 +690,8 @@ async function launch() {
     findController = null;
     selectionController?.abort();
     selectionController = null;
+    subtitleController?.abort();
+    subtitleController = null;
     if (fullscreen.active && fullscreen.target === 'app') {
       setFullscreenState('app', false, fullscreen.mode || 'app');
     }
@@ -726,6 +833,7 @@ async function launch() {
     clearTimeout(saveBoundsTimer);
     findController?.abort();
     selectionController?.abort();
+    subtitleController?.abort();
     closeSiteView();
     win = null;
   });
@@ -737,6 +845,7 @@ async function launch() {
     clearTimeout(saveBoundsTimer);
     clearInterval(sourceTimer);
     selectionController?.abort();
+    subtitleController?.abort();
     closeSiteView();
     resolver.close();
   });

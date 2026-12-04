@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 async function smokeTest({ contents, catalog, resolver, live, series, matchesFilter }) {
   const evaluate = script => contents.executeJavaScript(script);
   assert.equal(await evaluate('typeof window.movies?.browse'), 'function');
+  assert.equal(await evaluate('typeof window.movies?.subtitles'), 'function');
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof Hls'), 'function');
   assert.equal(matchesFilter({

@@ -126,6 +126,7 @@ export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, sign
   let current = publicHttpsUrl(url);
   if (!current) return { ok: false, status: 0, url: '', contentType: '', headers: null, bytes: null };
   const combined = combineSignals(signal, timeoutMs);
+  const hasUserAgent = Object.keys(headers ?? {}).some(key => key.toLowerCase() === 'user-agent');
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
     if (checkDns && await isBlockedByDns(new URL(current).hostname, lookupFn)) {
       return { ok: false, status: 0, url: current, contentType: '', headers: null, bytes: null, blocked: 'ssrf' };
@@ -135,7 +136,7 @@ export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, sign
       response = await fetch(current, {
         ...extraInit,
         headers: {
-          'User-Agent': BROWSER_UA,
+          ...(!hasUserAgent && { 'User-Agent': BROWSER_UA }),
           'Accept': 'text/html,application/json,application/vnd.apple.mpegurl,*/*;q=0.8',
           'Accept-Language': 'en-US,en;q=0.9',
           ...headers,
