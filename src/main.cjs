@@ -4,6 +4,7 @@ const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
 const { createMediaDiscovery } = require('./media-discovery.cjs');
+const { MAX_VTT_BYTES, readVttBody } = require('./subtitle-limits.cjs');
 const { createSubtitleService } = require('./subtitles.cjs');
 
 const APP_URL = 'kb-app://library/';
@@ -86,10 +87,7 @@ async function launch() {
       const parsed = new URL(url);
       if (!parsed.pathname.startsWith('/sub-vtt/') && !parsed.pathname.startsWith('/hls-relay/')) return '';
       const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-      if (!response.ok) return '';
-      const text = await response.text();
-      if (text.length > 4 * 1024 * 1024 || !/^\s*WEBVTT/i.test(text)) return '';
-      return text;
+      return await readVttBody(response);
     } catch {
       return '';
     }
@@ -592,6 +590,7 @@ async function launch() {
     const viewing = active;
     if (viewing?.id !== id || !Number.isInteger(index) || !viewing.sources[index]) return null;
     selectionController?.abort();
+    viewing.selectionGeneration = (viewing.selectionGeneration || 0) + 1;
     const chosen = viewing.sources[index];
     viewing.referenceSubtitles = [];
     if (chosen.type === 'hls' || chosen.type === 'file') {
@@ -610,6 +609,8 @@ async function launch() {
   handle('subtitles:search', async (id, options = {}) => {
     const viewing = active;
     if (!viewing || viewing.id !== id || !viewing.media) return { tracks: [] };
+    const generation = viewing.selectionGeneration;
+    const current = () => active === viewing && viewing.selectionGeneration === generation;
     const duration = Number(options.duration);
     const fps = Number(options.fps);
     const language = typeof options.language === 'string' && /^[a-z]{2,3}$/i.test(options.language)
@@ -618,11 +619,11 @@ async function launch() {
       .slice(0, 3)
       .map(url => readRelaySubtitle(url))))
       .filter(Boolean);
-    if (typeof options.reference === 'string' && options.reference.length <= 4 * 1024 * 1024 &&
+    if (!current()) return { tracks: [] };
+    if (typeof options.reference === 'string' && Buffer.byteLength(options.reference) <= MAX_VTT_BYTES &&
         /^\s*WEBVTT/i.test(options.reference)) {
       references.push(options.reference);
     }
-    if (active !== viewing) return { tracks: [] };
     let found = null;
     try {
       found = await subtitleService.find({
@@ -636,7 +637,7 @@ async function launch() {
     } catch {
       return { tracks: [] };
     }
-    if (!found || active !== viewing) return { tracks: [] };
+    if (!found || !current()) return { tracks: [] };
     let url;
     try {
       url = resolver.storeSubtitle(found.text);

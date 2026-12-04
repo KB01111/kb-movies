@@ -12,6 +12,8 @@ const { resolveDirectStreams } = require('./providers/registry.mjs');
 const { BROWSER_UA, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
 const { createMediaRelay, probePlaylist, readSubtitle } = require('./media-relay.cjs');
 
+const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
+
 const MAX_SUBTITLE_STORE_BYTES = 32 * 1024 * 1024;
 
 async function createResolver({ blocked = () => false } = {}) {
@@ -44,7 +46,7 @@ async function createResolver({ blocked = () => false } = {}) {
 
   function storeSubtitle(text) {
     const body = String(text || '');
-    if (!body.startsWith('WEBVTT') || body.length > 4 * 1024 * 1024) throw new Error('Invalid subtitle');
+    if (!body.startsWith('WEBVTT') || Buffer.byteLength(body) > MAX_VTT_BYTES) throw new Error('Invalid subtitle');
     return storeSubTarget({ text: body });
   }
 

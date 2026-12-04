@@ -203,7 +203,13 @@ test('service downloads, aligns and labels an OpenSubtitles track', async () => 
         }),
       };
     }
+    if (url.endsWith('/login')) {
+      return { ok: true, text: JSON.stringify({ token: 'test-token', base_url: 'vip-api.opensubtitles.com' }) };
+    }
     if (options.method === 'POST' && url.endsWith('/download')) {
+      assert.equal(new URL(url).origin, 'https://vip-api.opensubtitles.com');
+      assert.equal(options.headers['api-key'], 'test-key');
+      assert.equal(options.headers.authorization, 'Bearer test-token');
       return { ok: true, status: 200, text: JSON.stringify({ link: 'https://dl.example/subtitle.srt', remaining: 4 }) };
     }
     if (url === 'https://dl.example/subtitle.srt') {
@@ -211,7 +217,7 @@ test('service downloads, aligns and labels an OpenSubtitles track', async () => 
     }
     throw new Error(`unexpected request ${url}`);
   };
-  const service = createSubtitleService({ apiKey: 'test-key', request, userAgent: 'KB Movies v0.5.0' });
+  const service = createSubtitleService({ apiKey: 'test-key', username: 'test-user', password: 'test-password', request, userAgent: 'KB Movies v0.5.0' });
   const result = await service.find({
     title: { imdbId: 'tt1375666', title: 'Inception', year: '2010' },
     language: 'en',
@@ -254,7 +260,13 @@ test('service falls back to frame-rate correction when no reference exists', asy
         }),
       };
     }
+    if (url.endsWith('/login')) {
+      return { ok: true, text: JSON.stringify({ token: 'test-token', base_url: 'vip-api.opensubtitles.com' }) };
+    }
     if (options.method === 'POST' && url.endsWith('/download')) {
+      assert.equal(new URL(url).origin, 'https://vip-api.opensubtitles.com');
+      assert.equal(options.headers['api-key'], 'test-key');
+      assert.equal(options.headers.authorization, 'Bearer test-token');
       return { ok: true, status: 200, text: JSON.stringify({ link: 'https://dl.example/fps.srt' }) };
     }
     if (url === 'https://dl.example/fps.srt') {
@@ -262,7 +274,7 @@ test('service falls back to frame-rate correction when no reference exists', asy
     }
     throw new Error(`unexpected request ${url}`);
   };
-  const service = createSubtitleService({ apiKey: 'test-key', request });
+  const service = createSubtitleService({ apiKey: 'test-key', username: 'test-user', password: 'test-password', request });
   const result = await service.find({
     title: { imdbId: 'tt1375666', title: 'Inception' }, language: 'en', fps: 25,
     duration: reference[reference.length - 1].end, references: [],
@@ -272,4 +284,123 @@ test('service falls back to frame-rate correction when no reference exists', asy
   assert.ok(Math.abs(result.scale - 23.976 / 25) < 1e-5);
   const cues = parseSubtitleCues(result.text);
   assert.ok(Math.abs(cues[cues.length - 1].start - reference[cues.length - 1].start) < 0.2);
+});
+
+test('relay reference reads preserve split UTF-8 and cancel oversized bodies', async () => {
+  const { MAX_VTT_BYTES, readVttBody } = await import('../src/subtitle-limits.cjs').then(module => module.default);
+  const body = Buffer.from('WEBVTT\n\nこんにちは');
+  const complete = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(body.subarray(0, 10));
+      controller.enqueue(body.subarray(10));
+      controller.close();
+    },
+  }));
+  assert.equal(await readVttBody(complete), body.toString());
+  let cancelled = false;
+  const oversized = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.concat([body, Buffer.alloc(MAX_VTT_BYTES - body.length)]));
+      controller.enqueue(Buffer.from('x'));
+    },
+    cancel() { cancelled = true; },
+  }));
+  assert.equal(await readVttBody(oversized), '');
+  assert.equal(cancelled, true);
+});
+
+test('malformed starts are discarded, explicit zero and dialogue arrows survive', () => {
+  const cues = parseSubtitleCues('1\n00::00,000 --> 00:00:02,000\nBad\n\n2\n00:00:00,000 --> 00:00:03,000\nA --> B --> C');
+  assert.equal(cues.length, 1);
+  assert.equal(cues[0].start, 0);
+  assert.match(cuesToVtt(cues), /00:00:00\.000 --> 00:00:03\.000\nA --&gt; B --&gt; C/);
+  assert.equal(decodeSubtitleBytes(gzipSync(Buffer.alloc(8 * 1024 * 1024 + 1))), '');
+});
+
+test('overlapping speech is counted once while each reference cue can match', () => {
+  const candidate = Array.from({ length: 5 }, (_, index) => ({
+    start: index * 10, end: index * 10 + 5,
+  }));
+  const reference = candidate.flatMap(cue => [cue, { start: cue.start + 1, end: cue.end + 1 }]);
+  const identity = estimateSync(candidate, reference, { fps: 25, candidateFps: 50 });
+  assert.equal(identity.overlap, 25);
+  assert.equal(identity.coverage, 25 / 30);
+  assert.equal(identity.matched, 10, 'count equal ends and finalize the final partially covered reference');
+  assert.equal(identity.identityConfirmed, true);
+  assert.equal(identity.scale, 1);
+});
+
+const legacyId = id => ({
+  IDSubtitleFile: String(id), SubLanguageID: 'eng', SubFormat: 'srt',
+  SubDownloadLink: `https://dl.example/${id}.srt`,
+});
+const json = value => ({ ok: true, text: JSON.stringify(value) });
+const subtitleBytes = cues => ({ ok: true, bytes: Buffer.from(srt(cues)) });
+
+test('legacy fallback ranks once and advances past incorrect language, bad data and oversized UTF-8', async () => {
+  const requests = [];
+  const service = createSubtitleService({
+    apiKey: 'key-only',
+    request: async url => {
+      requests.push(url);
+      if (url.includes('/subtitles?')) return json({ data: [{ attributes: { language: 'en', files: [{ file_id: 42 }] } }] });
+      if (url.includes('/search/')) return json([
+        { ...legacyId(0), SubLanguageID: 'fre', SubDownloadsCnt: 100_000, SubRating: 10 },
+        legacyId(1), legacyId(2), legacyId(3),
+      ]);
+      if (url.endsWith('/1.srt')) return { ok: true, bytes: Buffer.from('not subtitles') };
+      if (url.endsWith('/2.srt')) return subtitleBytes(Array.from({ length: 200 }, (_, i) => ({
+        start: i * 2, end: i * 2 + 1, text: '字'.repeat(7500),
+      })));
+      if (url.endsWith('/3.srt')) return subtitleBytes([{ start: 0, end: 2, text: 'Next candidate' }]);
+      throw new Error('unexpected request');
+    },
+  });
+  const result = await service.find({ title: { title: 'Test' } });
+  assert.match(result?.text, /Next candidate/);
+  assert.deepEqual(requests.map(url => new URL(url).pathname), [
+    '/api/v1/subtitles', '/search/query-test/sublanguageid-eng', '/1.srt', '/2.srt', '/3.srt',
+  ]);
+});
+
+test('an unapproved login base never receives a download request', async () => {
+  const requests = [];
+  const service = createSubtitleService({
+    apiKey: 'test-key', username: 'test-user', password: 'test-password',
+    request: async url => {
+      requests.push(url);
+      if (url.includes('/subtitles?')) return json({ data: [{ attributes: { language: 'en', files: [{ file_id: 42 }] } }] });
+      if (url.endsWith('/login')) return json({ token: 'test-token', base_url: 'https://api.opensubtitles.com.example' });
+      if (url.includes('/search/')) return json([]);
+      throw new Error('unexpected request');
+    },
+  });
+  assert.equal(await service.find({ title: { title: 'Test' } }), null);
+  assert.deepEqual(requests.map(url => new URL(url).pathname), [
+    '/api/v1/subtitles', '/api/v1/login', '/search/query-test/sublanguageid-eng',
+  ]);
+});
+
+test('distinct stream references and durations produce separate timing results', async () => {
+  const candidate = dialogue();
+  const service = createSubtitleService({
+    apiKey: '',
+    request: async url => url.includes('/search/')
+      ? json([{ ...legacyId(1), MovieFPS: '23.976' }]) : subtitleBytes(candidate),
+  });
+  const title = { title: 'Test' };
+  const original = vtt(candidate);
+  const shifted = vtt(dialogue({ offset: 5 }));
+  assert.equal(original.length, shifted.length);
+  const [identity, aligned, heuristic, sameDuration] = await Promise.all([
+    service.find({ title, fps: 25, references: [original] }),
+    service.find({ title, fps: 25, references: [shifted] }),
+    service.find({ title, fps: 25 }),
+    service.find({ title, fps: 25, duration: candidate.at(-1).end }),
+  ]);
+  assert.deepEqual([identity.syncSource, identity.scale, identity.offset], ['reference', 1, 0]);
+  assert.equal(aligned.syncSource, 'reference');
+  assert.ok(Math.abs(aligned.offset - 5) <= 0.05);
+  assert.equal(heuristic.syncSource, 'fps');
+  assert.equal(sameDuration.scale, 1);
 });

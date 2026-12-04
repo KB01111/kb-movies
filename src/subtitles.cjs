@@ -8,10 +8,15 @@
 // already ships, using the same speech-activity signal that ffsubsync uses, and
 // fall back to the frame rates reported by OpenSubtitles and HLS.
 
+const { createHash } = require('node:crypto');
+const { join } = require('node:path');
+const { Worker } = require('node:worker_threads');
+const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
 const { gunzipSync } = require('node:zlib');
 const { fetchSafeBytes, publicHttpsUrl } = require('./providers/http.mjs');
 
 const API_ROOT = 'https://api.opensubtitles.com/api/v1';
+const API_ORIGINS = new Set(['https://api.opensubtitles.com', 'https://vip-api.opensubtitles.com']);
 const LEGACY_ROOT = 'https://rest.opensubtitles.org/search';
 const DEFAULT_LANGUAGE = 'en';
 const SEARCH_TTL = 6 * 60 * 60_000;
@@ -92,17 +97,31 @@ function remember(map, key, value, now, ttl) {
   while (map.size > MAX_CACHE_ITEMS) map.delete(map.keys().next().value);
 }
 
+function apiBase(value) {
+  try {
+    const url = new URL(value.includes('://') ? value : `https://${value}`);
+    if (!API_ORIGINS.has(url.origin) || url.username || url.password || url.search || url.hash ||
+        !['/', '/api/v1', '/api/v1/'].includes(url.pathname)) return '';
+    return `${url.origin}/api/v1`;
+  } catch {
+    return '';
+  }
+}
+
 async function defaultRequest(url, { method = 'GET', headers = {}, body, timeoutMs = 9000, maxBytes = MAX_SUBTITLE_BYTES } = {}) {
   const clean = {};
   for (const [key, value] of Object.entries(headers)) {
     if (value !== undefined && value !== null && value !== '') clean[key] = String(value);
   }
   if (body) clean['content-type'] = clean['content-type'] || 'application/json';
+  const authenticated = Object.keys(clean).some(key => /^(?:api-key|authorization)$/i.test(key));
+  if (authenticated && !apiBase(new URL(url).origin)) return { ok: false, status: 0 };
   const response = await fetchSafeBytes(url, {
     headers: clean,
     timeoutMs,
     maxBytes,
     checkDns: true,
+    maxRedirects: authenticated ? 0 : 3,
     extraInit: { method, ...(body ? { body } : {}) },
   });
   const bytes = response.bytes || null;
@@ -130,7 +149,7 @@ function decodeSubtitleBytes(bytes) {
   if (!bytes?.byteLength) return '';
   let buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (buffer[0] === 0x1f && buffer[1] === 0x8b) {
-    try { buffer = gunzipSync(buffer); } catch { return ''; }
+    try { buffer = gunzipSync(buffer, { maxOutputLength: MAX_SUBTITLE_BYTES }); } catch { return ''; }
   }
   let text;
   if (buffer[0] === 0xff && buffer[1] === 0xfe) text = buffer.toString('utf16le').replace(/^\uFEFF/, '');
@@ -189,8 +208,8 @@ function cleanCueText(value) {
 
 function pushCue(cues, start, end, text) {
   if (cues.length >= MAX_CUES) return;
-  const from = Number(start);
-  const to = Number(end);
+  const from = start;
+  const to = end;
   if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from + 0.001) return;
   const body = cleanCueText(text);
   if (!body) return;
@@ -265,7 +284,7 @@ function sanitizeCueText(text) {
 function cuesToVtt(cues) {
   const parts = ['WEBVTT', ''];
   for (const cue of cues) {
-    const text = sanitizeCueText(cue.text);
+    const text = sanitizeCueText(cue.text).replaceAll('-->', '--&gt;');
     if (!text) continue;
     parts.push(`${formatTimestamp(cue.start)} --> ${formatTimestamp(cue.end)}`);
     parts.push(text, '');
@@ -292,35 +311,52 @@ function totalDuration(cues) {
   return total;
 }
 
+function mergeIntervals(cues) {
+  const intervals = [];
+  for (const { start, end } of cues) {
+    const last = intervals.at(-1);
+    if (last && start <= last.end) last.end = Math.max(last.end, end);
+    else intervals.push({ start, end });
+  }
+  return intervals;
+}
+
 function measureOverlap(reference, candidate, offset) {
   let left = 0;
   let right = 0;
   let overlap = 0;
-  let matched = 0;
-  let covered = 0;
-  let current = -1;
   while (left < reference.length && right < candidate.length) {
     const ref = reference[left];
     const cand = candidate[right];
     const start = Math.max(ref.start, cand.start + offset);
     const end = Math.min(ref.end, cand.end + offset);
-    if (end > start) {
-      if (current !== left) {
-        current = left;
-        covered = 0;
-      }
-      covered += end - start;
-      overlap += end - start;
-    }
-    if (ref.end < cand.end + offset) {
-      if (covered >= (ref.end - ref.start) * 0.4) matched += 1;
-      left += 1;
-      current = -1;
-    } else {
-      right += 1;
-    }
+    overlap += Math.max(0, end - start);
+    if (ref.end <= cand.end + offset) left += 1;
+    else right += 1;
   }
-  return { overlap, matched };
+  return overlap;
+}
+
+// Count each original reference cue against the union of candidate speech.
+function countMatches(reference, intervals, offset) {
+  const totals = [0];
+  for (const { start, end } of intervals) totals.push(totals.at(-1) + end - start);
+  function speechBefore(time) {
+    let low = 0;
+    let high = intervals.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (intervals[mid].end <= time) low = mid + 1;
+      else high = mid;
+    }
+    return totals[low] + (low < intervals.length ? Math.max(0, time - intervals[low].start) : 0);
+  }
+  let matched = 0;
+  for (const { start, end } of reference) {
+    const covered = speechBefore(end - offset) - speechBefore(start - offset);
+    if (covered >= (end - start) * 0.4) matched += 1;
+  }
+  return matched;
 }
 
 function scoreOverlap(referenceDuration, candidateDuration, overlap) {
@@ -336,31 +372,35 @@ function scaleCues(cues, scale) {
 }
 
 function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 } = {}) {
-  const identity = { scale: 1, offset: 0, dice: 0, coverage: 0, matched: 0, overlap: 0, confident: false };
+  const identity = { scale: 1, offset: 0, dice: 0, coverage: 0, matched: 0, overlap: 0, confident: false, identityConfirmed: false };
   if (!Array.isArray(candidateCues) || !Array.isArray(referenceCues) || !candidateCues.length || !referenceCues.length) {
     return identity;
   }
-  const referenceDuration = totalDuration(referenceCues);
-  const baseCandidateDuration = totalDuration(candidateCues);
+  const reference = mergeIntervals(referenceCues);
+  const candidate = mergeIntervals(candidateCues);
+  const referenceDuration = totalDuration(reference);
+  const baseCandidateDuration = totalDuration(candidate);
   if (referenceDuration < 5 || baseCandidateDuration < 5) return identity;
 
-  const identityOverlap = measureOverlap(referenceCues, candidateCues, 0);
-  const identityScore = scoreOverlap(referenceDuration, baseCandidateDuration, identityOverlap.overlap);
+  const identityOverlap = measureOverlap(reference, candidate, 0);
+  const identityScore = scoreOverlap(referenceDuration, baseCandidateDuration, identityOverlap);
   identity.dice = identityScore.dice;
   identity.coverage = identityScore.coverage;
-  identity.matched = identityOverlap.matched;
-  identity.overlap = identityOverlap.overlap;
+  identity.matched = countMatches(referenceCues, candidate, 0);
+  identity.overlap = identityOverlap;
+
+  identity.identityConfirmed = identity.coverage >= 0.5 && identity.matched >= 5 && identity.overlap >= 15;
 
   let scales = SYNC_SCALES;
   if (candidateFps >= 10 && candidateFps <= 120 && fps >= 10 && fps <= 120) {
     const ratio = candidateFps / fps;
-    scales = [1, ...(Math.abs(ratio - 1) > 0.0005 ? [ratio] : [])];
+    scales = [1, ...(ratio > 0.5 && ratio < 2 && Math.abs(ratio - 1) > 0.0005 ? [ratio] : [])];
   }
-  const uniqueScales = [...new Set(scales.map(value => Math.round(value * 1e6) / 1e6))];
+  const uniqueScales = [...new Set(scales.map(value => Math.round(value * 1e6) / 1e6).filter(value => value > 0.5 && value < 2))];
 
   let best = { ...identity, scale: 1, offset: 0 };
   for (const scale of uniqueScales) {
-    const scaled = scaleCues(candidateCues, scale);
+    const scaled = scaleCues(candidate, scale);
     const scaledDuration = baseCandidateDuration * scale;
     // A wrong frame rate drifts by minutes across a feature, so the wide pass
     // deliberately searches far enough to catch it. A plain offset needs less.
@@ -368,15 +408,15 @@ function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 
     const step = 1;
     let bestScale = null;
     for (let offset = -limit; offset <= limit + 0.001; offset += step) {
-      const measured = measureOverlap(referenceCues, scaled, offset);
-      const score = scoreOverlap(referenceDuration, scaledDuration, measured.overlap);
+      const measured = measureOverlap(reference, scaled, offset);
+      const score = scoreOverlap(referenceDuration, scaledDuration, measured);
       if (!bestScale || score.coverage > bestScale.coverage + 1e-6 ||
           (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && score.dice > bestScale.dice + 1e-6) ||
           (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && Math.abs(score.dice - bestScale.dice) <= 1e-6 &&
             Math.abs(offset) < Math.abs(bestScale.offset))) {
         bestScale = {
           scale, offset, dice: score.dice, coverage: score.coverage,
-          matched: measured.matched, overlap: measured.overlap,
+          overlap: measured,
         };
       }
     }
@@ -384,13 +424,13 @@ function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 
     const fine = 0.05;
     const coarse = bestScale.offset;
     for (let offset = coarse - 1; offset <= coarse + 1 + 0.001; offset += fine) {
-      const measured = measureOverlap(referenceCues, scaled, offset);
-      const score = scoreOverlap(referenceDuration, scaledDuration, measured.overlap);
+      const measured = measureOverlap(reference, scaled, offset);
+      const score = scoreOverlap(referenceDuration, scaledDuration, measured);
       if (score.coverage > bestScale.coverage + 1e-6 ||
           (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && score.dice > bestScale.dice + 1e-6)) {
         bestScale = {
           scale, offset: Math.round(offset * 1000) / 1000, dice: score.dice, coverage: score.coverage,
-          matched: measured.matched, overlap: measured.overlap,
+          overlap: measured,
         };
       }
     }
@@ -402,9 +442,10 @@ function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 
 
   const changed = Math.abs(best.scale - 1) > 0.0005 || Math.abs(best.offset) >= 0.15;
   const improvement = best.coverage - identityScore.coverage;
+  best.matched = changed ? countMatches(referenceCues, scaleCues(candidate, best.scale), best.offset) : identity.matched;
   const confident = changed && best.coverage >= 0.5 && best.matched >= 5 &&
     best.overlap >= 15 && improvement >= 0.01;
-  return confident ? { ...best, confident: true } : { ...identity, confident: false };
+  return confident ? { ...best, confident: true, identityConfirmed: false } : { ...identity, confident: false };
 }
 
 function autoScaleForFps(candidateFps, videoFps) {
@@ -458,9 +499,10 @@ function scoreCandidate(candidate, { language, episode, year, fps }) {
 }
 
 function chooseCandidate(candidates, context) {
-  return [...candidates]
-    .filter(candidate => candidate.id || candidate.downloadLink)
-    .map(candidate => ({ candidate, score: scoreCandidate(candidate, context) }))
+  const language = normalizeLanguage(context.language);
+  return candidates
+    .filter(candidate => (candidate.id || candidate.downloadLink) && normalizeLanguage(candidate.language) === language)
+    .map(candidate => ({ candidate, score: scoreCandidate(candidate, { ...context, language }) }))
     .filter(entry => entry.score > -100)
     .sort((a, b) => b.score - a.score)
     .slice(0, 3)
@@ -560,6 +602,17 @@ function legacySearchUrl({ title, episode, language }) {
   return `${LEGACY_ROOT}${path}/sublanguageid-${code}`;
 }
 
+function alignInWorker(cues, references, options) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(join(__dirname, 'subtitle-sync-worker.cjs'), {
+      workerData: { cues: cues.map(({ start, end }) => ({ start, end })), references, options },
+    });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+    worker.once('exit', code => reject(new Error(`Subtitle sync worker exited without a result (${code})`)));
+  });
+}
+
 function createSubtitleService({
   apiKey = process.env.OPENSUBTITLES_API_KEY || '',
   username = process.env.OPENSUBTITLES_USERNAME || '',
@@ -574,7 +627,6 @@ function createSubtitleService({
   let textBytes = 0;
   let token = null;
   let tokenExpires = 0;
-  let tokenBase = API_ROOT;
   let modernDisabled = false;
   let quotaUntil = 0;
 
@@ -611,9 +663,10 @@ function createSubtitleService({
     });
     const body = jsonBody(response);
     if (!body?.token) return '';
-    token = String(body.token);
+    const base = body.base_url == null || body.base_url === '' ? API_ROOT : apiBase(body.base_url);
+    if (!base) return '';
+    token = { value: String(body.token), base };
     tokenExpires = stamp + 23 * 60 * 60_000;
-    tokenBase = body.base_url ? `https://${String(body.base_url).replace(/^https?:?\/?\/?/i, '')}/api/v1` : API_ROOT;
     return token;
   }
 
@@ -644,31 +697,19 @@ function createSubtitleService({
     return { provider: 'legacy', candidates: body.map(legacyCandidate).filter(candidate => candidate.id || candidate.downloadLink) };
   }
 
-  async function search(target, language) {
-    if (apiKey) {
-      const modern = await modernSearch(target, language);
-      if (modern?.candidates?.length) return modern;
-      if (!modern) {
-        const legacy = await legacySearch(target, language);
-        if (legacy) return legacy;
-      }
-      return modern && modern.candidates.length === 0 ? modern : null;
-    }
-    return legacySearch(target, language);
-  }
-
   async function downloadModern(candidate) {
     const stamp = now();
     if (stamp < quotaUntil) return '';
     const id = Number(candidate.id);
     if (!Number.isInteger(id) || id <= 0) return '';
-    await login().catch(() => '');
-    const response = await request(`${token ? tokenBase : API_ROOT}/download`, {
+    const session = await login().catch(() => '');
+    if (!session) return '';
+    const response = await request(`${session.base}/download`, {
       method: 'POST',
       headers: {
         ...headers(),
         'api-key': apiKey,
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        authorization: `Bearer ${session.value}`,
       },
       body: JSON.stringify({ file_id: id }),
       timeoutMs: 10_000,
@@ -711,69 +752,53 @@ function createSubtitleService({
     return text;
   }
 
-  function align(cues, candidate, context) {
-    const references = (context.references || [])
-      .map(text => parseSubtitleCues(text))
-      .filter(reference => reference.length >= 5 && totalDuration(reference) >= 5);
-    let best = { scale: 1, offset: 0, dice: 0, coverage: 0, confident: false, source: 'none' };
-    for (const reference of references) {
-      const estimate = estimateSync(cues, reference, { fps: context.fps, candidateFps: candidate.fps });
-      if (estimate.confident && estimate.dice > best.dice) best = { ...estimate, source: 'reference' };
+  async function align(cues, candidate, context) {
+    if (context.references.length) {
+      const estimate = await alignInWorker(cues, context.references, {
+        fps: context.fps, candidateFps: candidate.fps,
+      });
+      if (estimate) return { ...estimate, source: 'reference' };
     }
-    if (best.confident) return best;
     const scale = fpsScaleForCues(candidate.fps, context.fps, cues, context.duration);
-    if (scale) return { scale, offset: 0, dice: 0, coverage: 0, confident: true, source: 'fps' };
-    return best;
+    if (scale) return { scale, offset: 0, dice: 0, confident: true, source: 'fps' };
+    return { scale: 1, offset: 0, dice: 0, confident: false, source: 'none' };
   }
 
   async function resolve(target, language, context, key) {
-    const stamp = now();
-    let found = cached(searches, key, stamp);
-    if (!found) {
-      found = await search(target, language);
-      if (found) remember(searches, key, found, stamp, SEARCH_TTL);
-    }
-    if (!found?.candidates?.length) return null;
-    const candidates = chooseCandidate(found.candidates, {
-      language,
-      episode: target.episode,
-      year: target.title?.year,
-      fps: context.fps,
-    });
-    for (let candidate of candidates) {
-      let raw = await download(found.provider, candidate);
-      if (!raw && found.provider === 'modern') {
-        const legacy = await legacySearch(target, language);
-        if (legacy?.candidates?.length) {
-          const fallback = chooseCandidate(legacy.candidates, {
-            language,
-            episode: target.episode,
-            year: target.title?.year,
-            fps: context.fps,
-          })[0];
-          if (fallback) raw = await download('legacy', fallback);
-          if (raw) candidate = fallback;
-        }
+    const ranking = { language, episode: target.episode, year: target.title?.year, fps: context.fps };
+    for (const provider of ['modern', 'legacy']) {
+      if (provider === 'modern' && !apiKey) continue;
+      const cacheKey = `${provider}:${key}`;
+      const stamp = now();
+      let found = cached(searches, cacheKey, stamp);
+      if (!found) {
+        found = await (provider === 'modern' ? modernSearch(target, language) : legacySearch(target, language))
+          .catch(() => null);
+        if (found) remember(searches, cacheKey, found, stamp, SEARCH_TTL);
       }
-      if (!raw) continue;
-      const cues = parseSubtitleCues(raw);
-      if (!cues.length) continue;
-      const sync = align(cues, candidate, context);
-      const timed = transformCues(cues, sync);
-      if (!timed.length) continue;
-      const name = languageName(candidate.language || language);
-      const label = `${name}${candidate.hearingImpaired ? ' (SDH)' : ''} · OpenSubtitles`;
-      return {
-        text: cuesToVtt(timed),
-        label,
-        language: normalizeLanguage(candidate.language || language) || language,
-        release: candidate.release || candidate.name || '',
-        offset: sync.offset,
-        scale: sync.scale,
-        score: sync.dice,
-        synced: Boolean(sync.confident),
-        syncSource: sync.source,
-      };
+      for (const candidate of chooseCandidate(found?.candidates || [], ranking)) {
+        const raw = await download(provider, candidate).catch(() => '');
+        if (!raw) continue;
+        const cues = parseSubtitleCues(raw);
+        if (!cues.length) continue;
+        const sync = await align(cues, candidate, context);
+        const timed = transformCues(cues, sync);
+        if (!timed.length) continue;
+        const text = cuesToVtt(timed);
+        if (Buffer.byteLength(text) > MAX_VTT_BYTES) continue;
+        const label = `${languageName(language)}${candidate.hearingImpaired ? ' (SDH)' : ''} · OpenSubtitles`;
+        return {
+          text,
+          label,
+          language,
+          release: candidate.release || candidate.name || '',
+          offset: sync.offset,
+          scale: sync.scale,
+          score: sync.dice,
+          synced: Boolean(sync.confident),
+          syncSource: sync.source,
+        };
+      }
     }
     return null;
   }
@@ -785,11 +810,13 @@ function createSubtitleService({
     const context = {
       fps: Number(fps) >= 10 && Number(fps) <= 120 ? Number(fps) : 0,
       duration: Number(duration) > 0 ? Number(duration) : 0,
-      references: (Array.isArray(references) ? references : []).slice(0, 4),
+      references: (Array.isArray(references) ? references : []).slice(0, 4).filter(text => typeof text === 'string' && Buffer.byteLength(text) <= MAX_VTT_BYTES),
     };
     // Alignment depends on the stream's reference track, so only requests with
-    // the same title, language, frame rate and reference text share a result.
-    const activeKey = `${key}|${context.fps}|${context.references.map(text => text.length).join('.')}`;
+    // the same title, language, frame rate, duration and reference text share a result.
+    const digest = createHash('sha256');
+    for (const text of context.references) digest.update(`${Buffer.byteLength(text)}:`).update(text);
+    const activeKey = JSON.stringify([key, context.fps, context.duration, digest.digest('hex')]);
     const active = inflight.get(activeKey);
     if (active) return active;
     const task = resolve(target, lang, context, key).catch(() => null).finally(() => inflight.delete(activeKey));

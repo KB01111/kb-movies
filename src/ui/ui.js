@@ -52,6 +52,7 @@ let episodeRefreshTimer;
 let lastProgress = 0;
 let mainFullscreen = false;
 let subtitleUserChoice = false;
+let subtitleSelectionGeneration = 0;
 let siteState = { open: false, url: '', title: '', loading: false, canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false };
 
 function element(tag, text = '', className = '') {
@@ -1034,19 +1035,24 @@ function subtitleAliases(value) {
   return new Set([saved, code, ...(SUBTITLE_LANGUAGE_ALIASES[code] || [])]);
 }
 
-function subtitleLanguageCode(value) {
+function subtitleLanguageCode(value, fallback = 'en') {
   const saved = String(value || '').trim().toLowerCase();
   const threeLetter = {
     eng: 'en', fre: 'fr', fra: 'fr', ger: 'de', deu: 'de', spa: 'es', ita: 'it', por: 'pt',
     dut: 'nl', nld: 'nl', rus: 'ru', pol: 'pl', tur: 'tr', ara: 'ar', hin: 'hi', jpn: 'ja',
     kor: 'ko', chi: 'zh', zho: 'zh',
   };
-  if (threeLetter[saved]) return threeLetter[saved];
-  if (/^[a-z]{2}$/.test(saved)) return saved;
+  const base = saved.split(/[-_]/, 1)[0];
+  if (Object.hasOwn(threeLetter, base)) return threeLetter[base];
+  if (/^[a-z]{2}$/.test(base)) return base;
   for (const [code, names] of Object.entries(SUBTITLE_LANGUAGE_ALIASES)) {
     if (names.includes(saved)) return code;
   }
-  return 'en';
+  return fallback;
+}
+
+function isSubtitleTrack(track) {
+  return track.kind === 'subtitles' || track.kind === 'captions';
 }
 
 function preferredSubtitleIndex(tracks, preferred) {
@@ -1055,9 +1061,10 @@ function preferredSubtitleIndex(tracks, preferred) {
   let fallback = -1;
   for (let index = 0; index < tracks.length; index += 1) {
     const track = tracks[index];
-    const language = String(track.srclang || track.language || '').toLowerCase();
+    if (!isSubtitleTrack(track)) continue;
+    const language = subtitleLanguageCode(track.srclang || track.language, '');
     const label = String(track.label || '').toLowerCase();
-    const matches = [...aliases].some(alias => language === alias || language.startsWith(`${alias}-`) ||
+    const matches = [...aliases].some(alias => language === alias ||
       (alias.length > 3 && label.includes(alias)));
     if (!matches) continue;
     if (fallback < 0) fallback = index;
@@ -1069,8 +1076,11 @@ function preferredSubtitleIndex(tracks, preferred) {
 }
 
 function applySubtitleSelection(index) {
+  subtitleSelectionGeneration += 1;
+  if (hls) hls.subtitleDisplay = index >= 0;
   const tracks = [...video.textTracks];
   tracks.forEach((track, i) => {
+    if (!isSubtitleTrack(track)) return;
     track.mode = i === index ? 'showing' : 'disabled';
   });
   subtitleSelect.value = String(index >= 0 && index < tracks.length ? index : -1);
@@ -1078,9 +1088,11 @@ function applySubtitleSelection(index) {
 
 function syncSubtitleOptions() {
   const tracks = [...video.textTracks];
-  const showing = tracks.find(track => track.mode === 'showing');
+  const showing = tracks.find(track => isSubtitleTrack(track) && track.mode === 'showing');
+  subtitleLabel.hidden = !tracks.some(isSubtitleTrack);
   subtitleSelect.replaceChildren(new Option('Off', '-1'));
   tracks.forEach((track, index) => {
+    if (!isSubtitleTrack(track)) return;
     const option = new Option(track.label || track.language || `Subtitles ${index + 1}`, String(index));
     const meta = subtitleTrackMeta.get(track);
     if (meta?.release) option.title = meta.release;
@@ -1122,25 +1134,25 @@ function appendSubtitleTracks(subtitles, { autoSelect = true } = {}) {
     added = true;
   }
   if (!added) return false;
+  if (autoSelect) autoSelectPreferredSubtitle();
   syncSubtitleOptions();
-  subtitleLabel.hidden = false;
-  const preferred = getPreferredSubtitleLang();
-  if (autoSelect && !subtitleUserChoice && preferred) {
-    const tracks = [...video.textTracks];
-    const index = preferredSubtitleIndex(tracks, preferred);
-    const showing = tracks.findIndex(track => track.mode === 'showing');
-    if (index >= 0 && (showing < 0 || preferredSubtitleIndex([tracks[showing]], preferred) < 0)) {
-      applySubtitleSelection(index);
-    }
-  }
   return true;
 }
 
+function autoSelectPreferredSubtitle() {
+  const preferred = getPreferredSubtitleLang();
+  if (!subtitleUserChoice && preferred) {
+    const tracks = [...video.textTracks];
+    const index = preferredSubtitleIndex(tracks, preferred);
+    const showing = tracks.findIndex(track => isSubtitleTrack(track) && track.mode === 'showing');
+    if (index >= 0 && index !== showing) applySubtitleSelection(index);
+  }
+}
+
 function setupSubtitles(subtitles = []) {
-  subtitleSelect.replaceChildren(new Option('Off', '-1'));
-  subtitleLabel.hidden = true;
   subtitleUserChoice = false;
   appendSubtitleTracks(subtitles, { autoSelect: true });
+  syncSubtitleOptions();
 }
 
 function vttTime(seconds) {
@@ -1155,8 +1167,8 @@ function vttTime(seconds) {
 // Hls.js keeps timed-text renditions as TextTracks. Loading one (hidden keeps
 // it off screen) gives the synchronizer a correctly timed reference even when
 // the provider did not list its subtitle tracks in the stream metadata.
-function hlsSubtitleReference(timeoutMs = 1500) {
-  const tracks = [...video.textTracks].filter(track => track.kind === 'subtitles' || track.kind === 'captions');
+function hlsSubtitleReference(current, timeoutMs = 1500) {
+  const tracks = [...video.textTracks].filter(isSubtitleTrack);
   const elements = new Set([...video.querySelectorAll('track')]
     .map(element => element.track)
     .filter(Boolean));
@@ -1175,6 +1187,8 @@ function hlsSubtitleReference(timeoutMs = 1500) {
   if (track.cues?.length) return Promise.resolve(serialize());
   return new Promise(resolve => {
     const previousMode = track.mode;
+    const generation = subtitleSelectionGeneration;
+    let changedMode = false;
     let finished = false;
     let poll;
     let timer;
@@ -1183,12 +1197,18 @@ function hlsSubtitleReference(timeoutMs = 1500) {
       finished = true;
       clearInterval(poll);
       clearTimeout(timer);
-      const text = serialize();
-      if (previousMode === 'disabled') track.mode = 'disabled';
+      const valid = current();
+      const text = valid ? serialize() : '';
+      if (valid && changedMode && subtitleSelectionGeneration === generation && track.mode === 'hidden') {
+        track.mode = previousMode;
+      }
       resolve(text);
     };
     const check = () => { if (track.cues?.length) finish(); };
-    try { track.mode = 'hidden'; } catch { /* track may be removed */ }
+    if (previousMode === 'disabled') {
+      track.mode = 'hidden';
+      changedMode = track.mode === 'hidden';
+    }
     poll = setInterval(check, 250);
     timer = setTimeout(finish, timeoutMs);
     setTimeout(check, 100);
@@ -1198,7 +1218,7 @@ function hlsSubtitleReference(timeoutMs = 1500) {
 // OpenSubtitles is searched after the stream starts so playback never waits on
 // it. The response is merged into the existing subtitle menu.
 function loadOpenSubtitles(state, attempt, fps = 0, reference = '') {
-  if (playback !== state || state.attempt !== attempt || state.subtitleLookup || typeof api.subtitles !== 'function') return;
+  if (playback !== state || state.attempt !== attempt || state.exhausted || state.subtitleLookup || typeof api.subtitles !== 'function') return;
   state.subtitleLookup = attempt;
   const preferred = getPreferredSubtitleLang();
   const language = preferred ? subtitleLanguageCode(preferred) : 'en';
@@ -1209,7 +1229,7 @@ function loadOpenSubtitles(state, attempt, fps = 0, reference = '') {
     language,
     reference: typeof reference === 'string' ? reference : '',
   }).then(result => {
-    if (playback !== state || state.attempt !== attempt || !result?.tracks?.length) return;
+    if (playback !== state || state.attempt !== attempt || state.exhausted || !result?.tracks?.length) return;
     if (!appendSubtitleTracks(result.tracks, { autoSelect: true })) return;
     const tracks = [...video.textTracks];
     const index = tracks.findIndex(track => subtitleTrackMeta.get(track)?.source === 'opensubtitles');
@@ -1253,8 +1273,8 @@ function advance(state, index) {
   if (next >= 0) {
     void selectSource(state, next);
   } else {
-    resetVideo();
     state.exhausted = true;
+    resetVideo();
     playerStatus('No playable stream', 'The sources checked so far did not provide a stream the player could open.', false);
   }
 }
@@ -1262,7 +1282,7 @@ function advance(state, index) {
 async function selectSource(state, index) {
   const attempt = {};
   state.attempt = attempt;
-  const current = () => playback === state && state.attempt === attempt;
+  const current = () => playback === state && state.attempt === attempt && !state.exhausted;
   if (state.started && !video.hidden && !video.seeking && video.currentTime > 0) {
     state.resume = { seconds: video.currentTime, duration: video.duration };
     void saveVideoPosition(state);
@@ -1293,6 +1313,7 @@ async function selectSource(state, index) {
         startLevel: -1, capLevelToPlayerSize: false, maxBufferLength: 35, enableInterstitialPlayback: false,
       });
       hls = engine;
+      engine.subtitleDisplay = Boolean(getPreferredSubtitleLang());
       let networkRecoveries = 0;
       let mediaRecoveries = 0;
       const syncAudioTracks = () => {
@@ -1315,17 +1336,17 @@ async function selectSource(state, index) {
         )));
         qualities.disabled = data.levels.length < 2;
         syncAudioTracks();
-        syncSubtitleOptions();
-        const frameRate = (Array.isArray(data.levels) ? data.levels : [])
-          .reduce((max, level) => Math.max(max, Number(level.frameRate) || 0), 0);
-        void hlsSubtitleReference().then(reference => {
-          if (current() && engine === hls) loadOpenSubtitles(state, attempt, frameRate, reference);
-        });
         void video.play().catch(() => {});
       });
       engine.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, syncAudioTracks);
       engine.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
-        if (current() && engine === hls) syncSubtitleOptions();
+        // Hls.js applies its default and creates the text tracks after this event.
+        queueMicrotask(() => {
+          if (!current() || engine !== hls) return;
+          if (!getPreferredSubtitleLang()) applySubtitleSelection(-1);
+          else autoSelectPreferredSubtitle();
+          syncSubtitleOptions();
+        });
       });
       engine.on(window.Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal || !current() || engine !== hls) return;
@@ -1614,7 +1635,7 @@ window.addEventListener('keydown', event => {
     const current = Number(subtitleSelect.value);
     const trackCount = video.textTracks.length;
     if (trackCount > 0) {
-      const nextIndex = current >= 0 ? -1 : 0;
+      const nextIndex = current >= 0 ? -1 : [...video.textTracks].findIndex(isSubtitleTrack);
       subtitleUserChoice = true;
       if (nextIndex < 0) setPreferredSubtitleLang('');
       else setPreferredSubtitleLang(video.textTracks[nextIndex].language || video.textTracks[nextIndex].label || '');
@@ -1749,11 +1770,37 @@ video.addEventListener('loadedmetadata', () => {
   if (seconds > 10 && seconds < video.duration - 30) video.currentTime = seconds;
   if (playback && candidate && candidate.type !== 'hls') loadOpenSubtitles(playback, playback.attempt, 0);
 });
+for (const event of ['addtrack', 'removetrack', 'change']) {
+  video.textTracks.addEventListener(event, () => {
+    if (playback && !playback.exhausted && !video.hidden) syncSubtitleOptions();
+  });
+}
+
+function hlsSubtitleFrameRate(engine) {
+  const rate = level => {
+    const value = Number(level?.frameRate);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  if (engine.levels[engine.currentLevel]) return rate(engine.levels[engine.currentLevel]);
+  const first = rate(engine.levels[0]);
+  return engine.levels.every(level => rate(level) === first) ? first : 0;
+}
+
 video.addEventListener('playing', () => {
   if (!playback || video.hidden) return;
   playback.started = true;
   clearTimeout(deadline);
   const candidate = playback.candidates[playback.index];
+  if (hls && !playback.attempt.subtitleProbe) {
+    const state = playback;
+    const { attempt } = state;
+    const engine = hls;
+    const current = () => playback === state && state.attempt === attempt && !state.exhausted && engine === hls;
+    attempt.subtitleProbe = true;
+    void hlsSubtitleReference(current).then(reference => {
+      if (current()) loadOpenSubtitles(state, attempt, hlsSubtitleFrameRate(engine), reference);
+    }).catch(() => {});
+  }
   playerStatus(`${candidate.source}${video.videoHeight ? ` · ${formatQuality(video.videoHeight)}` : ''}`);
 });
 video.addEventListener('resize', () => {

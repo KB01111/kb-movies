@@ -32,7 +32,13 @@ On Windows 11 the window uses a translucent Mica title bar and sidebar with nati
 - Background compatibility checks reuse the pinned MIT-licensed FMHY WebStream engine. The app checks at most 16 on-demand hosts per batch, with four concurrent requests and cached results. Newly recognized hosts and mirrors are eligible for lookup while their entries remain in FMHY. The remaining listings can be opened in the default browser from Sources.
 - Movies and episodes play in the KB Movies player. Custom adapters and FMHY supply direct streams, and the app can also discover media from supported Rive embeds, mirrors, and provider watch pages. Direct streams are ranked by measured resolution. Slower checks can add sources while playback is underway.
 - Direct player controls include source, quality, subtitle (with remembered language), audio track, and playback speed selectors, plus keyboard shortcuts (`Space`/`K` play/pause, `←`/`→` or `J`/`L` seek ±10s, `↑`/`↓` volume, `M` mute, `C` subtitles, `N` next episode, `F` fullscreen).
-- The player searches OpenSubtitles for a matching subtitle as soon as playback starts, adds it to the subtitle menu, and selects English by default (or the language you last picked). A stream's own subtitle track is used as a timing reference to correct a constant offset and a 23.976/24/25 fps mismatch automatically. Set `OPENSUBTITLES_API_KEY`, and optionally `OPENSUBTITLES_USERNAME` and `OPENSUBTITLES_PASSWORD`, to use the current OpenSubtitles REST API; without a key the public legacy endpoint is used.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9a201323f8d37594f4c61007488747371cef2f7ab0df5fe21c836798fb0b8b7d -->
+
+- The player searches OpenSubtitles for a matching subtitle as soon as playback starts, adds it to the subtitle menu, and selects English by default (or the language you last picked). A stream's own subtitle track is used as a timing reference to correct a constant offset and a 23.976/24/25 fps mismatch automatically. Set `OPENSUBTITLES_API_KEY` to search the current OpenSubtitles REST API. Modern downloads also require `OPENSUBTITLES_USERNAME` and `OPENSUBTITLES_PASSWORD` to obtain a user token. If a modern subtitle cannot be downloaded or used, the player tries the public legacy endpoint. Without a key, it uses only the legacy endpoint.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Installed builds check GitHub Releases automatically, display an in-app update banner when a newer version is ready, and support manual update checks from the sidebar.
 - Media discovery runs in a hidden sandbox with Ghostery ad and tracker filters. The player skips HLS interstitials signaled as separate assets. Ads baked into the video can still play. Sources that require interactive verification, DRM, or unsupported players can fail over to another source.
 
