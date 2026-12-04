@@ -28,7 +28,13 @@ function parseAirDate(value) {
   if (typeof value === 'string') {
     const dateOnly = /^\s*(\d{4})-(\d{2})-(\d{2})\s*$/.exec(value);
     if (dateOnly) {
-      return new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3])).getTime();
+      const year = Number(dateOnly[1]);
+      const month = Number(dateOnly[2]);
+      const day = Number(dateOnly[3]);
+      const date = new Date(year, month - 1, day);
+      return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+        ? date.getTime()
+        : null;
     }
   }
   const parsed = Date.parse(value ?? '');

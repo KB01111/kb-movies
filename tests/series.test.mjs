@@ -89,6 +89,19 @@ test('date-only air dates keep their calendar day in the local time zone', () =>
   assert.equal(episode.aired, new Date(2026, 11, 4).getTime());
 });
 
+test('out-of-range date-only air dates are not rolled into another day', () => {
+  const episodes = normalizeEpisodes('tt1234567', [
+    { id: 'tt1234567:1:1', season: 1, number: 1, firstAired: '2026-02-29' },
+    { id: 'tt1234567:1:2', season: 1, number: 2, firstAired: '2026-04-31' },
+    { id: 'tt1234567:1:3', season: 1, number: 3, firstAired: '2026-12-04' },
+    { id: 'tt1234567:1:4', season: 1, number: 4, firstAired: '2024-02-29' },
+  ]);
+  assert.equal(episodes[0].aired, null);
+  assert.equal(episodes[1].aired, null);
+  assert.equal(episodes[2].aired, new Date(2026, 11, 4).getTime());
+  assert.equal(episodes[3].aired, new Date(2024, 1, 29).getTime());
+});
+
 test('a series refreshes when an episode release day or air time arrives', () => {
   const aired = new Date(2026, 11, 4, 11, 0, 0).getTime();
   const dayStart = new Date(2026, 11, 4).getTime();
