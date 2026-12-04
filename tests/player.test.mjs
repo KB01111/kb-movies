@@ -52,7 +52,10 @@ video/index.m3u8`, upstream, relay);
 #EXTINF:6.0,
 ../chunk.bin`, new URL(mapped[1].url), relay);
   assert.match(master, /URI="http:\/\/127\.0\.0\.1\/signed\/1"/);
+  assert.match(variant, /#EXT-X-KEY:METHOD=AES-128,URI="http:\/\/127\.0\.0\.1\/signed\/3"/);
+  assert.match(variant, /#EXT-X-MAP:URI="http:\/\/127\.0\.0\.1\/signed\/4"/);
   assert.match(variant, /#EXT-X-BYTERANGE:32000@0/);
+  assert.match(variant, /#EXTINF:6\.0,\nhttp:\/\/127\.0\.0\.1\/signed\/5/);
   assert.deepEqual(mapped, [
     { url: 'https://cdn.example.com/show/captions/en.m3u8', kind: 'playlist', format: 'vtt' },
     { url: 'https://cdn.example.com/show/video/index.m3u8', kind: 'playlist' },
