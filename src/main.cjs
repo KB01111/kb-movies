@@ -118,10 +118,12 @@ async function launch() {
   let subtitleController = null;
   const maintenance = new AbortController();
   let maintenanceTask;
+  let lastMaintenance = 0;
   let fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
 
   function maintainSources() {
     if (maintenanceTask || maintenance.signal.aborted) return;
+    lastMaintenance = Date.now();
     maintenanceTask = (async () => {
       const snapshot = await catalog.sources.sync();
       if (snapshot.checked) {
@@ -550,6 +552,9 @@ async function launch() {
     findController = controller;
     closeSiteView();
     active = null;
+    // A title opened long after the last sweep gets a fresh source check in the
+    // background so newly healthy adapters are pulling by the next play.
+    if (Date.now() - lastMaintenance > 30 * 60_000) maintainSources();
     const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
     const earlySources = [];

@@ -934,19 +934,19 @@ function createSubtitleService({
   }
 
   async function tryCandidates(provider, candidates, ranking, context, language) {
-    for (const candidate of chooseCandidate(candidates, ranking)) {
+    async function evaluate(candidate) {
       if (context.signal?.aborted) return null;
       const raw = await download(provider, candidate, context.signal).catch(() => '');
-      if (!raw) continue;
+      if (!raw) return null;
       if (context.signal?.aborted) return null;
       const cues = parseSubtitleCues(raw);
-      if (!cues.length) continue;
+      if (!cues.length) return null;
       const sync = await align(cues, candidate, context);
       if (context.signal?.aborted) return null;
       const timed = transformCues(cues, sync);
-      if (!timed.length) continue;
+      if (!timed.length) return null;
       const text = cuesToVtt(timed);
-      if (Buffer.byteLength(text) > MAX_VTT_BYTES) continue;
+      if (Buffer.byteLength(text) > MAX_VTT_BYTES) return null;
       const label = `${languageName(language)}${candidate.hearingImpaired ? ' (SDH)' : ''} · OpenSubtitles`;
       return {
         text,
@@ -960,7 +960,35 @@ function createSubtitleService({
         syncSource: sync.source,
       };
     }
-    return null;
+
+    const ordered = chooseCandidate(candidates, ranking);
+    if (!context.references.length) {
+      // Without a reference track there is nothing to compare candidates
+      // against, so keep the fast path: the first usable result wins.
+      for (const candidate of ordered) {
+        if (context.signal?.aborted) return null;
+        const result = await evaluate(candidate);
+        if (result) return result;
+      }
+      return null;
+    }
+
+    // With a reference track, a later candidate may sync much better than an
+    // earlier one, so evaluate up to three and keep the best alignment.
+    let best = null;
+    for (const candidate of ordered.slice(0, 3)) {
+      if (context.signal?.aborted) return null;
+      const result = await evaluate(candidate);
+      if (context.signal?.aborted) return null;
+      if (!result) continue;
+      if (result.synced && result.score >= 0.9) return result;
+      const better = !best
+        || (result.synced && !best.synced)
+        || (result.synced === best.synced && (result.score || 0) > (best.score || 0));
+      // Ties keep the earlier candidate, preserving metadata rank as tiebreak.
+      if (better) best = result;
+    }
+    return best;
   }
 
   async function resolve(target, language, context, key) {

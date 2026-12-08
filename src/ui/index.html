@@ -132,8 +132,28 @@
     </div>
     <div class="player-controls">
       <label>Source <select id="source-select" disabled></select></label>
+      <button id="source-block" type="button" class="delay-button" title="Hide this source from automatic selection" disabled>Block source</button>
       <label>Quality <select id="quality-select" disabled><option value="-1">Auto</option></select></label>
       <label id="subtitle-label" hidden>Subtitles <select id="subtitle-select"><option value="-1">Off</option></select></label>
+      <span id="subtitle-delay-label" class="delay-group" hidden>
+        <span>Timing</span>
+        <span class="delay-controls">
+          <button type="button" class="delay-button" data-delay="-0.5" title="Subtitles 0.5s earlier">−0.5s</button>
+          <button type="button" class="delay-button" data-delay="-0.1" title="Subtitles 0.1s earlier">−0.1s</button>
+          <button type="button" class="delay-button" id="subtitle-delay-reset" title="Reset subtitle timing">Reset</button>
+          <button type="button" class="delay-button" data-delay="0.1" title="Subtitles 0.1s later">+0.1s</button>
+          <button type="button" class="delay-button" data-delay="0.5" title="Subtitles 0.5s later">+0.5s</button>
+          <output id="subtitle-delay-value" aria-live="polite">0.0s</output>
+        </span>
+      </span>
+      <label id="subtitle-size-label" hidden>Text size
+        <select id="subtitle-size-select">
+          <option value="small">Small</option>
+          <option value="medium" selected>Medium</option>
+          <option value="large">Large</option>
+          <option value="xlarge">Extra large</option>
+        </select>
+      </label>
       <label id="audio-label" hidden>Audio <select id="audio-select"></select></label>
       <label id="speed-label" hidden>Speed <select id="speed-select">
         <option value="0.75">0.75×</option>

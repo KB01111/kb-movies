@@ -595,3 +595,60 @@ test('distinct stream references and durations produce separate timing results',
   assert.equal(heuristic.syncSource, 'fps');
   assert.equal(sameDuration.scale, 1);
 });
+
+test('reference alignment prefers a later candidate that syncs better than the first', async () => {
+  const reference = dialogue();
+  const downloads = [];
+  const service = createSubtitleService({
+    apiKey: '',
+    request: async url => {
+      if (url.includes('/search/')) {
+        return json([
+          { ...legacyId(1), SubDownloadsCnt: '50000' },
+          { ...legacyId(2), SubDownloadsCnt: '100' },
+        ]);
+      }
+      if (url.endsWith('/1.srt')) {
+        downloads.push('first');
+        return subtitleBytes(Array.from({ length: 40 }, (_, index) => ({
+          start: index * 97 + 11, end: index * 97 + 13, text: `Wrong ${index}`,
+        })));
+      }
+      if (url.endsWith('/2.srt')) {
+        downloads.push('second');
+        return subtitleBytes(dialogue({ offset: 4.25 }));
+      }
+      throw new Error(`unexpected request ${url}`);
+    },
+  });
+  const result = await service.find({
+    title: { title: 'Test' }, language: 'en', references: [vtt(reference)],
+  });
+  assert.ok(result);
+  assert.equal(result.synced, true);
+  assert.equal(result.syncSource, 'reference');
+  assert.ok(Math.abs(result.offset + 4.25) <= 0.25, `offset ${result.offset}`);
+  assert.doesNotMatch(result.text, /Wrong/);
+  assert.deepEqual(downloads, ['first', 'second']);
+});
+
+test('without references the first usable candidate still wins', async () => {
+  const service = createSubtitleService({
+    apiKey: '',
+    request: async url => {
+      if (url.includes('/search/')) {
+        return json([
+          { ...legacyId(1), SubDownloadsCnt: '50000' },
+          { ...legacyId(2), SubDownloadsCnt: '100' },
+        ]);
+      }
+      if (url.endsWith('/1.srt')) return subtitleBytes([{ start: 1, end: 3, text: 'First candidate' }]);
+      if (url.endsWith('/2.srt')) return subtitleBytes(dialogue({ offset: 4.25 }));
+      throw new Error(`unexpected request ${url}`);
+    },
+  });
+  const result = await service.find({ title: { title: 'Test' }, language: 'en', references: [] });
+  assert.ok(result);
+  assert.match(result.text, /First candidate/);
+  assert.equal(result.syncSource, 'none');
+});

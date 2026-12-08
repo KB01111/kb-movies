@@ -82,7 +82,9 @@ function createAdapterChecks() {
     maxRequests: 1, maxBytes: 512 * 1024, deadlineMs: 4000,
   });
   return async (sites, probes, signal, save) => {
-    const batch = nextAdapterChecks(sites, seeds, probes, Date.now(), 16);
+    // Check a wide batch each cycle so every compatible source is revalidated
+    // within minutes instead of days; transport concurrency stays at 4.
+    const batch = nextAdapterChecks(sites, seeds, probes, Date.now(), 48);
     for (let offset = 0; offset < batch.length && !signal.aborted; offset += 4) {
       await Promise.all(batch.slice(offset, offset + 4).map(async site => {
         const source = { ...toRecord(site, 'probe', Date.now()), status: 'unknown' };

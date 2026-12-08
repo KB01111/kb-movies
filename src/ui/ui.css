@@ -409,6 +409,17 @@ dialog[open]::backdrop { animation: fade .25s ease; }
 .player-controls label { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--soft); }
 .player-controls select { max-width: 280px; }
 .toggle input { width: 15px; height: 15px; accent-color: var(--accent); }
+.delay-group { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--soft); }
+.delay-controls { display: inline-flex; align-items: center; gap: 4px; }
+.delay-button { height: 26px; padding: 0 9px; border: 1px solid var(--line-strong); border-radius: 6px; background: #1f2430; color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; }
+.delay-button:hover:not(:disabled) { background: #2a3140; }
+.delay-button:disabled { opacity: .45; cursor: default; }
+.delay-button.active { border-color: var(--accent); color: var(--accent); }
+#subtitle-delay-value { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; color: var(--text); }
+#screen[data-subtitle-size="small"] video::cue { font-size: 85%; }
+#screen[data-subtitle-size="medium"] video::cue { font-size: 100%; }
+#screen[data-subtitle-size="large"] video::cue { font-size: 130%; }
+#screen[data-subtitle-size="xlarge"] video::cue { font-size: 160%; }
 
 /* In-App Site Browser */
 #site-browser {
