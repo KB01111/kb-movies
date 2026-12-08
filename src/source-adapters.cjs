@@ -89,7 +89,9 @@ function createAdapterChecks() {
       await Promise.all(batch.slice(offset, offset + 4).map(async site => {
         const source = { ...toRecord(site, 'probe', Date.now()), status: 'unknown' };
         const result = await runner.recognize(source, signal).catch(() => null);
-        if (!signal.aborted) save(site.domain, Date.now(), result?.type === 'matched' ? result.match.familyId : null);
+        if (signal.aborted) return;
+        if (result?.type === 'matched') save(site.domain, Date.now(), result.match.familyId);
+        else if (result?.failure?.code === 'UNSUPPORTED_SOURCE_PATTERN') save(site.domain, Date.now(), null);
       }));
     }
   };

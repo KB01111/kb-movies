@@ -957,6 +957,7 @@ function createSubtitleService({
         scale: sync.scale,
         score: sync.dice,
         synced: Boolean(sync.confident),
+        identityConfirmed: Boolean(sync.identityConfirmed),
         syncSource: sync.source,
       };
     }
@@ -981,10 +982,11 @@ function createSubtitleService({
       const result = await evaluate(candidate);
       if (context.signal?.aborted) return null;
       if (!result) continue;
-      if (result.synced && result.score >= 0.9) return result;
+      const verified = result.synced || result.identityConfirmed;
+      const bestVerified = best?.synced || best?.identityConfirmed;
       const better = !best
-        || (result.synced && !best.synced)
-        || (result.synced === best.synced && (result.score || 0) > (best.score || 0));
+        || (verified && !bestVerified)
+        || (verified === bestVerified && (result.score || 0) > (best.score || 0));
       // Ties keep the earlier candidate, preserving metadata rank as tiebreak.
       if (better) best = result;
     }

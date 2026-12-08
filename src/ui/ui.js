@@ -1119,27 +1119,34 @@ function subtitleTimingFor(track) {
   return timing;
 }
 
+function applyCueDelay(cue, timing) {
+  let original = timing.originals.get(cue);
+  if (!original) {
+    original = { start: cue.startTime, end: cue.endTime };
+    timing.originals.set(cue, original);
+  }
+  const start = timing.delay ? Math.max(0, original.start + timing.delay) : original.start;
+  const end = timing.delay ? Math.max(start, original.end + timing.delay) : original.end;
+  if (cue.startTime !== start) cue.startTime = start;
+  if (cue.endTime !== end) cue.endTime = end;
+}
+
 function applySubtitleDelay(track) {
   const timing = subtitleTiming.get(track);
-  if (!timing || !track?.cues) return;
-  for (const cue of Array.from(track.cues)) {
-    let original = timing.originals.get(cue);
-    if (!original) {
-      original = { start: cue.startTime, end: cue.endTime };
-      timing.originals.set(cue, original);
-    }
-    const start = Math.max(0, original.start + timing.delay);
-    cue.startTime = start;
-    cue.endTime = Math.max(start + 0.2, original.end + timing.delay);
-  }
+  if (!timing || !track.cues) return;
+  for (const cue of Array.from(track.cues)) applyCueDelay(cue, timing);
 }
 
 function bindSubtitleTiming(track) {
   if (!track || subtitleTimingBound.has(track)) return;
   subtitleTimingBound.add(track);
-  track.addEventListener?.('addcue', () => {
-    if (track.mode === 'showing') applySubtitleDelay(track);
-  });
+  // Hls.js inserts cues through addCue(), which does not emit an addcue event.
+  const addCue = track.addCue;
+  track.addCue = function (cue) {
+    addCue.call(this, cue);
+    const timing = subtitleTiming.get(this);
+    if (timing?.delay) applyCueDelay(cue, timing);
+  };
 }
 
 function showingSubtitleTrack() {
@@ -1316,12 +1323,15 @@ function hlsSubtitleReference(current, timeoutMs = 1500) {
     });
   }
   const serialize = () => {
+    const originals = subtitleTiming.get(track)?.originals;
     const cues = [...(track.cues || [])]
       .filter(cue => Number.isFinite(cue.startTime) && Number.isFinite(cue.endTime))
       .slice(0, 4000);
     if (!cues.length) return '';
-    return `WEBVTT\n\n${cues.map(cue =>
-      `${vttTime(cue.startTime)} --> ${vttTime(cue.endTime)}\n${String(cue.text || '').slice(0, 4000)}`).join('\n\n')}`;
+    return `WEBVTT\n\n${cues.map(cue => {
+      const original = originals?.get(cue);
+      return `${vttTime(original?.start ?? cue.startTime)} --> ${vttTime(original?.end ?? cue.endTime)}\n${String(cue.text || '').slice(0, 4000)}`;
+    }).join('\n\n')}`;
   };
   if (track.cues?.length) return Promise.resolve(serialize());
   return new Promise(resolve => {

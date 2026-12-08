@@ -632,6 +632,34 @@ test('reference alignment prefers a later candidate that syncs better than the f
   assert.deepEqual(downloads, ['first', 'second']);
 });
 
+test('a perfect identity match beats a lower scoring corrected candidate', async () => {
+  const reference = dialogue();
+  const shifted = dialogue({ offset: 4.25 }).slice(0, 380);
+  const correction = estimateSync(shifted, reference);
+  assert.equal(correction.confident, true);
+  assert.ok(correction.dice >= 0.9 && correction.dice < 1);
+
+  const downloads = [];
+  const service = createSubtitleService({
+    apiKey: '',
+    request: async url => {
+      if (url.includes('/search/')) return json([
+        { ...legacyId(1), SubDownloadsCnt: '50000' },
+        { ...legacyId(2), SubDownloadsCnt: '100' },
+      ]);
+      downloads.push(new URL(url).pathname);
+      if (url.endsWith('/1.srt')) return subtitleBytes(reference);
+      if (url.endsWith('/2.srt')) return subtitleBytes(shifted);
+      throw new Error(`unexpected request ${url}`);
+    },
+  });
+  const result = await service.find({ title: { title: 'Test' }, references: [vtt(reference)] });
+  assert.deepEqual(downloads, ['/1.srt', '/2.srt']);
+  assert.equal(result.identityConfirmed, true);
+  assert.equal(result.score, 1);
+  assert.equal(result.offset, 0);
+});
+
 test('without references the first usable candidate still wins', async () => {
   const service = createSubtitleService({
     apiKey: '',
