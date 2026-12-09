@@ -41,6 +41,11 @@ test('titles without a TMDB id or with a malformed episode produce no embeds', (
   assert.deepEqual(buildEmbedSources({ tmdbId: 0 }), []);
   assert.deepEqual(buildEmbedSources({ tmdbId: 1399, episode: { season: 1, episode: 0 } }), []);
   assert.deepEqual(buildEmbedSources({ tmdbId: 1399, episode: { season: 'x', episode: 1 } }), []);
+  // Number(null) is 0, but a missing season is not the explicit specials season.
+  assert.deepEqual(buildEmbedSources({ tmdbId: 1399, episode: { season: null, episode: 1 } }), []);
+  assert.deepEqual(buildEmbedSources({ tmdbId: 1399, episode: { episode: 1 } }), []);
+  const specials = buildEmbedSources({ tmdbId: 1399, episode: { season: 0, episode: 1 } });
+  assert.equal(specials.find(item => item.source === 'VidFast')?.url, 'https://vidfast.vc/tv/1399/0/1');
 });
 
 test('a host is benched after consecutive failures, rotates to the next domain, and returns after the cooldown', () => {
@@ -90,6 +95,21 @@ test('registry embeds keep their health key through embedSources and rank after 
   assert.ok(embeds.every(item => item.healthKey));
   const direct = { type: 'hls', url: 'https://cdn.example/a.m3u8', height: 1080 };
   assert.equal(rankSources([...embeds, direct])[0], direct);
+});
+
+test('health entries round-trip through settings and keep their bench deadline', () => {
+  let now = 5_000;
+  const health = new EmbedHealth({ threshold: 1, cooldownMs: 10_000, now: () => now });
+  const key = healthKey('vidfast', 'vidfast.vc');
+  health.recordSuccess(key, 1200);
+  health.recordFailure(key);
+  assert.equal(health.isBenched(key), true);
+
+  const restored = new EmbedHealth({ threshold: 1, cooldownMs: 10_000, now: () => now, entries: health.toJSON() });
+  assert.equal(restored.isBenched(key), true);
+  assert.equal(restored.latency(key), 1200);
+  now += 10_001;
+  assert.equal(restored.isBenched(key), false);
 });
 
 test('custom embeds retain their identity while sharing the registry host bench', () => {

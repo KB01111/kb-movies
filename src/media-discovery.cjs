@@ -90,10 +90,16 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
     callback({});
     const state = probe;
     if (!state || details.webContentsId !== state.contents.id) return;
-    if (details.resourceType === 'mainFrame' &&
-        (details.statusCode >= 400 || header(details.responseHeaders, 'cf-mitigated') === 'challenge')) {
-      queueMicrotask(() => state.finish(null));
-      return;
+    if (details.resourceType === 'mainFrame') {
+      const challenge = header(details.responseHeaders, 'cf-mitigated') === 'challenge';
+      if (details.statusCode >= 400 || challenge) {
+        // A challenge is host-level but not proof the host is dead, so it does
+        // not count toward benching; only transport/first-frame failures do.
+        state.mainFrame = challenge ? 'challenge' : 'error';
+        queueMicrotask(() => state.finish(null));
+        return;
+      }
+      state.mainFrame = 'ok';
     }
     const headers = state.headers.get(details.id) || {};
     state.headers.delete(details.id);
@@ -127,7 +133,8 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
       const checks = new AbortController();
       const state = {
         source, contents, signal: checks.signal, hosts: new Map(), headers: new Map(), candidates: new Map(),
-        host: url.hostname.replace(/^www\./, ''), directLink: FILE_EXTENSION.test(url.pathname) || HLS_EXTENSION.test(url.pathname),
+        host: url.hostname.replace(/^www\./, ''), mainFrame: 'pending',
+        directLink: FILE_EXTENSION.test(url.pathname) || HLS_EXTENSION.test(url.pathname),
         finish(result) {
           if (probe !== state) return;
           probe = null;
@@ -135,7 +142,9 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
           clearInterval(poll);
           deadline.removeEventListener('abort', abort);
           if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
-          resolve(result);
+          // A page that loaded fine but had no playable media is a title miss,
+          // not a dead host, so it must not count toward a global bench.
+          resolve({ media: result || null, hostFailure: !result && state.mainFrame !== 'ok' && state.mainFrame !== 'challenge' });
         },
       };
       probe = state;

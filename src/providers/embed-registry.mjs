@@ -82,11 +82,24 @@ const THREE_HOURS_MS = 3 * 60 * 60_000;
 // `cooldownMs`; the first attempt after the cooldown either clears it (success)
 // or benches it again straight away (one more failure).
 export class EmbedHealth {
-  constructor({ threshold = 3, cooldownMs = THREE_HOURS_MS, now = Date.now } = {}) {
+  constructor({ threshold = 3, cooldownMs = THREE_HOURS_MS, now = Date.now, entries = null } = {}) {
     this.threshold = threshold;
     this.cooldownMs = cooldownMs;
     this.now = now;
     this.entries = new Map();
+    for (const [key, value] of Object.entries(entries || {})) {
+      if (!value || typeof value !== 'object') continue;
+      this.entries.set(key, {
+        failures: Number.isSafeInteger(value.failures) && value.failures > 0 ? value.failures : 0,
+        latency: Number.isFinite(value.latency) && value.latency > 0 ? value.latency : null,
+        benchedAt: Number.isFinite(value.benchedAt) && value.benchedAt > 0 ? value.benchedAt : 0,
+      });
+    }
+  }
+
+  // Round-trips through the settings store so a three-hour bench survives restarts.
+  toJSON() {
+    return Object.fromEntries(this.entries);
   }
 
   recordSuccess(key, elapsedMs) {
@@ -130,9 +143,14 @@ export function healthKey(providerId, host) {
 // verified before unverified, then measured load time, then registry order.
 export function buildEmbedSources({ tmdbId, episode = null, health = null, providers = EMBED_PROVIDERS } = {}) {
   if (!Number.isSafeInteger(tmdbId) || tmdbId <= 0) return [];
-  const season = Number(episode?.season);
-  const number = Number(episode?.episode);
-  if (episode && (!Number.isSafeInteger(season) || season < 0 || !Number.isSafeInteger(number) || number < 1)) return [];
+  const rawSeason = episode?.season;
+  const rawNumber = episode?.episode;
+  // Reject missing values before Number() turns null into a valid zero.
+  const season = Number(rawSeason);
+  const number = Number(rawNumber);
+  if (episode && (rawSeason === null || rawSeason === undefined || rawSeason === '' ||
+      rawNumber === null || rawNumber === undefined || rawNumber === '' ||
+      !Number.isSafeInteger(season) || season < 0 || !Number.isSafeInteger(number) || number < 1)) return [];
   const values = { tmdb: tmdbId, season, episode: number };
 
   const candidates = [];
@@ -150,6 +168,7 @@ export function buildEmbedSources({ tmdbId, episode = null, health = null, provi
         type: 'embed',
         host,
         domain: host,
+        providerId: provider.id,
         healthKey: key,
         height: 0,
         source: provider.name,
