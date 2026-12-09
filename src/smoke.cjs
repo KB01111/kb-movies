@@ -24,7 +24,7 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
   const sources = catalog.sources.current().items;
   const sample = new Set(['Atlantic', 'CinemaOS', 'Movy', 'MovieNerds', 'Flyflix', 'Primeshows']);
   await resolver.inspect(sources.filter(site => sample.has(site.listingName)), catalog.probes(),
-    AbortSignal.timeout(25_000), (domain, checked, family) => catalog.saveProbe.run(domain, checked, family));
+    AbortSignal.timeout(25_000), (domain, checked, family, retry) => catalog.saveProbe.run(domain, checked, family, retry ?? null));
 
   async function until(script, timeout, label) {
     const expires = Date.now() + timeout;

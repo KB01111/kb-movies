@@ -90,8 +90,16 @@ function createAdapterChecks() {
         const source = { ...toRecord(site, 'probe', Date.now()), status: 'unknown' };
         const result = await runner.recognize(source, signal).catch(() => null);
         if (signal.aborted) return;
-        if (result?.type === 'matched') save(site.domain, Date.now(), result.match.familyId);
-        else if (result?.failure?.code === 'UNSUPPORTED_SOURCE_PATTERN') save(site.domain, Date.now(), null);
+        const now = Date.now();
+        if (result?.type === 'matched') save(site.domain, now, result.match.familyId, null);
+        else if (result?.failure?.code === 'UNSUPPORTED_SOURCE_PATTERN') save(site.domain, now, null, null);
+        else {
+          // Inconclusive probes keep their previous family so playback does not
+          // lose a matched source, but record the check so the batch rotates on
+          // instead of rescanning the same 48 domains forever. The explicit retry
+          // time brings a transiently failing host back in a later cycle.
+          save(site.domain, now, probes.get(site.domain)?.family ?? null, now + 60 * 60_000);
+        }
       }));
     }
   };

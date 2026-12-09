@@ -1277,6 +1277,12 @@ function appendSubtitleTracks(subtitles, { autoSelect = true } = {}) {
         release: subtitle.release ? String(subtitle.release).slice(0, 200) : '',
         sync: corrections.length ? `Auto-synced (${corrections.join(', ')})` : '',
       });
+      // The browser inserts cues for external tracks internally, bypassing the
+      // addCue wrapper, so reapply a delay the viewer set before the load ended.
+      track.addEventListener('load', () => {
+        bindSubtitleTiming(textTrack);
+        applySubtitleDelay(textTrack);
+      });
     }
     added = true;
   }
@@ -1511,15 +1517,19 @@ function resetVideo() {
 function advance(state, index) {
   if (playback !== state || state.index !== index || state.failed.has(index)) return;
   state.failed.add(index);
-  const available = position => !state.failed.has(position);
-  let next = state.candidates.findIndex((source, position) => available(position) && !isBlockedSource(source));
-  if (next < 0) next = state.candidates.findIndex((_, position) => available(position));
+  const next = state.candidates.findIndex((source, position) =>
+    !state.failed.has(position) && !isBlockedSource(source));
   if (next >= 0) {
+    state.manualSelection = false;
     void selectSource(state, next);
   } else {
     state.exhausted = true;
     resetVideo();
-    playerStatus('No playable stream', 'The sources checked so far did not provide a stream the player could open.', false);
+    const blockedRemaining = state.candidates.some((source, position) =>
+      !state.failed.has(position) && isBlockedSource(source));
+    playerStatus('No playable stream', blockedRemaining
+      ? 'Every remaining source is blocked. Unblock a source to try it again.'
+      : 'The sources checked so far did not provide a stream the player could open.', false);
   }
 }
 
@@ -1547,7 +1557,7 @@ async function selectSource(state, index) {
     if (!current()) return;
     if (!candidate) throw new Error('No playable media found.');
     state.candidates[index] = candidate;
-    sources.options[index].text = formatSourceOption(candidate);
+    sources.options[index].text = sourceOptionText(candidate);
     playerStatus(`Connecting to ${candidate.source}`, 'Starting playback…');
     deadline = setTimeout(() => advance(state, index), 16_000);
     video.hidden = false;
@@ -1683,7 +1693,7 @@ async function play(movie, episode = null, preferredProvider = null) {
   const state = {
     movie, episode, key: episode?.key ?? movie.id,
     index: -1, candidates: [], pendingSources: [], failed: new Set(), started: false, resume: null, next: null,
-    subtitleLookup: null, subtitleReference: '',
+    subtitleLookup: null, subtitleReference: '', manualSelection: false,
   };
   playback = state;
   lastProgress = 0;
@@ -1719,7 +1729,12 @@ async function play(movie, episode = null, preferredProvider = null) {
     if (preferred < 0 || isBlockedSource(state.candidates[preferred])) {
       preferred = state.candidates.findIndex(source => !isBlockedSource(source));
     }
-    await selectSource(state, Math.max(0, preferred));
+    if (preferred < 0) {
+      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+      return;
+    }
+    state.manualSelection = false;
+    await selectSource(state, preferred);
   } catch {
     if (playback === state) playerStatus('Unable to look up sources', 'Close the player and try again.', false);
   }
@@ -2028,7 +2043,9 @@ player.addEventListener('cancel', event => {
 });
 player.addEventListener('close', finishPlayback);
 sources.addEventListener('change', () => {
-  if (playback) void selectSource(playback, Number(sources.value));
+  if (!playback) return;
+  playback.manualSelection = true;
+  void selectSource(playback, Number(sources.value));
 });
 qualities.addEventListener('change', () => {
   qualityPinned = true;
@@ -2224,8 +2241,25 @@ api.onSources?.(payload => {
   sources.disabled = false;
   syncSourceBlockButton();
   if (playback.exhausted || playback.index < 0) {
+    const appended = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
+    const fallback = appended >= 0 ? appended : playback.candidates.findIndex(source => !isBlockedSource(source));
+    if (fallback >= 0) {
+      playback.manualSelection = false;
+      void selectSource(playback, fallback);
+    } else {
+      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+    }
+    return;
+  }
+  // A blocked source only starts when the viewer picked it. If an unblocked
+  // alternative arrives while that is playing, switch to it.
+  const current = playback.candidates[playback.index];
+  if (current && isBlockedSource(current) && !playback.manualSelection) {
     const next = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
-    void selectSource(playback, next >= 0 ? next : startIndex);
+    if (next >= 0) {
+      playback.manualSelection = false;
+      void selectSource(playback, next);
+    }
   }
 });
 

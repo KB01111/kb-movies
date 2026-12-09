@@ -128,7 +128,7 @@ async function launch() {
       const snapshot = await catalog.sources.sync();
       if (snapshot.checked) {
         await resolver.inspect(snapshot.items, catalog.probes(), maintenance.signal,
-          (domain, checked, family) => catalog.saveProbe.run(domain, checked, family));
+          (domain, checked, family, retry) => catalog.saveProbe.run(domain, checked, family, retry ?? null));
       }
     })().catch(() => {
       // The sync cache records the retry deadline and retains the prior directory.
