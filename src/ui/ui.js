@@ -62,6 +62,9 @@ let subtitleSelectionGeneration = 0;
 let qualityPinned = false;
 let blockedSourceDomains = loadBlockedSourceDomains();
 let siteState = { open: false, url: '', title: '', loading: false, canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false };
+let playerSeries;
+let theatreTimer;
+let fullscreenPending = false;
 
 function element(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -964,6 +967,24 @@ function showDetails(movie) {
   else void loadMovieDetails(movie);
 }
 
+function scheduleTheatreHide() {
+  clearTimeout(theatreTimer);
+  theatreTimer = setTimeout(() => {
+    if (!isPlayerFullscreen() || !player.open || video.hidden || video.paused) return;
+    if (player.querySelector('.player-header:hover, .player-controls:hover')) {
+      scheduleTheatreHide();
+      return;
+    }
+    player.classList.add('theatre-idle');
+  }, 2800);
+}
+
+function noteTheatreActivity() {
+  if (!isPlayerFullscreen() || !player.open) return;
+  player.classList.remove('theatre-idle');
+  scheduleTheatreHide();
+}
+
 function isPlayerFullscreen() {
   return Boolean(document.fullscreenElement || mainFullscreen);
 }
@@ -973,26 +994,35 @@ function syncFullscreenUi() {
   document.documentElement.classList.toggle('player-fullscreen', Boolean(active || siteState.fullscreen));
   const use = $('player-fullscreen').querySelector('use');
   if (use) use.setAttribute('href', active ? '#i-compress' : '#i-expand');
+  if (active && player.open) {
+    noteTheatreActivity();
+  } else {
+    clearTimeout(theatreTimer);
+    theatreTimer = undefined;
+    player.classList.remove('theatre-idle');
+  }
 }
 
 async function togglePlayerFullscreen(force) {
   if (!player.open) return;
   const want = typeof force === 'boolean' ? force : !isPlayerFullscreen();
-  const isDirectVideo = !video.hidden;
-  if (isDirectVideo) {
-    try {
-      if (want) {
-        if (!document.fullscreenElement) await video.requestFullscreen();
-      } else if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      }
-      if (!want && mainFullscreen) await api.setFullscreen(false);
-      return;
-    } catch {
-      // Fallback to Electron window fullscreen if HTML5 video fullscreen is unavailable.
-    }
+  if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+  // Use the app window fullscreen so the player chrome (episode/season,
+  // subtitles, sources) stays usable for both movies and series.
+  const accepted = await api.setFullscreen(want).catch(() => false);
+  if (!want) {
+    fullscreenPending = false;
+    mainFullscreen = false;
+    syncFullscreenUi();
+    return;
   }
-  await api.setFullscreen(want).catch(() => {});
+  if (accepted === false) {
+    // Sources are still resolving; enter theatre as soon as playback starts.
+    fullscreenPending = true;
+    return;
+  }
+  mainFullscreen = true;
+  syncFullscreenUi();
 }
 
 function playerStatus(text, message = '', busy = true, actionNode = null) {
@@ -1606,6 +1636,47 @@ async function selectSource(state, index) {
   }
 }
 
+function renderPlayerEpisodes(season, preferredKey) {
+  const select = $('player-episode-select');
+  const episodes = (playerSeries?.details?.episodes || []).filter(item => item.season === season);
+  select.replaceChildren(...episodes.map(item => {
+    const option = new Option(`${item.episode}. ${item.title}`, item.key);
+    option.disabled = !item.playable;
+    return option;
+  }));
+  if (preferredKey && episodes.some(item => item.key === preferredKey)) select.value = preferredKey;
+  $('player-episode-label').hidden = !episodes.length;
+}
+
+async function syncPlayerEpisodes(movie, episode) {
+  const seasonLabel = $('player-season-label');
+  const episodeLabel = $('player-episode-label');
+  if (!episode || movie.type !== 'series') {
+    seasonLabel.hidden = true;
+    episodeLabel.hidden = true;
+    return;
+  }
+  if (playerSeries?.id !== movie.id || !playerSeries.details) {
+    playerSeries = { id: movie.id, details: null };
+    try {
+      const details = await api.seriesDetails(movie.id);
+      if (playerSeries?.id === movie.id) playerSeries.details = details;
+    } catch {
+      if (playerSeries?.id === movie.id) playerSeries = null;
+      return;
+    }
+  }
+  if (playback?.movie !== movie) return;
+  const details = playerSeries?.details;
+  if (!details) return;
+  const seasons = [...new Set(details.episodes.map(item => item.season))];
+  const seasonSelect = $('player-season-select');
+  seasonSelect.replaceChildren(...seasons.map(season => new Option(season ? `Season ${season}` : 'Specials', season)));
+  seasonSelect.value = String(episode.season);
+  seasonLabel.hidden = false;
+  renderPlayerEpisodes(episode.season, episode.key);
+}
+
 async function play(movie, episode = null, preferredProvider = null) {
   if (details.open) details.close();
   if (siteDialog.open) siteDialog.close();
@@ -1617,6 +1688,7 @@ async function play(movie, episode = null, preferredProvider = null) {
   playback = state;
   lastProgress = 0;
   $('player-title').textContent = episode ? `${movie.title} · ${episodeNumber(episode)} · ${episode.title}` : movie.title;
+  void syncPlayerEpisodes(movie, episode);
   $('next-episode').hidden = true;
   $('next-episode').disabled = false;
   $('autoplay-next-label').hidden = true;
@@ -1669,6 +1741,11 @@ async function playNext(state) {
 function finishPlayback() {
   const state = playback;
   playback = null;
+  playerSeries = undefined;
+  fullscreenPending = false;
+  clearTimeout(theatreTimer);
+  theatreTimer = undefined;
+  player.classList.remove('theatre-idle');
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   mainFullscreen = false;
   syncFullscreenUi();
@@ -1823,6 +1900,7 @@ window.addEventListener('keydown', event => {
   }
   if (!player.open || typing || event.ctrlKey || event.metaKey || event.altKey) return;
   const key = event.key.toLowerCase();
+  noteTheatreActivity();
   if (key === 'f') {
     event.preventDefault();
     void togglePlayerFullscreen();
@@ -1925,6 +2003,18 @@ $('details-watched').addEventListener('click', async () => {
 $('player-fullscreen').addEventListener('click', () => { void togglePlayerFullscreen(); });
 $('player-close').addEventListener('click', () => player.close());
 $('next-episode').addEventListener('click', () => playNext(playback));
+$('player-season-select').addEventListener('change', event => {
+  renderPlayerEpisodes(Number(event.target.value), $('player-episode-select').value);
+});
+$('player-episode-select').addEventListener('change', async event => {
+  const state = playback;
+  const target = playerSeries?.details?.episodes.find(item => item.key === event.target.value);
+  if (!state || !target?.playable) return;
+  await saveVideoPosition(state);
+  if (playback === state) await play(state.movie, target);
+});
+player.addEventListener('pointermove', noteTheatreActivity);
+player.addEventListener('pointerdown', noteTheatreActivity);
 const autoplayNext = $('autoplay-next');
 try { autoplayNext.checked = localStorage.getItem('autoplay-next') === 'true'; } catch { /* storage unavailable */ }
 autoplayNext.addEventListener('change', () => {
@@ -2064,10 +2154,16 @@ function hlsSubtitleFrameRate(engine) {
   return engine.levels.every(level => rate(level) === first) ? first : 0;
 }
 
+video.addEventListener('play', noteTheatreActivity);
+video.addEventListener('pause', noteTheatreActivity);
 video.addEventListener('playing', () => {
   if (!playback || video.hidden) return;
   playback.started = true;
   clearTimeout(deadline);
+  if (fullscreenPending) {
+    fullscreenPending = false;
+    void togglePlayerFullscreen(true);
+  }
   const candidate = playback.candidates[playback.index];
   if (hls && !playback.attempt.subtitleProbe) {
     const state = playback;
