@@ -93,9 +93,10 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
     if (details.resourceType === 'mainFrame') {
       const challenge = header(details.responseHeaders, 'cf-mitigated') === 'challenge';
       if (details.statusCode >= 400 || challenge) {
-        // A challenge is host-level but not proof the host is dead, so it does
-        // not count toward benching; only transport/first-frame failures do.
-        state.mainFrame = challenge ? 'challenge' : 'error';
+        // A challenge or a title-specific 404 means the host answered, so it is
+        // not proof the host is dead and must not count toward benching.
+        state.mainFrame = challenge ? 'challenge'
+          : details.statusCode === 404 || details.statusCode === 410 ? 'miss' : 'error';
         queueMicrotask(() => state.finish(null));
         return;
       }
@@ -144,7 +145,10 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
           if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
           // A page that loaded fine but had no playable media is a title miss,
           // not a dead host, so it must not count toward a global bench.
-          resolve({ media: result || null, hostFailure: !result && state.mainFrame !== 'ok' && state.mainFrame !== 'challenge' });
+          resolve({
+            media: result || null,
+            hostFailure: !result && !['ok', 'challenge', 'miss'].includes(state.mainFrame),
+          });
         },
       };
       probe = state;

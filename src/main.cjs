@@ -115,6 +115,7 @@ async function launch() {
   };
   const registryHosts = new Map(EMBED_PROVIDERS.flatMap(provider =>
     provider.hosts.map(host => [host.replace(/^www\./, ''), provider])));
+  const registryProviderIds = new Set(EMBED_PROVIDERS.map(provider => provider.id));
   // Bound automatic failover through registry embeds: each discovery attempt can
   // take 12s, so a longer list would stall playback for minutes.
   const MAX_PLAYBACK_REGISTRY_EMBEDS = 8;
@@ -592,7 +593,10 @@ async function launch() {
     // Only expose the alternate domain of a provider already in play; the rest
     // stay outside the bounded automatic list.
     const attempted = new Set(viewing.sources.flatMap(item => {
-      const provider = item.providerId || item.healthKey?.split('@')[0];
+      // A custom embed can share a registry host, so its health identity (not
+      // its display providerId) decides which provider's alternate to append.
+      const healthProvider = item.healthKey?.split('@')[0];
+      const provider = registryProviderIds.has(healthProvider) ? healthProvider : item.providerId;
       return provider ? [provider] : [];
     }));
     const additions = candidates.filter(item => attempted.has(item.providerId) && !existing.has(item.url));
