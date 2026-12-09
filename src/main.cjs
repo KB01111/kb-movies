@@ -592,7 +592,7 @@ async function launch() {
     const direct = [...found.filter(item => item.type !== 'embed'), ...earlySources];
     const customEmbeds = found.filter(item => item.type === 'embed');
     const registryEmbeds = buildEmbedSources({ tmdbId: media.title.tmdbId, episode: media.episode, health: embedHealth });
-    const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, [...customEmbeds, ...registryEmbeds]);
+    const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, [...customEmbeds, ...registryEmbeds], embedHealth);
     // A series landing page cannot identify the selected episode.
     const siteFallbacks = (media.episode ? [] : media.providerRefs || [])
       .filter(ref => ref?.pageUrl && publicHttps(ref.pageUrl))
@@ -629,6 +629,7 @@ async function launch() {
       useSubtitleReferences(viewing, chosen);
       return chosen;
     }
+    if (chosen.healthKey && embedHealth.isBenched(chosen.healthKey)) return null;
     const controller = new AbortController();
     selectionController = controller;
     const started = Date.now();

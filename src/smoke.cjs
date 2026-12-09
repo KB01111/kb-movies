@@ -37,8 +37,9 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
     throw new Error(`${label} timed out${status ? ` (${status})` : ''}`);
   }
 
+  const rowCount = await evaluate('window.movies.sources().then(directory => directory.items.length)');
   await evaluate(`document.querySelector('[data-page="sources"]').click()`);
-  await until(`document.querySelectorAll('.source-row').length === ${sources.length}`, 8_000, 'FMHY directory');
+  await until(`document.querySelectorAll('.source-row').length === ${rowCount}`, 8_000, 'Sources directory');
   await evaluate(`{
     const filter = document.querySelector('.source-filter');
     filter.value = 'Multi-Server';

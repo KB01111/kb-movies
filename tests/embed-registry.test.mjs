@@ -91,3 +91,34 @@ test('registry embeds keep their health key through embedSources and rank after 
   const direct = { type: 'hls', url: 'https://cdn.example/a.m3u8', height: 1080 };
   assert.equal(rankSources([...embeds, direct])[0], direct);
 });
+
+test('custom embeds retain their identity while sharing the registry host bench', () => {
+  let now = 1000;
+  const health = new EmbedHealth({ now: () => now });
+  const custom = {
+    type: 'embed', url: 'https://vidfast.vc/movie/603', host: 'vidfast.vc',
+    domain: 'cno.to', providerId: 'cno', source: 'Cno.to (Player)', tier: 'custom-dedicated',
+  };
+  const unregistered = { ...custom, url: 'https://other.example/movie/603', host: 'other.example' };
+  const alternatePath = { ...custom, url: 'https://vidfast.vc/custom/movie/603' };
+  const find = () => embedSources([], 603, null,
+    [custom, unregistered, alternatePath, ...buildEmbedSources({ tmdbId: 603, health })], health);
+  const key = healthKey('vidfast', 'vidfast.vc');
+  const matches = find().filter(item => item.url === custom.url);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].providerId, custom.providerId);
+  assert.equal(matches[0].source, custom.source);
+  assert.equal(matches[0].domain, custom.domain);
+  assert.equal(matches[0].tier, custom.tier);
+  assert.equal(matches[0].healthKey, key);
+
+  for (let failure = 0; failure < 3; failure++) health.recordFailure(key);
+  now += 3 * 60 * 60_000 - 1;
+  const during = find();
+  assert.ok(during.every(item => item.host !== custom.host));
+  assert.ok(during.some(item => item.host === 'vidfast.pro'));
+  assert.ok(during.some(item => item.url === unregistered.url));
+
+  now++;
+  assert.equal(find().find(item => item.url === custom.url)?.healthKey, key);
+});
