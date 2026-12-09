@@ -1,3 +1,8 @@
+import { EMBED_PROVIDERS, healthKey } from './providers/embed-registry.mjs';
+
+const registryHealthKeys = new Map(EMBED_PROVIDERS.flatMap(provider =>
+  provider.hosts.map(host => [host, healthKey(provider.id, host)])));
+
 const riveDomains = ['www.rivestream.app', 'rivestream.app', 'rivestream.st', 'rivestream.pro', 'rivestream.cz', 'watch.corsflix.net', 'watch.corsflix.dpdns.org'];
 const lookupGroups = new Set(['Stream Aggregators', 'P-Stream Forks', 'Dedicated-Server', 'Multi-Server']);
 const DAY = 86_400_000;
@@ -47,7 +52,7 @@ export function playbackRecords(sites, seeds, probes, families) {
   return { entries: [...byDomain.values()], compatible };
 }
 
-export function embedSources(directory, tmdbId, episode, extraEmbeds = []) {
+export function embedSources(directory, tmdbId, episode, extraEmbeds = [], health = null) {
   const candidates = [];
   if (Number.isSafeInteger(tmdbId) && tmdbId > 0) {
     const query = new URLSearchParams({ type: episode ? 'tv' : 'movie', id: tmdbId });
@@ -71,12 +76,15 @@ export function embedSources(directory, tmdbId, episode, extraEmbeds = []) {
   }
   for (const extra of Array.isArray(extraEmbeds) ? extraEmbeds : []) {
     if (!extra?.url || !extra?.host) continue;
+    const key = registryHealthKeys.get(URL.parse(extra.url)?.hostname) ?? extra.healthKey;
+    if (key && health?.isBenched(key)) continue;
     if (candidates.some(item => item.url === extra.url)) continue;
     candidates.push({
       type: 'embed',
       host: extra.host,
       domain: extra.domain || extra.host,
       providerId: extra.providerId,
+      healthKey: key,
       tier: extra.tier,
       height: 0,
       source: extra.source || extra.host,

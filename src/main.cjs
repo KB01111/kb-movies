@@ -57,6 +57,7 @@ async function launch() {
   const { FMHY_PAGE } = await import('./fmhy-directory.mjs');
   const { canCheckAdapter, embedSources, rankSources } = await import('./selection.mjs');
   const { findProviderByDomain } = await import('./providers/registry.mjs');
+  const { EmbedHealth, EMBED_PROVIDERS, BROWSE_SITES, buildEmbedSources } = await import('./providers/embed-registry.mjs');
   const { fetchSafeBytes, publicHttpsUrl } = await import('./providers/http.mjs');
   const publicHttps = publicHttpsUrl;
   const { createResolver } = require('../app-build/resolver.cjs');
@@ -108,6 +109,16 @@ async function launch() {
     session.fromPartition('kb-media-discovery', { cache: false }), matchesFilter, resolver.probePlaylist,
   );
   const siteSession = session.fromPartition('kb-site-browser');
+  const embedHealth = new EmbedHealth({ entries: catalog.getSetting('embedHealth', null) });
+  const persistEmbedHealth = () => {
+    try { catalog.setSetting('embedHealth', embedHealth.toJSON()); } catch { /* Settings writes must not break playback. */ }
+  };
+  const registryHosts = new Map(EMBED_PROVIDERS.flatMap(provider =>
+    provider.hosts.map(host => [host.replace(/^www\./, ''), provider])));
+  const registryProviderIds = new Set(EMBED_PROVIDERS.map(provider => provider.id));
+  // Bound automatic failover through registry embeds: each discovery attempt can
+  // take 12s, so a longer list would stall playback for minutes.
+  const MAX_PLAYBACK_REGISTRY_EMBEDS = 8;
   let win;
   let siteView;
   let active;
@@ -518,17 +529,47 @@ async function launch() {
     const probes = catalog.probes();
     const direct = resolver.compatible(list.items, probes);
     const embeds = new Set(embedSources(list.items, 1).map(item => item.domain));
-    return { ...list, items: list.items.map(item => {
-      const custom = findProviderByDomain(item.domain);
+    const known = new Set(list.items.map(item => item.domain.replace(/^www\./, '')));
+    const extraRow = (name, url, group, tags, mode) => {
+      const { hostname } = new URL(url);
       return {
+        name, listing: `${group}:${name.toLowerCase()}`, listingName: name, mirror: false, mirrorReference: false,
+        url, domain: hostname, group, quality: '', serverCount: null, starred: false, superstar: false, tags, references: [],
+        customAdapter: null, canBrowseInApp: publicHttps(url), mode,
+      };
+    };
+    // Registry players and browse-only sites that FMHY does not list.
+    const registryRows = EMBED_PROVIDERS.flatMap(provider => provider.hosts.slice(0, 1)
+      .filter(host => !known.has(host.replace(/^www\./, '')))
+      .map(host => extraRow(provider.name, `https://${host}/`, 'Embed Registry',
+        [provider.tv ? 'Movies / TV' : 'Movies', provider.verified ? 'Verified route' : 'Unverified route'], 'embed')));
+    const browseRows = BROWSE_SITES
+      .filter(site => !known.has(new URL(site.url).hostname.replace(/^www\./, '')))
+      .map(site => extraRow(site.name, site.url, 'Browse-only Sites', site.tags, 'listed'));
+    // Existing FMHY rows for registry hosts also belong to the Embed Registry
+    // group so the Media discovery filter finds them. Keep the group contiguous.
+    const baseRows = [];
+    const existingRegistryRows = [];
+    for (const item of list.items) {
+      const custom = findProviderByDomain(item.domain);
+      const registry = registryHosts.get(item.domain.replace(/^www\./, ''));
+      const directStream = Boolean(custom?.capabilities.directStream || direct.has(item.domain));
+      const row = {
         ...item,
+        group: registry && !directStream ? 'Embed Registry' : item.group,
+        tags: registry && !directStream
+          ? [...new Set([...(item.tags || []), registry.verified ? 'Verified route' : 'Unverified route'])]
+          : item.tags,
         customAdapter: custom ? { id: custom.id, name: custom.name, maxQuality: custom.maxQuality, capabilities: custom.capabilities } : null,
         canBrowseInApp: publicHttps(item.url),
-        mode: custom?.capabilities.directStream || direct.has(item.domain) ? 'direct'
-          : embeds.has(item.domain) ? 'embed'
+        mode: directStream ? 'direct'
+          : registry || embeds.has(item.domain) ? 'embed'
           : canCheckAdapter(item) && !probes.has(item.domain) ? 'pending' : 'listed',
       };
-    }) };
+      if (row.group === 'Embed Registry') existingRegistryRows.push(row);
+      else baseRows.push(row);
+    }
+    return { ...list, items: [...baseRows, ...existingRegistryRows, ...registryRows, ...browseRows] };
   });
   handle('sources:website', () => shell.openExternal(FMHY_PAGE));
   handle('sources:open', url => {
@@ -538,6 +579,30 @@ async function launch() {
 
   function serializeSource({ source, domain, providerId, height, qualityLabel }) {
     return { source, domain, providerId, height, qualityLabel };
+  }
+
+  // Rebuild registry candidates after a bench so the next domain for the same
+  // provider becomes selectable without starting a new source search.
+  function refreshRegistrySources(viewing) {
+    if (!viewing?.media || !win || win.isDestroyed()) return;
+    const registry = buildEmbedSources({
+      tmdbId: viewing.media.title.tmdbId, episode: viewing.media.episode, health: embedHealth,
+    });
+    const candidates = embedSources([], viewing.media.title.tmdbId, viewing.media.episode, registry, embedHealth);
+    const existing = new Set(viewing.sources.map(item => item.url));
+    // Only expose the alternate domain of a provider already in play; the rest
+    // stay outside the bounded automatic list.
+    const attempted = new Set(viewing.sources.flatMap(item => {
+      // A custom embed can share a registry host, so its health identity (not
+      // its display providerId) decides which provider's alternate to append.
+      const healthProvider = item.healthKey?.split('@')[0];
+      const provider = registryProviderIds.has(healthProvider) ? healthProvider : item.providerId;
+      return provider ? [provider] : [];
+    }));
+    const additions = candidates.filter(item => attempted.has(item.providerId) && !existing.has(item.url));
+    if (!additions.length) return;
+    viewing.sources.push(...additions);
+    win.webContents.send('player:sources', { id: viewing.id, appended: additions.map(serializeSource) });
   }
 
   handle('play:find', async id => {
@@ -577,7 +642,9 @@ async function launch() {
     }).catch(() => []);
     const direct = [...found.filter(item => item.type !== 'embed'), ...earlySources];
     const customEmbeds = found.filter(item => item.type === 'embed');
-    const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, customEmbeds);
+    const registryEmbeds = buildEmbedSources({ tmdbId: media.title.tmdbId, episode: media.episode, health: embedHealth })
+      .slice(0, MAX_PLAYBACK_REGISTRY_EMBEDS);
+    const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, [...customEmbeds, ...registryEmbeds], embedHealth);
     // A series landing page cannot identify the selected episode.
     const siteFallbacks = (media.episode ? [] : media.providerRefs || [])
       .filter(ref => ref?.pageUrl && publicHttps(ref.pageUrl))
@@ -614,9 +681,24 @@ async function launch() {
       useSubtitleReferences(viewing, chosen);
       return chosen;
     }
+    if (chosen.healthKey && embedHealth.isBenched(chosen.healthKey)) return null;
     const controller = new AbortController();
     selectionController = controller;
-    const media = await discoverMedia(chosen, controller.signal);
+    const started = Date.now();
+    const outcome = await discoverMedia(chosen, controller.signal);
+    const media = outcome?.media ?? null;
+    // A superseded selection says nothing about the provider, so only a finished attempt counts.
+    if (chosen.healthKey && active === viewing && !controller.signal.aborted) {
+      if (media) {
+        embedHealth.recordSuccess(chosen.healthKey, Date.now() - started);
+        persistEmbedHealth();
+      } else if (outcome?.hostFailure) {
+        // Title-specific misses and challenge pages do not bench a healthy host.
+        embedHealth.recordFailure(chosen.healthKey);
+        persistEmbedHealth();
+        if (embedHealth.isBenched(chosen.healthKey)) refreshRegistrySources(viewing);
+      }
+    }
     if (!media || active !== viewing || controller.signal.aborted) return null;
     const stream = { ...resolver.relayDirectStream({ ...chosen, ...media }), discovered: true };
     viewing.sources[index] = stream;
