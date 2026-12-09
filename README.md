@@ -40,6 +40,7 @@ On Windows 11 the window uses a translucent Mica title bar and sidebar with nati
 
 <!-- /coderabbit-ai-generated:v1 -->
 - Installed builds check GitHub Releases automatically, display an in-app update banner when a newer version is ready, and support manual update checks from the sidebar.
+- `src/providers/embed-registry.mjs` is a data-only registry of TMDB-keyed embed players (VidFast, VixSrc, VidLink, VidBolt, PrimeSRC, 2embed and others), each with ordered fallback domains and separate movie and episode routes. Their pages load in the same sandboxed media-discovery view as other embeds, so the player keeps its own controls, subtitles and resume. A host that fails three discoveries in a row is benched for three hours and the next domain takes over; sources that have loaded before sort by measured load time. Sites that need a browser session or key on AniList/MAL IDs appear on the Sources page as browse-only.
 - Media discovery runs in a hidden sandbox with Ghostery ad and tracker filters. The player skips HLS interstitials signaled as separate assets. Ads baked into the video can still play. Sources that require interactive verification, DRM, or unsupported players can fail over to another source.
 
 Provider coverage and the resolution available for a title depend on current upstream availability. The catalog loads on demand and does not use a remote KB Movies service.
