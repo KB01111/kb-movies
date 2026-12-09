@@ -120,7 +120,7 @@ export class Catalog {
       CREATE TABLE IF NOT EXISTS saved (id TEXT PRIMARY KEY, changed INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS position (id TEXT PRIMARY KEY, seconds REAL NOT NULL, duration REAL NOT NULL, changed INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS position_changed ON position (changed DESC);
-      CREATE TABLE IF NOT EXISTS source_probe (domain TEXT PRIMARY KEY, checked INTEGER NOT NULL, family TEXT);
+      CREATE TABLE IF NOT EXISTS source_probe (domain TEXT PRIMARY KEY, checked INTEGER NOT NULL, family TEXT, retry INTEGER);
       CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS provider_item (
         provider TEXT NOT NULL,
@@ -161,8 +161,12 @@ export class Catalog {
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
     this.writeCache = this.db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)');
     this.sources = new FmhyDirectory(this.readCache, this.writeCache);
-    this.sourceProbes = this.db.prepare('SELECT domain, checked, family FROM source_probe');
-    this.saveProbe = this.db.prepare('INSERT OR REPLACE INTO source_probe VALUES (?, ?, ?)');
+    // Older databases predate the explicit retry deadline column.
+    if (!this.db.prepare('PRAGMA table_info(source_probe)').all().some(column => column.name === 'retry')) {
+      this.db.exec('ALTER TABLE source_probe ADD COLUMN retry INTEGER');
+    }
+    this.sourceProbes = this.db.prepare('SELECT domain, checked, family, retry FROM source_probe');
+    this.saveProbe = this.db.prepare('INSERT OR REPLACE INTO source_probe (domain, checked, family, retry) VALUES (?, ?, ?, ?)');
     this.upsertMovie = this.db.prepare('INSERT OR REPLACE INTO movie VALUES (?, ?, ?)');
     this.readMovie = this.db.prepare('SELECT data FROM movie WHERE id = ?');
     this.seriesPositions = this.db.prepare('SELECT id, seconds, duration FROM position WHERE id GLOB ? ORDER BY changed DESC, rowid DESC');

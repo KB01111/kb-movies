@@ -118,15 +118,17 @@ async function launch() {
   let subtitleController = null;
   const maintenance = new AbortController();
   let maintenanceTask;
+  let lastMaintenance = 0;
   let fullscreen = { active: false, target: null, mode: null, restoreWindow: false };
 
   function maintainSources() {
     if (maintenanceTask || maintenance.signal.aborted) return;
+    lastMaintenance = Date.now();
     maintenanceTask = (async () => {
       const snapshot = await catalog.sources.sync();
       if (snapshot.checked) {
         await resolver.inspect(snapshot.items, catalog.probes(), maintenance.signal,
-          (domain, checked, family) => catalog.saveProbe.run(domain, checked, family));
+          (domain, checked, family, retry) => catalog.saveProbe.run(domain, checked, family, retry ?? null));
       }
     })().catch(() => {
       // The sync cache records the retry deadline and retains the prior directory.
@@ -550,6 +552,9 @@ async function launch() {
     findController = controller;
     closeSiteView();
     active = null;
+    // A title opened long after the last sweep gets a fresh source check in the
+    // background so newly healthy adapters are pulling by the next play.
+    if (Date.now() - lastMaintenance > 30 * 60_000) maintainSources();
     const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
     const earlySources = [];

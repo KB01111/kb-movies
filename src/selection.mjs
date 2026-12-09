@@ -20,7 +20,10 @@ export function nextAdapterChecks(sites, seeds, probes, now, limit) {
   for (const site of sites) {
     if (!canCheckAdapter(site) || seeds.has(site.domain) || domains.has(site.domain)) continue;
     const result = probes.get(site.domain);
-    if (!result || now - result.checked >= (result.family ? 7 : 3) * DAY) domains.set(site.domain, site);
+    const dueAt = result
+      ? Number(result.retry) || result.checked + (result.family ? 7 : 3) * DAY
+      : 0;
+    if (!result || now >= dueAt) domains.set(site.domain, site);
   }
   return [...domains.values()].sort((a, b) =>
     (probes.get(a.domain)?.checked ?? 0) - (probes.get(b.domain)?.checked ?? 0)

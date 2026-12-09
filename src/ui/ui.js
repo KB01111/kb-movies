@@ -10,6 +10,12 @@ const sources = $('source-select');
 const qualities = $('quality-select');
 const subtitleSelect = $('subtitle-select');
 const subtitleLabel = $('subtitle-label');
+const subtitleDelayLabel = $('subtitle-delay-label');
+const subtitleDelayValue = $('subtitle-delay-value');
+const subtitleSizeLabel = $('subtitle-size-label');
+const subtitleSizeSelect = $('subtitle-size-select');
+const sourceBlock = $('source-block');
+const screen = $('screen');
 const audioSelect = $('audio-select');
 const audioLabel = $('audio-label');
 const speedSelect = $('speed-select');
@@ -53,7 +59,12 @@ let lastProgress = 0;
 let mainFullscreen = false;
 let subtitleUserChoice = false;
 let subtitleSelectionGeneration = 0;
+let qualityPinned = false;
+let blockedSourceDomains = loadBlockedSourceDomains();
 let siteState = { open: false, url: '', title: '', loading: false, canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false };
+let playerSeries;
+let theatreTimer;
+let fullscreenPending = false;
 
 function element(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -956,6 +967,24 @@ function showDetails(movie) {
   else void loadMovieDetails(movie);
 }
 
+function scheduleTheatreHide() {
+  clearTimeout(theatreTimer);
+  theatreTimer = setTimeout(() => {
+    if (!isPlayerFullscreen() || !player.open || video.hidden || video.paused) return;
+    if (player.querySelector('.player-header:hover, .player-controls:hover')) {
+      scheduleTheatreHide();
+      return;
+    }
+    player.classList.add('theatre-idle');
+  }, 2800);
+}
+
+function noteTheatreActivity() {
+  if (!isPlayerFullscreen() || !player.open) return;
+  player.classList.remove('theatre-idle');
+  scheduleTheatreHide();
+}
+
 function isPlayerFullscreen() {
   return Boolean(document.fullscreenElement || mainFullscreen);
 }
@@ -965,26 +994,35 @@ function syncFullscreenUi() {
   document.documentElement.classList.toggle('player-fullscreen', Boolean(active || siteState.fullscreen));
   const use = $('player-fullscreen').querySelector('use');
   if (use) use.setAttribute('href', active ? '#i-compress' : '#i-expand');
+  if (active && player.open) {
+    noteTheatreActivity();
+  } else {
+    clearTimeout(theatreTimer);
+    theatreTimer = undefined;
+    player.classList.remove('theatre-idle');
+  }
 }
 
 async function togglePlayerFullscreen(force) {
   if (!player.open) return;
   const want = typeof force === 'boolean' ? force : !isPlayerFullscreen();
-  const isDirectVideo = !video.hidden;
-  if (isDirectVideo) {
-    try {
-      if (want) {
-        if (!document.fullscreenElement) await video.requestFullscreen();
-      } else if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      }
-      if (!want && mainFullscreen) await api.setFullscreen(false);
-      return;
-    } catch {
-      // Fallback to Electron window fullscreen if HTML5 video fullscreen is unavailable.
-    }
+  if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+  // Use the app window fullscreen so the player chrome (episode/season,
+  // subtitles, sources) stays usable for both movies and series.
+  const accepted = await api.setFullscreen(want).catch(() => false);
+  if (!want) {
+    fullscreenPending = false;
+    mainFullscreen = false;
+    syncFullscreenUi();
+    return;
   }
-  await api.setFullscreen(want).catch(() => {});
+  if (accepted === false) {
+    // Sources are still resolving; enter theatre as soon as playback starts.
+    fullscreenPending = true;
+    return;
+  }
+  mainFullscreen = true;
+  syncFullscreenUi();
 }
 
 function playerStatus(text, message = '', busy = true, actionNode = null) {
@@ -1091,6 +1129,96 @@ function preferredSubtitleIndex(tracks, preferred) {
   return fallback;
 }
 
+// Manual subtitle timing: cue times are shifted from their originals so repeated
+// nudges never compound, and cues Hls.js adds later are shifted as they arrive.
+const subtitleTiming = new WeakMap();
+const subtitleTimingBound = new WeakSet();
+const SUBTITLE_DELAY_LIMIT = 120;
+
+function formatDelay(seconds) {
+  const value = Math.round((Number(seconds) || 0) * 10) / 10;
+  return `${value > 0 ? '+' : ''}${value.toFixed(1)}s`;
+}
+
+function subtitleTimingFor(track) {
+  let timing = subtitleTiming.get(track);
+  if (!timing) {
+    timing = { delay: 0, originals: new WeakMap() };
+    subtitleTiming.set(track, timing);
+  }
+  return timing;
+}
+
+function applyCueDelay(cue, timing) {
+  let original = timing.originals.get(cue);
+  if (!original) {
+    original = { start: cue.startTime, end: cue.endTime };
+    timing.originals.set(cue, original);
+  }
+  const start = timing.delay ? Math.max(0, original.start + timing.delay) : original.start;
+  const end = timing.delay ? Math.max(start, original.end + timing.delay) : original.end;
+  if (cue.startTime !== start) cue.startTime = start;
+  if (cue.endTime !== end) cue.endTime = end;
+}
+
+function applySubtitleDelay(track) {
+  const timing = subtitleTiming.get(track);
+  if (!timing || !track.cues) return;
+  for (const cue of Array.from(track.cues)) applyCueDelay(cue, timing);
+}
+
+function bindSubtitleTiming(track) {
+  if (!track || subtitleTimingBound.has(track)) return;
+  subtitleTimingBound.add(track);
+  // Hls.js inserts cues through addCue(), which does not emit an addcue event.
+  const addCue = track.addCue;
+  track.addCue = function (cue) {
+    addCue.call(this, cue);
+    const timing = subtitleTiming.get(this);
+    if (timing?.delay) applyCueDelay(cue, timing);
+  };
+}
+
+function showingSubtitleTrack() {
+  return [...video.textTracks].find(track => isSubtitleTrack(track) && track.mode === 'showing') || null;
+}
+
+function syncSubtitleTiming() {
+  const track = showingSubtitleTrack();
+  subtitleDelayLabel.hidden = !track;
+  if (!track) return;
+  bindSubtitleTiming(track);
+  applySubtitleDelay(track);
+  subtitleDelayValue.textContent = formatDelay(subtitleTimingFor(track).delay);
+}
+
+function adjustSubtitleDelay(delta) {
+  const track = showingSubtitleTrack();
+  if (!track) return;
+  const timing = subtitleTimingFor(track);
+  timing.delay = Math.max(-SUBTITLE_DELAY_LIMIT, Math.min(SUBTITLE_DELAY_LIMIT,
+    Math.round((timing.delay + delta) * 10) / 10));
+  applySubtitleDelay(track);
+  subtitleDelayValue.textContent = formatDelay(timing.delay);
+  showOsd(`Subtitle timing ${formatDelay(timing.delay)}`);
+}
+
+function resetSubtitleDelay() {
+  const track = showingSubtitleTrack();
+  if (!track) return;
+  subtitleTimingFor(track).delay = 0;
+  applySubtitleDelay(track);
+  subtitleDelayValue.textContent = formatDelay(0);
+  showOsd('Subtitle timing reset');
+}
+
+const SUBTITLE_SIZES = new Set(['small', 'medium', 'large', 'xlarge']);
+function applySubtitleSize(value) {
+  screen.dataset.subtitleSize = SUBTITLE_SIZES.has(value) ? value : 'medium';
+}
+try { subtitleSizeSelect.value = localStorage.getItem('subtitle-size') || 'medium'; } catch { /* storage unavailable */ }
+applySubtitleSize(subtitleSizeSelect.value);
+
 function applySubtitleSelection(index) {
   subtitleSelectionGeneration += 1;
   if (hls) hls.subtitleDisplay = index >= 0;
@@ -1100,12 +1228,14 @@ function applySubtitleSelection(index) {
     track.mode = i === index ? 'showing' : 'disabled';
   });
   subtitleSelect.value = String(index >= 0 && index < tracks.length ? index : -1);
+  syncSubtitleTiming();
 }
 
 function syncSubtitleOptions() {
   const tracks = [...video.textTracks];
   const showing = tracks.find(track => isSubtitleTrack(track) && track.mode === 'showing');
   subtitleLabel.hidden = !tracks.some(isSubtitleTrack);
+  subtitleSizeLabel.hidden = subtitleLabel.hidden;
   subtitleSelect.replaceChildren(new Option('Off', '-1'));
   tracks.forEach((track, index) => {
     if (!isSubtitleTrack(track)) return;
@@ -1116,6 +1246,7 @@ function syncSubtitleOptions() {
     subtitleSelect.add(option);
   });
   subtitleSelect.value = String(showing ? tracks.indexOf(showing) : -1);
+  syncSubtitleTiming();
 }
 
 function appendSubtitleTracks(subtitles, { autoSelect = true } = {}) {
@@ -1145,6 +1276,12 @@ function appendSubtitleTracks(subtitles, { autoSelect = true } = {}) {
         source: subtitle.source || '',
         release: subtitle.release ? String(subtitle.release).slice(0, 200) : '',
         sync: corrections.length ? `Auto-synced (${corrections.join(', ')})` : '',
+      });
+      // The browser inserts cues for external tracks internally, bypassing the
+      // addCue wrapper, so reapply a delay the viewer set before the load ended.
+      track.addEventListener('load', () => {
+        bindSubtitleTiming(textTrack);
+        applySubtitleDelay(textTrack);
       });
     }
     added = true;
@@ -1222,12 +1359,15 @@ function hlsSubtitleReference(current, timeoutMs = 1500) {
     });
   }
   const serialize = () => {
+    const originals = subtitleTiming.get(track)?.originals;
     const cues = [...(track.cues || [])]
       .filter(cue => Number.isFinite(cue.startTime) && Number.isFinite(cue.endTime))
       .slice(0, 4000);
     if (!cues.length) return '';
-    return `WEBVTT\n\n${cues.map(cue =>
-      `${vttTime(cue.startTime)} --> ${vttTime(cue.endTime)}\n${String(cue.text || '').slice(0, 4000)}`).join('\n\n')}`;
+    return `WEBVTT\n\n${cues.map(cue => {
+      const original = originals?.get(cue);
+      return `${vttTime(original?.start ?? cue.startTime)} --> ${vttTime(original?.end ?? cue.endTime)}\n${String(cue.text || '').slice(0, 4000)}`;
+    }).join('\n\n')}`;
   };
   if (track.cues?.length) return Promise.resolve(serialize());
   return new Promise(resolve => {
@@ -1295,6 +1435,54 @@ function loadOpenSubtitles(state, attempt, fps = 0, reference = '') {
   }).catch(() => {});
 }
 
+// Blocked sources stay listed but are skipped by automatic selection. The list
+// is per domain so a bad host does not have to be re-blocked for every title.
+function loadBlockedSourceDomains() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('blocked-sources') || '[]');
+    return new Set(Array.isArray(saved) ? saved.map(value => String(value).toLowerCase()).filter(Boolean) : []);
+  } catch { return new Set(); }
+}
+
+function saveBlockedSourceDomains() {
+  try { localStorage.setItem('blocked-sources', JSON.stringify([...blockedSourceDomains])); } catch { /* storage unavailable */ }
+}
+
+function sourceDomain(source) {
+  const known = String(source?.domain || '').trim().toLowerCase();
+  if (known) return known;
+  try { return new URL(String(source?.url || '')).hostname.toLowerCase(); } catch { return ''; }
+}
+
+function isBlockedSource(source) {
+  const domain = sourceDomain(source);
+  return Boolean(domain) && blockedSourceDomains.has(domain);
+}
+
+function sourceOptionText(source) {
+  return `${isBlockedSource(source) ? '⛔ ' : ''}${formatSourceOption(source)}`;
+}
+
+function syncSourceBlockButton() {
+  const source = playback?.candidates[Number(sources.value)];
+  sourceBlock.disabled = !source;
+  const blocked = Boolean(source) && isBlockedSource(source);
+  sourceBlock.textContent = blocked ? 'Unblock source' : 'Block source';
+  sourceBlock.classList.toggle('active', blocked);
+  sourceBlock.title = blocked ? 'Allow this source again' : 'Hide this source from automatic selection';
+}
+
+function syncSourceOptions(selectedIndex) {
+  const state = playback;
+  if (!state) return;
+  sources.replaceChildren(...state.candidates.map((source, index) => new Option(sourceOptionText(source), String(index))));
+  sources.disabled = !state.candidates.length;
+  if (Number.isInteger(selectedIndex) && selectedIndex >= 0 && selectedIndex < state.candidates.length) {
+    sources.value = String(selectedIndex);
+  }
+  syncSourceBlockButton();
+}
+
 function formatSourceOption(source) {
   return `${source.source} · ${source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive')}`;
 }
@@ -1315,6 +1503,11 @@ function resetVideo() {
   qualities.disabled = true;
   subtitleSelect.replaceChildren(new Option('Off', '-1'));
   subtitleLabel.hidden = true;
+  subtitleDelayLabel.hidden = true;
+  subtitleDelayValue.textContent = '0.0s';
+  subtitleSizeLabel.hidden = true;
+  qualityPinned = false;
+  sourceBlock.disabled = true;
   audioSelect.replaceChildren();
   audioLabel.hidden = true;
   speedSelect.value = '1';
@@ -1324,13 +1517,19 @@ function resetVideo() {
 function advance(state, index) {
   if (playback !== state || state.index !== index || state.failed.has(index)) return;
   state.failed.add(index);
-  const next = state.candidates.findIndex((_, position) => !state.failed.has(position));
+  const next = state.candidates.findIndex((source, position) =>
+    !state.failed.has(position) && !isBlockedSource(source));
   if (next >= 0) {
+    state.manualSelection = false;
     void selectSource(state, next);
   } else {
     state.exhausted = true;
     resetVideo();
-    playerStatus('No playable stream', 'The sources checked so far did not provide a stream the player could open.', false);
+    const blockedRemaining = state.candidates.some((source, position) =>
+      !state.failed.has(position) && isBlockedSource(source));
+    playerStatus('No playable stream', blockedRemaining
+      ? 'Every remaining source is blocked. Unblock a source to try it again.'
+      : 'The sources checked so far did not provide a stream the player could open.', false);
   }
 }
 
@@ -1351,13 +1550,14 @@ async function selectSource(state, index) {
   subtitleUserChoice = false;
   resetVideo();
   sources.value = String(index);
+  syncSourceBlockButton();
   playerStatus(`Connecting to ${state.candidates[index].source}`, 'Looking for playable media…');
   try {
     const candidate = await api.select(state.key, index);
     if (!current()) return;
     if (!candidate) throw new Error('No playable media found.');
     state.candidates[index] = candidate;
-    sources.options[index].text = formatSourceOption(candidate);
+    sources.options[index].text = sourceOptionText(candidate);
     playerStatus(`Connecting to ${candidate.source}`, 'Starting playback…');
     deadline = setTimeout(() => advance(state, index), 16_000);
     video.hidden = false;
@@ -1367,6 +1567,7 @@ async function selectSource(state, index) {
       if (!window.Hls.isSupported()) throw new Error('HLS is unsupported.');
       const engine = new window.Hls({
         startLevel: -1, capLevelToPlayerSize: false, maxBufferLength: 35, enableInterstitialPlayback: false,
+        abrEwmaDefaultEstimate: 8_000_000, abrEwmaDefaultEstimateMax: 8_000_000,
       });
       hls = engine;
       engine.subtitleDisplay = Boolean(getPreferredSubtitleLang());
@@ -1391,6 +1592,12 @@ async function selectSource(state, index) {
           levelIndex,
         )));
         qualities.disabled = data.levels.length < 2;
+        if (!qualityPinned && data.levels.length > 1) {
+          // Default to the best rendition available; Auto is still one click away.
+          const best = data.levels.length - 1;
+          qualities.value = String(best);
+          engine.currentLevel = best;
+        }
         syncAudioTracks();
         void video.play().catch(() => {});
       });
@@ -1439,17 +1646,59 @@ async function selectSource(state, index) {
   }
 }
 
+function renderPlayerEpisodes(season, preferredKey) {
+  const select = $('player-episode-select');
+  const episodes = (playerSeries?.details?.episodes || []).filter(item => item.season === season);
+  select.replaceChildren(...episodes.map(item => {
+    const option = new Option(`${item.episode}. ${item.title}`, item.key);
+    option.disabled = !item.playable;
+    return option;
+  }));
+  if (preferredKey && episodes.some(item => item.key === preferredKey)) select.value = preferredKey;
+  $('player-episode-label').hidden = !episodes.length;
+}
+
+async function syncPlayerEpisodes(movie, episode) {
+  const seasonLabel = $('player-season-label');
+  const episodeLabel = $('player-episode-label');
+  if (!episode || movie.type !== 'series') {
+    seasonLabel.hidden = true;
+    episodeLabel.hidden = true;
+    return;
+  }
+  if (playerSeries?.id !== movie.id || !playerSeries.details) {
+    playerSeries = { id: movie.id, details: null };
+    try {
+      const details = await api.seriesDetails(movie.id);
+      if (playerSeries?.id === movie.id) playerSeries.details = details;
+    } catch {
+      if (playerSeries?.id === movie.id) playerSeries = null;
+      return;
+    }
+  }
+  if (playback?.movie !== movie) return;
+  const details = playerSeries?.details;
+  if (!details) return;
+  const seasons = [...new Set(details.episodes.map(item => item.season))];
+  const seasonSelect = $('player-season-select');
+  seasonSelect.replaceChildren(...seasons.map(season => new Option(season ? `Season ${season}` : 'Specials', season)));
+  seasonSelect.value = String(episode.season);
+  seasonLabel.hidden = false;
+  renderPlayerEpisodes(episode.season, episode.key);
+}
+
 async function play(movie, episode = null, preferredProvider = null) {
   if (details.open) details.close();
   if (siteDialog.open) siteDialog.close();
   const state = {
     movie, episode, key: episode?.key ?? movie.id,
     index: -1, candidates: [], pendingSources: [], failed: new Set(), started: false, resume: null, next: null,
-    subtitleLookup: null, subtitleReference: '',
+    subtitleLookup: null, subtitleReference: '', manualSelection: false,
   };
   playback = state;
   lastProgress = 0;
   $('player-title').textContent = episode ? `${movie.title} · ${episodeNumber(episode)} · ${episode.title}` : movie.title;
+  void syncPlayerEpisodes(movie, episode);
   $('next-episode').hidden = true;
   $('next-episode').disabled = false;
   $('autoplay-next-label').hidden = true;
@@ -1474,11 +1723,18 @@ async function play(movie, episode = null, preferredProvider = null) {
       playerStatus('No sources found', 'No integrated source found a stream for this title.', false);
       return;
     }
-    sources.replaceChildren(...state.candidates.map((source, index) => new Option(formatSourceOption(source), index)));
-    sources.disabled = false;
-    const preferred = preferredProvider ? state.candidates.findIndex(source =>
+    syncSourceOptions();
+    let preferred = preferredProvider ? state.candidates.findIndex(source =>
       source.providerId === preferredProvider.id || source.domain === preferredProvider.domain) : -1;
-    await selectSource(state, Math.max(0, preferred));
+    if (preferred < 0 || isBlockedSource(state.candidates[preferred])) {
+      preferred = state.candidates.findIndex(source => !isBlockedSource(source));
+    }
+    if (preferred < 0) {
+      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+      return;
+    }
+    state.manualSelection = false;
+    await selectSource(state, preferred);
   } catch {
     if (playback === state) playerStatus('Unable to look up sources', 'Close the player and try again.', false);
   }
@@ -1500,6 +1756,11 @@ async function playNext(state) {
 function finishPlayback() {
   const state = playback;
   playback = null;
+  playerSeries = undefined;
+  fullscreenPending = false;
+  clearTimeout(theatreTimer);
+  theatreTimer = undefined;
+  player.classList.remove('theatre-idle');
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   mainFullscreen = false;
   syncFullscreenUi();
@@ -1654,6 +1915,7 @@ window.addEventListener('keydown', event => {
   }
   if (!player.open || typing || event.ctrlKey || event.metaKey || event.altKey) return;
   const key = event.key.toLowerCase();
+  noteTheatreActivity();
   if (key === 'f') {
     event.preventDefault();
     void togglePlayerFullscreen();
@@ -1708,6 +1970,9 @@ window.addEventListener('keydown', event => {
       applySubtitleSelection(nextIndex);
       showOsd(nextIndex >= 0 ? `Subtitles: ${video.textTracks[nextIndex].label || 'On'}` : 'Subtitles: Off');
     }
+  } else if ((key === '[' || key === ']') && !subtitleDelayLabel.hidden) {
+    event.preventDefault();
+    adjustSubtitleDelay(key === '[' ? -0.1 : 0.1);
   }
 });
 $('details-close').addEventListener('click', () => details.close());
@@ -1753,6 +2018,18 @@ $('details-watched').addEventListener('click', async () => {
 $('player-fullscreen').addEventListener('click', () => { void togglePlayerFullscreen(); });
 $('player-close').addEventListener('click', () => player.close());
 $('next-episode').addEventListener('click', () => playNext(playback));
+$('player-season-select').addEventListener('change', event => {
+  renderPlayerEpisodes(Number(event.target.value), $('player-episode-select').value);
+});
+$('player-episode-select').addEventListener('change', async event => {
+  const state = playback;
+  const target = playerSeries?.details?.episodes.find(item => item.key === event.target.value);
+  if (!state || !target?.playable) return;
+  await saveVideoPosition(state);
+  if (playback === state) await play(state.movie, target);
+});
+player.addEventListener('pointermove', noteTheatreActivity);
+player.addEventListener('pointerdown', noteTheatreActivity);
 const autoplayNext = $('autoplay-next');
 try { autoplayNext.checked = localStorage.getItem('autoplay-next') === 'true'; } catch { /* storage unavailable */ }
 autoplayNext.addEventListener('change', () => {
@@ -1766,9 +2043,12 @@ player.addEventListener('cancel', event => {
 });
 player.addEventListener('close', finishPlayback);
 sources.addEventListener('change', () => {
-  if (playback) void selectSource(playback, Number(sources.value));
+  if (!playback) return;
+  playback.manualSelection = true;
+  void selectSource(playback, Number(sources.value));
 });
 qualities.addEventListener('change', () => {
+  qualityPinned = true;
   if (hls) hls.currentLevel = Number(qualities.value);
 });
 subtitleSelect.addEventListener('change', () => {
@@ -1792,6 +2072,33 @@ subtitleSelect.addEventListener('change', () => {
 });
 audioSelect.addEventListener('change', () => {
   if (hls) hls.audioTrack = Number(audioSelect.value);
+});
+subtitleDelayLabel.querySelectorAll('[data-delay]').forEach(node => {
+  node.addEventListener('click', () => adjustSubtitleDelay(Number(node.dataset.delay)));
+});
+$('subtitle-delay-reset').addEventListener('click', resetSubtitleDelay);
+subtitleSizeSelect.addEventListener('change', () => {
+  try { localStorage.setItem('subtitle-size', subtitleSizeSelect.value); } catch { /* storage unavailable */ }
+  applySubtitleSize(subtitleSizeSelect.value);
+  showOsd(`Subtitle size: ${subtitleSizeSelect.selectedOptions[0]?.textContent || subtitleSizeSelect.value}`);
+});
+sourceBlock.addEventListener('click', () => {
+  const state = playback;
+  const index = Number(sources.value);
+  const source = state?.candidates[index];
+  const domain = sourceDomain(source);
+  if (!domain) return;
+  if (blockedSourceDomains.has(domain)) blockedSourceDomains.delete(domain);
+  else blockedSourceDomains.add(domain);
+  saveBlockedSourceDomains();
+  syncSourceOptions(index);
+  const blocked = blockedSourceDomains.has(domain);
+  showOsd(blocked ? `Blocked ${domain}` : `Unblocked ${domain}`);
+  if (blocked) {
+    const next = state.candidates.findIndex((item, position) =>
+      position !== index && !isBlockedSource(item) && !state.failed.has(position));
+    if (next >= 0) void selectSource(state, next);
+  }
 });
 speedSelect.addEventListener('change', () => {
   const rate = Number(speedSelect.value) || 1;
@@ -1864,10 +2171,16 @@ function hlsSubtitleFrameRate(engine) {
   return engine.levels.every(level => rate(level) === first) ? first : 0;
 }
 
+video.addEventListener('play', noteTheatreActivity);
+video.addEventListener('pause', noteTheatreActivity);
 video.addEventListener('playing', () => {
   if (!playback || video.hidden) return;
   playback.started = true;
   clearTimeout(deadline);
+  if (fullscreenPending) {
+    fullscreenPending = false;
+    void togglePlayerFullscreen(true);
+  }
   const candidate = playback.candidates[playback.index];
   if (hls && !playback.attempt.subtitleProbe) {
     const state = playback;
@@ -1923,11 +2236,30 @@ api.onSources?.(payload => {
   const startIndex = playback.candidates.length;
   playback.candidates.push(...payload.appended);
   payload.appended.forEach((source, offset) => {
-    sources.add(new Option(formatSourceOption(source), String(startIndex + offset)));
+    sources.add(new Option(sourceOptionText(source), String(startIndex + offset)));
   });
   sources.disabled = false;
+  syncSourceBlockButton();
   if (playback.exhausted || playback.index < 0) {
-    void selectSource(playback, startIndex);
+    const appended = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
+    const fallback = appended >= 0 ? appended : playback.candidates.findIndex(source => !isBlockedSource(source));
+    if (fallback >= 0) {
+      playback.manualSelection = false;
+      void selectSource(playback, fallback);
+    } else {
+      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+    }
+    return;
+  }
+  // A blocked source only starts when the viewer picked it. If an unblocked
+  // alternative arrives while that is playing, switch to it.
+  const current = playback.candidates[playback.index];
+  if (current && isBlockedSource(current) && !playback.manualSelection) {
+    const next = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
+    if (next >= 0) {
+      playback.manualSelection = false;
+      void selectSource(playback, next);
+    }
   }
 });
 

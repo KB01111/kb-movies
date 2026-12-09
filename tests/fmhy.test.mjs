@@ -99,6 +99,14 @@ test('adapter checks are bounded and deduplicated and playback uses only current
   assert.deepEqual(playbackRecords(sites.slice(1), seeds, probes, families).entries.map(entry => entry.site.domain), ['alt.example']);
 });
 
+test('an explicit probe retry deadline re-queues a host without losing its family', () => {
+  const sites = parseDirectory(directory);
+  const probes = new Map([['alt.example', { family: 'alpha', checked: 100, retry: 200 }]]);
+  assert.ok(!nextAdapterChecks(sites, new Map(), probes, 199, 10).some(site => site.domain === 'alt.example'));
+  assert.ok(nextAdapterChecks(sites, new Map(), probes, 200, 10).some(site => site.domain === 'alt.example'));
+  assert.equal(playbackRecords(sites, new Map(), probes, new Set(['alpha'])).compatible.has('alt.example'), true);
+});
+
 test('new Rive mirrors are discovered from FMHY and its mirror reference stays in the directory', () => {
   const items = parseDirectory(`# Streaming Sites
 ## Stream Aggregators
