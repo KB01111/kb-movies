@@ -24,7 +24,7 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
   const sources = catalog.sources.current().items;
   const sample = new Set(['Atlantic', 'CinemaOS', 'Movy', 'MovieNerds', 'Flyflix', 'Primeshows']);
   await resolver.inspect(sources.filter(site => sample.has(site.listingName)), catalog.probes(),
-    AbortSignal.timeout(25_000), (domain, checked, family) => catalog.saveProbe.run(domain, checked, family));
+    AbortSignal.timeout(25_000), (domain, checked, family, retry) => catalog.saveProbe.run(domain, checked, family, retry ?? null));
 
   async function until(script, timeout, label) {
     const expires = Date.now() + timeout;
@@ -121,6 +121,17 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
     await until(`document.querySelector('[data-episode="${first}"][aria-current]') !== null`, 12_000, 'Show saved episode');
     await evaluate("document.querySelector('#details-play').click()");
     const resumed = await playing(124, 'Resume Breaking Bad S02E01');
+    await until("!document.querySelector('#player-season-label').hidden", 12_000, 'Player season selector');
+    const picker = await evaluate(`(() => {
+      const season = document.querySelector('#player-season-select');
+      const episode = document.querySelector('#player-episode-select');
+      return { season: season.value, seasons: season.options.length, episode: episode.value, episodes: episode.options.length };
+    })()`);
+    assert.equal(picker.season, '2');
+    assert.ok(picker.seasons >= 2, 'Player season selector did not list every season');
+    assert.equal(picker.episode, first);
+    assert.ok(picker.episodes >= 2, 'Player episode selector did not list the season');
+    console.log(`Player pickers: season ${picker.season} of ${picker.seasons}, episode ${picker.episode} of ${picker.episodes} listed.`);
     await evaluate("document.querySelector('#next-episode').click()");
     await until("document.querySelector('#player-title').textContent.includes('S02E02')", 3000, 'Switch to next episode');
     const next = await playing(6, 'Play Breaking Bad S02E02');
