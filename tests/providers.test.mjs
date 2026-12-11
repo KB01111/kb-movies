@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, BROWSER_UA,
+  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, BROWSER_UA, exactTitleMatch,
 } from '../src/providers/http.mjs';
 import { unsealPlay4u } from '../src/providers/play4u.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
@@ -45,6 +45,17 @@ test('parseHlsMaster extracts 4K resolution, codecs, and alternate audio languag
   assert.equal(parsed.codec, 'hvc1.1.6.L150,mp4a.40.2');
   assert.deepEqual(parsed.audioLanguages, ['eng', 'spa']);
   assert.equal(parseHlsMaster('{"error":"not found"}').valid, false);
+});
+
+test('series source matching requires an exact title and compatible year', () => {
+  const items = [
+    { title: 'Rome', year: '2018', externalId: 'film' },
+    { title: 'Rome', year: '2005', externalId: 'series' },
+    { title: 'Rome: The Series', year: '2005', externalId: 'unrelated' },
+  ];
+  assert.equal(exactTitleMatch(items, { title: 'Rome', year: '2005' })?.externalId, 'series');
+  assert.equal(exactTitleMatch(items, { title: 'Rome', year: '1999' }), null);
+  assert.equal(exactTitleMatch(items, { title: 'Rome series', year: '2005' }), null);
 });
 
 test('isChallengeResponse detects Cloudflare, Turnstile, and Anubis without bypassing', () => {

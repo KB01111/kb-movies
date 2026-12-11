@@ -1,4 +1,4 @@
-import { BROWSER_UA, fetchJson, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, exactTitleMatch, fetchJson, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://cno.to';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -138,10 +138,7 @@ export const cnoAdapter = {
     let targetId = providerRef?.externalId || (title?.tmdbId ? String(title.tmdbId) : '');
     if (!targetId && title?.title) {
       const found = await this.search({ query: title.title, type: episode ? 'series' : 'movie', page: 1, signal });
-      const norm = title.title.toLowerCase().trim();
-      const match = found.items.find(item =>
-        item.title.toLowerCase().trim() === norm && (!title.year || !item.year || item.year === String(title.year))
-      ) || found.items[0];
+      const match = exactTitleMatch(found.items, title);
       if (match) targetId = match.externalId;
     }
     if (!targetId) return [];
@@ -167,7 +164,7 @@ export const cnoAdapter = {
         providerId: 'cno',
         domain: 'cno.to',
         tier: 'custom-4k',
-        height: probe.height || 1080,
+        height: probe.height,
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
         audioLanguages: probe.audioLanguages,
