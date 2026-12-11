@@ -58,6 +58,19 @@ test('series source matching requires an exact title and compatible year', () =>
   assert.equal(exactTitleMatch(items, { title: 'Rome series', year: '2005' }), null);
 });
 
+test('exact title matching accepts identical non-Latin titles', () => {
+  const item = { title: '千と千尋の神隠し' };
+  assert.equal(exactTitleMatch([item], { title: '千と千尋の神隠し' }), item);
+});
+
+test('exact title matching distinguishes non-Latin titles with the same numeric suffix', () => {
+  assert.equal(exactTitleMatch([{ title: '怪獣 8' }], { title: '銀河 8' }), null);
+});
+
+test('exact title matching distinguishes non-ASCII digits', () => {
+  assert.equal(exactTitleMatch([{ title: 'Series ٢' }], { title: 'Series ٣' }), null);
+});
+
 test('isChallengeResponse detects Cloudflare, Turnstile, and Anubis without bypassing', () => {
   assert.equal(isChallengeResponse(403, new Headers({ 'cf-mitigated': 'challenge' }), ''), true);
   assert.equal(isChallengeResponse(403, new Headers(), '<title>Just a moment...</title>'), true);

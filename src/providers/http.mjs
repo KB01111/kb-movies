@@ -94,7 +94,7 @@ export function firstText(...values) {
 
 function normalizedTitle(value) {
   return String(value ?? '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, ' ').trim();
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
 export function exactTitleMatch(items, title) {
