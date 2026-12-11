@@ -1,4 +1,4 @@
-import { BROWSER_UA, fetchJson, fetchText, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, exactTitleMatch, fetchJson, fetchText, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://play4u.org';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -159,15 +159,11 @@ export const play4uAdapter = {
   },
 
   async resolve({ title, episode, providerRef, signal } = {}) {
-    let key = /^tt\d{7,12}$/.test(title?.id ?? '') ? title.id
-      : /^tt\d{7,12}$/.test(title?.imdbId ?? '') ? title.imdbId
-      : providerRef?.externalId || '';
+    let key = providerRef?.externalId || (/^tt\d{7,12}$/.test(title?.id ?? '') ? title.id
+      : /^tt\d{7,12}$/.test(title?.imdbId ?? '') ? title.imdbId : '');
     if (!key && title?.title) {
       const found = await this.search({ query: title.title, type: episode ? 'series' : 'movie', page: 1, signal });
-      const norm = title.title.toLowerCase().trim();
-      const match = found.items.find(item =>
-        item.title.toLowerCase().trim() === norm && (!title.year || !item.year || item.year === String(title.year))
-      ) || found.items[0];
+      const match = exactTitleMatch(found.items, title);
       if (match) key = match.imdbId || match.externalId;
     }
     if (!key) return [];
@@ -203,7 +199,7 @@ export const play4uAdapter = {
         providerId: 'play4u',
         domain: 'play4u.org',
         tier: 'custom-dedicated',
-        height: probe.height || 1080,
+        height: probe.height,
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
         audioLanguages: probe.audioLanguages,

@@ -92,6 +92,23 @@ export function firstText(...values) {
   return '';
 }
 
+function normalizedTitle(value) {
+  return String(value ?? '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+export function exactTitleMatch(items, title) {
+  const wanted = normalizedTitle(title?.title);
+  if (!wanted || !Array.isArray(items)) return null;
+  const year = String(title?.year ?? '').slice(0, 4);
+  const matches = items.filter(item => {
+    if (normalizedTitle(item?.title) !== wanted) return false;
+    const candidateYear = String(item?.year ?? '').slice(0, 4);
+    return !year || !candidateYear || year === candidateYear;
+  });
+  return matches.find(item => year && String(item.year ?? '').slice(0, 4) === year) || matches[0] || null;
+}
+
 export function qualityLabelFor(height) {
   const n = Number(height) || 0;
   if (n >= 2160) return '4K';
