@@ -721,21 +721,29 @@ export class Catalog {
         externalId: providerKey.externalId, type: 'movie', pageUrl: ref?.pageUrl,
       }).catch(() => null);
       if (detail) {
+        // HTML adapter details often carry an IMDb id but no TMDB id. Without
+        // one, every TMDB-keyed source (embed registry, FMHY engine, Rive)
+        // stays locked out, so borrow the TMDB id from Cinemeta when known.
+        const metaImdb = imdbId(detail.imdbId) ? detail.imdbId : imdbId(stored?.imdbId) ? stored.imdbId : null;
+        const meta = !detail.tmdbId && metaImdb
+          ? await fetchResource(`${CINEMETA}/meta/movie/${metaImdb}.json`)
+            .then(result => toTitle(result.meta, 'movie')).catch(() => null)
+          : null;
         return this.store({
           ...(stored || {}),
           id,
           type: 'movie',
           title: detail.title || stored?.title || providerKey.externalId,
-          year: detail.year || stored?.year || '',
+          year: detail.year || meta?.year || stored?.year || '',
           imdbId: imdbId(detail.imdbId) ? detail.imdbId : (stored?.imdbId || null),
-          tmdbId: detail.tmdbId || stored?.tmdbId || null,
-          poster: httpsUrl(detail.poster) || stored?.poster || '',
-          backdrop: httpsUrl(detail.backdrop) || stored?.backdrop || '',
-          logo: httpsUrl(detail.logo) || stored?.logo || '',
-          description: detail.overview || stored?.description || '',
-          runtime: detail.runtime || stored?.runtime || '',
-          genres: detail.genres?.length ? detail.genres : (stored?.genres || []),
-          rating: detail.rating || stored?.rating || null,
+          tmdbId: detail.tmdbId || meta?.tmdbId || stored?.tmdbId || null,
+          poster: httpsUrl(detail.poster) || meta?.poster || stored?.poster || '',
+          backdrop: httpsUrl(detail.backdrop) || meta?.backdrop || stored?.backdrop || '',
+          logo: httpsUrl(detail.logo) || meta?.logo || stored?.logo || '',
+          description: detail.overview || meta?.description || stored?.description || '',
+          runtime: detail.runtime || meta?.runtime || stored?.runtime || '',
+          genres: detail.genres?.length ? detail.genres : (meta?.genres?.length ? meta.genres : (stored?.genres || [])),
+          rating: detail.rating || meta?.rating || stored?.rating || null,
           providers: mergeProviders(stored?.providers, [{
             id: providerKey.provider,
             name: getProvider(providerKey.provider)?.name || providerKey.provider,
@@ -747,7 +755,23 @@ export class Catalog {
           maxQuality: pickHigherQuality(stored?.maxQuality, detail.maxQuality),
         });
       }
-      if (stored) return stored;
+      if (stored) {
+        // Provider page unreachable: still unlock TMDB-keyed sources from a
+        // known IMDb id rather than returning a permanently unplayable record.
+        if (!stored.tmdbId && imdbId(stored.imdbId)) {
+          const meta = await fetchResource(`${CINEMETA}/meta/movie/${stored.imdbId}.json`)
+            .then(result => toTitle(result.meta, 'movie')).catch(() => null);
+          if (meta?.tmdbId) {
+            return this.store({
+              ...stored,
+              tmdbId: meta.tmdbId,
+              description: stored.description || meta.description || '',
+              poster: stored.poster || meta.poster || '',
+            });
+          }
+        }
+        return stored;
+      }
       throw new Error('Movie metadata unavailable.');
     }
 
@@ -781,12 +805,18 @@ export class Catalog {
     });
     if (!detail) throw new Error('Series metadata unavailable.');
     // If provider resolved an IMDb ID and has no episodes yet, we can enrich from Cinemeta too.
+    // The same lookup also supplies the TMDB id when episodes exist but the
+    // provider page never exposed one; without it TMDB-keyed sources and the
+    // FMHY engine cannot resolve any episode of this series.
     let videos = detail.episodes || [];
-    if (!videos.length && imdbId(detail.imdbId)) {
-      const cm = await fetchResource(`${CINEMETA}/meta/series/${detail.imdbId}.json`).catch(() => null);
-      if (Array.isArray(cm?.meta?.videos)) {
+    let metaTitle = null;
+    const metaImdb = imdbId(detail.imdbId) ? detail.imdbId : imdbId(stored?.imdbId) ? stored.imdbId : null;
+    if (metaImdb && (!videos.length || !detail.tmdbId)) {
+      const cm = await fetchResource(`${CINEMETA}/meta/series/${metaImdb}.json`).catch(() => null);
+      metaTitle = cm?.meta ? toTitle(cm.meta, 'series') : null;
+      if (!videos.length && Array.isArray(cm?.meta?.videos)) {
         videos = cm.meta.videos
-          .filter(v => !v?.id || String(v.id).startsWith(`${detail.imdbId}:`))
+          .filter(v => !v?.id || String(v.id).startsWith(`${metaImdb}:`))
           .map(({ id: _cmId, ...rest }) => rest);
       }
     }
@@ -795,16 +825,16 @@ export class Catalog {
       id,
       type: 'series',
       title: detail.title || stored?.title || providerKey.externalId,
-      year: detail.year || stored?.year || '',
+      year: detail.year || metaTitle?.year || stored?.year || '',
       imdbId: imdbId(detail.imdbId) ? detail.imdbId : (stored?.imdbId || null),
-      tmdbId: detail.tmdbId || stored?.tmdbId || null,
-      poster: httpsUrl(detail.poster) || stored?.poster || '',
-      backdrop: httpsUrl(detail.backdrop) || stored?.backdrop || '',
-      logo: httpsUrl(detail.logo) || stored?.logo || '',
-      description: detail.overview || stored?.description || '',
-      runtime: detail.runtime || stored?.runtime || '',
-      genres: detail.genres?.length ? detail.genres : (stored?.genres || []),
-      rating: detail.rating || stored?.rating || null,
+      tmdbId: detail.tmdbId || metaTitle?.tmdbId || stored?.tmdbId || null,
+      poster: httpsUrl(detail.poster) || metaTitle?.poster || stored?.poster || '',
+      backdrop: httpsUrl(detail.backdrop) || metaTitle?.backdrop || stored?.backdrop || '',
+      logo: httpsUrl(detail.logo) || metaTitle?.logo || stored?.logo || '',
+      description: detail.overview || metaTitle?.description || stored?.description || '',
+      runtime: detail.runtime || metaTitle?.runtime || stored?.runtime || '',
+      genres: detail.genres?.length ? detail.genres : (metaTitle?.genres?.length ? metaTitle.genres : (stored?.genres || [])),
+      rating: detail.rating || metaTitle?.rating || stored?.rating || null,
       providers: mergeProviders(stored?.providers, [{
         id: providerKey.provider,
         name: getProvider(providerKey.provider)?.name || providerKey.provider,

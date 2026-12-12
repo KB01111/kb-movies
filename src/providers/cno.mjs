@@ -1,4 +1,4 @@
-import { BROWSER_UA, fetchJson, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, fetchJson, firstText, pickProviderMatch, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://cno.to';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -138,10 +138,10 @@ export const cnoAdapter = {
     let targetId = providerRef?.externalId || (title?.tmdbId ? String(title.tmdbId) : '');
     if (!targetId && title?.title) {
       const found = await this.search({ query: title.title, type: episode ? 'series' : 'movie', page: 1, signal });
-      const norm = title.title.toLowerCase().trim();
-      const match = found.items.find(item =>
-        item.title.toLowerCase().trim() === norm && (!title.year || !item.year || item.year === String(title.year))
-      ) || found.items[0];
+      const match = pickProviderMatch(found.items, {
+        title: title.title, year: title.year, tmdbId: title.tmdbId,
+        imdbId: /^tt\d{7,12}$/.test(title.imdbId || '') ? title.imdbId : title.id,
+      });
       if (match) targetId = match.externalId;
     }
     if (!targetId) return [];
@@ -167,7 +167,12 @@ export const cnoAdapter = {
         providerId: 'cno',
         domain: 'cno.to',
         tier: 'custom-4k',
-        height: probe.height || 1080,
+        // Report only what the master playlist measured; an unmeasured
+        // rendition is Adaptive, not a guessed 1080p that outranks real 720p.
+        height: probe.height || 0,
+        bitrate: probe.bitrate || 0,
+        frameRate: probe.frameRate || 0,
+        videoRange: probe.videoRange || '',
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
         audioLanguages: probe.audioLanguages,

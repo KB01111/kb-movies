@@ -101,8 +101,12 @@ export function rankSources(streams) {
   return unique.sort((a, b) => {
     const kindRank = item => item.type === 'site' ? 2 : item.type === 'embed' ? 1 : 0;
     const tierRank = item => TIER_RANK[item.tier] ?? 3;
+    // Measured height first, then measured bitrate: two 1080p streams are not
+    // equal when one carries twelve times the data. Unknown heights (0) stay
+    // behind measured ones instead of borrowing a default resolution.
     return kindRank(a) - kindRank(b)
-      || (b.height || 0) - (a.height || 0)
+      || (Number(b.height) || 0) - (Number(a.height) || 0)
+      || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0)
       || tierRank(a) - tierRank(b);
   });
 }

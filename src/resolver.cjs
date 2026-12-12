@@ -141,6 +141,10 @@ async function createResolver({ blocked = () => false } = {}) {
       domain: stream.domain,
       tier: stream.tier || 'generic',
       height,
+      bitrate: Number(stream.bitrate) || 0,
+      frameRate: Number(stream.frameRate) || 0,
+      videoRange: stream.videoRange || '',
+      width: Number(stream.width) || 0,
       qualityLabel: stream.qualityLabel || qualityLabelFor(height),
       codec: stream.codec || '',
       audioLanguages: Array.isArray(stream.audioLanguages) ? stream.audioLanguages : [],
@@ -192,11 +196,34 @@ async function createResolver({ blocked = () => false } = {}) {
           ...(signal ? { signal } : {}),
         });
         if (signal?.aborted) return [];
-        return result.streams.flatMap(stream => {
-          if (!['hls', 'http'].includes(stream.protocol) || stream.validation === 'unverified') return [];
+        const usable = result.streams.filter(stream =>
+          ['hls', 'http'].includes(stream.protocol) && stream.validation !== 'unverified'
+          && records.has(stream.sourceId));
+        // Most extractors report a resolution, but an unmeasured master would
+        // rank below every measured stream even when it carries 4K. Probe the
+        // first few unmeasured playlists (bounded, parallel, short timeout) so
+        // ranking compares measured heights and bitrates, not guesses.
+        const measured = new Map();
+        const unmeasured = usable
+          .filter(stream => stream.protocol === 'hls' && !stream.resolution?.height)
+          .slice(0, 12);
+        for (let offset = 0; offset < unmeasured.length; offset += 6) {
+          if (signal?.aborted) return [];
+          await Promise.all(unmeasured.slice(offset, offset + 6).map(async stream => {
+            try {
+              const timeout = AbortSignal.timeout(1800);
+              const probeSignal = signal && typeof AbortSignal.any === 'function'
+                ? AbortSignal.any([signal, timeout]) : timeout;
+              const probe = await probePlaylist(stream.url, stream.headers || {}, probeSignal, blocked);
+              if (probe?.valid) measured.set(stream, probe);
+            } catch { /* keep the stream unmeasured; ranking treats it as Adaptive */ }
+          }));
+        }
+        if (signal?.aborted) return [];
+        return usable.flatMap(stream => {
           const source = records.get(stream.sourceId);
-          if (!source) return [];
-          const height = stream.resolution?.height || 0;
+          const probe = measured.get(stream);
+          const height = probe?.height || stream.resolution?.height || 0;
           try { return [relayDirectStream({
             url: stream.url,
             type: stream.protocol === 'hls' ? 'hls' : 'file',
@@ -204,6 +231,13 @@ async function createResolver({ blocked = () => false } = {}) {
             domain: source.canonicalDomain,
             tier: height >= 2160 ? 'custom-4k' : 'generic',
             height,
+            width: probe?.width || stream.resolution?.width || 0,
+            bitrate: probe?.bitrate || Number(stream.bitrate) || Number(stream.bandwidth) || 0,
+            frameRate: probe?.frameRate || 0,
+            videoRange: probe?.videoRange || '',
+            codec: probe?.codec || '',
+            audioLanguages: probe?.audioLanguages || [],
+            qualityLabel: probe?.qualityLabel,
             headers: stream.headers,
             subtitles: (stream.subtitles ?? []).map(t => ({
               url: t.url, label: t.label, language: t.language,
@@ -224,9 +258,23 @@ async function createResolver({ blocked = () => false } = {}) {
         }
       }
 
-      const hasFastDirect = customMapped.some(item => item.type === 'hls' || item.type === 'file');
-      if (hasFastDirect && typeof onMore === 'function') {
-        void webstreamTask.then(extra => {
+      // Any playable custom result (direct or embed) is enough to start: give
+      // the FMHY engine a short grace window to join the first ranked list,
+      // then hand it to onMore instead of making the viewer stare at the
+      // "checking sources" screen for the engine's full 18s deadline. Late
+      // arrivals still append (and auto-upgrade in the player) when they land.
+      if (customMapped.length && typeof onMore === 'function') {
+        let settled = false;
+        let settledResults = [];
+        const tracked = webstreamTask.then(extra => {
+          settled = true;
+          settledResults = extra;
+          return extra;
+        });
+        await Promise.race([tracked, new Promise(resolve => setTimeout(resolve, 2500))]);
+        if (signal?.aborted) return [];
+        if (settled) return [...customMapped, ...settledResults];
+        void tracked.then(extra => {
           if (!signal?.aborted && Array.isArray(extra) && extra.length) {
             onMore(extra);
           }

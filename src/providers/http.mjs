@@ -216,33 +216,115 @@ export async function fetchJson(url, opts = {}) {
 }
 
 export function parseHlsMaster(manifest) {
+  const empty = {
+    valid: false, height: 0, width: 0, bitrate: 0, frameRate: 0, videoRange: '',
+    qualityLabel: 'Adaptive', codec: '', audioLanguages: [],
+  };
   if (typeof manifest !== 'string' || !manifest.trimStart().startsWith('#EXTM3U')) {
-    return { valid: false, height: 0, qualityLabel: 'Adaptive', codec: '', audioLanguages: [] };
+    return empty;
   }
+  // The best variant wins on height first, then bandwidth: a 1080p rendition at
+  // 12 Mbps is visibly better than a 1080p rendition at 800 kbps, and ranking
+  // needs the bitrate to tell them apart.
+  let best = { height: 0, width: 0, bitrate: 0, frameRate: 0, videoRange: '', codec: '' };
   let maxHeight = 0;
-  let codec = '';
+  let maxBitrate = 0;
   const audioLanguages = new Set();
   for (const line of manifest.split(/\r?\n/)) {
     if (line.startsWith('#EXT-X-STREAM-INF:')) {
-      const resMatch = /RESOLUTION=\d+x(\d+)/i.exec(line);
-      const h = resMatch ? Number(resMatch[1]) : 0;
-      if (h > maxHeight) {
-        maxHeight = h;
-        const codecMatch = /CODECS="([^"]+)"/i.exec(line);
-        if (codecMatch) codec = codecMatch[1];
-      }
+      const resMatch = /RESOLUTION=(\d+)x(\d+)/i.exec(line);
+      const width = resMatch ? Number(resMatch[1]) : 0;
+      const height = resMatch ? Number(resMatch[2]) : 0;
+      const bandwidth = Number(/BANDWIDTH=(\d+)/i.exec(line)?.[1])
+        || Number(/AVERAGE-BANDWIDTH=(\d+)/i.exec(line)?.[1]) || 0;
+      maxBitrate = Math.max(maxBitrate, bandwidth);
+      const candidate = {
+        height,
+        width,
+        bitrate: bandwidth,
+        frameRate: Number(/FRAME-RATE=([\d.]+)/i.exec(line)?.[1]) || 0,
+        videoRange: /VIDEO-RANGE=([^,\s]+)/i.exec(line)?.[1] || '',
+        codec: /CODECS="([^"]+)"/i.exec(line)?.[1] || '',
+      };
+      const better = candidate.height > best.height
+        || (candidate.height === best.height && candidate.height > 0 && candidate.bitrate > best.bitrate)
+        || (candidate.height === 0 && best.height === 0 && candidate.bitrate > best.bitrate);
+      if (better) best = candidate;
+      maxHeight = Math.max(maxHeight, height);
     } else if (line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line)) {
       const lang = /LANGUAGE="([^"]+)"/i.exec(line)?.[1] || /NAME="([^"]+)"/i.exec(line)?.[1];
       if (lang) audioLanguages.add(lang);
     }
   }
+  const height = best.height || maxHeight;
   return {
     valid: true,
-    height: maxHeight,
-    qualityLabel: qualityLabelFor(maxHeight),
-    codec,
+    height,
+    width: best.width,
+    bitrate: best.bitrate || maxBitrate,
+    frameRate: best.frameRate,
+    videoRange: best.videoRange,
+    qualityLabel: qualityLabelFor(height),
+    codec: best.codec,
     audioLanguages: [...audioLanguages],
   };
+}
+
+// Provider search results spell titles inconsistently ("The Matrix" vs
+// "Matrix", punctuation, casing). Match on IDs first, then on a normalised
+// title, and never fall back to the first result: playing the wrong title is
+// worse than reporting no match and letting other sources answer.
+export function normalizeMatchTitle(value) {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripLeadingArticle(title) {
+  return title.replace(/^(?:the|a|an)\s+/, '');
+}
+
+export function pickProviderMatch(items, { title = '', year = '', tmdbId = null, imdbId = null } = {}) {
+  if (!Array.isArray(items) || !items.length) return null;
+  const wantedYear = String(year || '').slice(0, 4);
+  const exact = normalizeMatchTitle(title);
+  const stripped = stripLeadingArticle(exact);
+  const wantedImdb = /^tt\d{7,12}$/.test(imdbId || '') ? imdbId : null;
+  const wantedTmdb = Number.isSafeInteger(Number(tmdbId)) && Number(tmdbId) > 0 ? Number(tmdbId) : null;
+  let best = null;
+  let bestScore = 0;
+  for (const item of items) {
+    if (!item) continue;
+    let score = 0;
+    const itemImdb = /^tt\d{7,12}$/.test(item.imdbId || '') ? item.imdbId
+      : /^tt\d{7,12}$/.test(item.externalId || '') ? item.externalId : null;
+    const itemTmdb = Number.isSafeInteger(Number(item.tmdbId)) && Number(item.tmdbId) > 0
+      ? Number(item.tmdbId)
+      : (/^\d+$/.test(String(item.externalId || '')) ? Number(item.externalId) : null);
+    if (wantedImdb && itemImdb === wantedImdb) {
+      score = 1000;
+    } else if (wantedTmdb && itemTmdb === wantedTmdb) {
+      score = 900;
+    } else {
+      const itemTitle = normalizeMatchTitle(item.title);
+      if (!itemTitle || !exact) continue;
+      const itemYear = String(item.year || '').slice(0, 4);
+      const yearMatches = Boolean(wantedYear && itemYear && itemYear === wantedYear);
+      const yearUnknown = !wantedYear || !itemYear;
+      // Both years known and different means a remake or a different title that
+      // merely shares a name; a title-only match must not override that.
+      if (itemTitle === exact) score = yearMatches ? 500 : yearUnknown ? 400 : 0;
+      else if (stripLeadingArticle(itemTitle) === stripped) score = yearMatches ? 450 : yearUnknown ? 350 : 0;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+  return bestScore >= 350 ? best : null;
 }
 
 export async function probeHlsMaster(url, { headers = {}, timeoutMs = 5500, signal } = {}) {

@@ -1484,7 +1484,9 @@ function syncSourceOptions(selectedIndex) {
 }
 
 function formatSourceOption(source) {
-  return `${source.source} · ${source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive')}`;
+  const quality = source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive');
+  const bitrate = Number(source.bitrate) || 0;
+  return `${source.source} · ${quality}${bitrate >= 1_000_000 ? ` · ${(bitrate / 1_000_000).toFixed(1)} Mbps` : ''}`;
 }
 
 function resetVideo() {
@@ -1514,23 +1516,59 @@ function resetVideo() {
   speedLabel.hidden = true;
 }
 
+// Best untried, unblocked candidate by measured height, then bitrate. Ties
+// keep list order, which for embeds is the verified/latency registry order.
+function bestRemainingIndex(state, fromIndex = 0) {
+  let best = -1;
+  let bestHeight = -1;
+  let bestBitrate = -1;
+  state.candidates.forEach((source, position) => {
+    if (position < fromIndex || state.failed.has(position) || isBlockedSource(source)) return;
+    const height = Number(source.height) || 0;
+    const bitrate = Number(source.bitrate) || 0;
+    if (height > bestHeight || (height === bestHeight && bitrate > bestBitrate)) {
+      best = position;
+      bestHeight = height;
+      bestBitrate = bitrate;
+    }
+  });
+  return best;
+}
+
+function exhaustPlayback(state) {
+  state.exhausted = true;
+  resetVideo();
+  const blockedRemaining = state.candidates.some((source, position) =>
+    !state.failed.has(position) && isBlockedSource(source));
+  playerStatus('No playable stream', blockedRemaining
+    ? 'Every remaining source is blocked. Unblock a source to try it again.'
+    : 'All sources checked so far did not provide a stream the player could open.', false);
+}
+
 function advance(state, index) {
   if (playback !== state || state.index !== index || state.failed.has(index)) return;
   state.failed.add(index);
-  const next = state.candidates.findIndex((source, position) =>
-    !state.failed.has(position) && !isBlockedSource(source));
+  const next = bestRemainingIndex(state);
   if (next >= 0) {
     state.manualSelection = false;
     void selectSource(state, next);
-  } else {
-    state.exhausted = true;
-    resetVideo();
-    const blockedRemaining = state.candidates.some((source, position) =>
-      !state.failed.has(position) && isBlockedSource(source));
-    playerStatus('No playable stream', blockedRemaining
-      ? 'Every remaining source is blocked. Unblock a source to try it again.'
-      : 'The sources checked so far did not provide a stream the player could open.', false);
+    return;
   }
+  // The first embed batch is a bound, not the whole registry: ask the main
+  // process for the next batch before declaring exhaustion. Appended sources
+  // arrive through onSources, which selects them because the current one failed.
+  if (typeof api.moreSources === 'function' && !state.noMoreSources) {
+    state.noMoreSources = true;
+    playerStatus('Checking more sources', 'Looking for additional providers…');
+    void api.moreSources(state.key).then(count => {
+      if (playback !== state) return;
+      if (!count) exhaustPlayback(state);
+    }).catch(() => {
+      if (playback === state) exhaustPlayback(state);
+    });
+    return;
+  }
+  exhaustPlayback(state);
 }
 
 async function selectSource(state, index) {
@@ -1594,7 +1632,16 @@ async function selectSource(state, index) {
         qualities.disabled = data.levels.length < 2;
         if (!qualityPinned && data.levels.length > 1) {
           // Default to the best rendition available; Auto is still one click away.
-          const best = data.levels.length - 1;
+          // Manifest order is not a quality ranking (many CDNs list the highest
+          // variant first), so pick by measured height, then bitrate, then rate.
+          let best = 0;
+          data.levels.forEach((level, levelIndex) => {
+            const current = data.levels[best];
+            const score = item => [Number(item?.height) || 0, Number(item?.bitrate) || 0, Number(item?.frameRate) || 0];
+            const [h, b, f] = score(level);
+            const [ch, cb, cf] = score(current);
+            if (h > ch || (h === ch && (b > cb || (b === cb && f > cf)))) best = levelIndex;
+          });
           qualities.value = String(best);
           engine.currentLevel = best;
         }
@@ -1727,7 +1774,9 @@ async function play(movie, episode = null, preferredProvider = null) {
     let preferred = preferredProvider ? state.candidates.findIndex(source =>
       source.providerId === preferredProvider.id || source.domain === preferredProvider.domain) : -1;
     if (preferred < 0 || isBlockedSource(state.candidates[preferred])) {
-      preferred = state.candidates.findIndex(source => !isBlockedSource(source));
+      // Best measured quality first (late sources may sit after the ranked
+      // initial list); ties keep registry/list order.
+      preferred = bestRemainingIndex(state);
     }
     if (preferred < 0) {
       playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
@@ -2240,9 +2289,13 @@ api.onSources?.(payload => {
   });
   sources.disabled = false;
   syncSourceBlockButton();
-  if (playback.exhausted || playback.index < 0) {
-    const appended = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
-    const fallback = appended >= 0 ? appended : playback.candidates.findIndex(source => !isBlockedSource(source));
+  // A fresh batch re-opens the door to asking for another one if this batch
+  // also fails; advance() sets the flag again when it next runs out.
+  playback.noMoreSources = false;
+  const appendedBest = bestRemainingIndex(playback, startIndex);
+  if (playback.exhausted || playback.index < 0 || playback.failed.has(playback.index)) {
+    const fallback = appendedBest >= 0 ? appendedBest : bestRemainingIndex(playback);
+    playback.exhausted = false;
     if (fallback >= 0) {
       playback.manualSelection = false;
       void selectSource(playback, fallback);
@@ -2251,15 +2304,37 @@ api.onSources?.(payload => {
     }
     return;
   }
+  if (playback.manualSelection) return;
+  const current = playback.candidates[playback.index];
+  if (!current) return;
   // A blocked source only starts when the viewer picked it. If an unblocked
   // alternative arrives while that is playing, switch to it.
-  const current = playback.candidates[playback.index];
-  if (current && isBlockedSource(current) && !playback.manualSelection) {
-    const next = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
-    if (next >= 0) {
+  if (isBlockedSource(current)) {
+    if (appendedBest >= 0) {
       playback.manualSelection = false;
-      void selectSource(playback, next);
+      void selectSource(playback, appendedBest);
     }
+    return;
+  }
+  // Late-arriving sources (the broad FMHY search finishing after a fast custom
+  // source already started) must not sit unused at the bottom of the list:
+  // switch seamlessly when one beats the current source's quality ceiling.
+  // HLS candidates report their top rendition, so compare against that; a
+  // progressive file can only ever play at its measured height. Position is
+  // preserved by selectSource, and a manual pick is never overridden.
+  if (appendedBest < 0) return;
+  const candidate = playback.candidates[appendedBest];
+  const currentCeiling = current.type === 'hls'
+    ? (Number(current.height) || Number(video.videoHeight) || 0)
+    : (Number(video.videoHeight) || Number(current.height) || 0);
+  const candidateHeight = Number(candidate.height) || 0;
+  const candidateBitrate = Number(candidate.bitrate) || 0;
+  const better = candidateHeight > currentCeiling
+    || (candidateHeight === currentCeiling && currentCeiling > 0
+      && candidateBitrate > (Number(current.bitrate) || 0));
+  if (better) {
+    playback.manualSelection = false;
+    void selectSource(playback, appendedBest);
   }
 });
 

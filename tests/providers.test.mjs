@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, BROWSER_UA,
+  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, BROWSER_UA, pickProviderMatch,
 } from '../src/providers/http.mjs';
 import { unsealPlay4u } from '../src/providers/play4u.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
@@ -41,10 +41,134 @@ test('parseHlsMaster extracts 4K resolution, codecs, and alternate audio languag
   const parsed = parseHlsMaster(manifest);
   assert.equal(parsed.valid, true);
   assert.equal(parsed.height, 2160);
+  assert.equal(parsed.width, 3840);
+  assert.equal(parsed.bitrate, 18_000_000);
   assert.equal(parsed.qualityLabel, '4K');
   assert.equal(parsed.codec, 'hvc1.1.6.L150,mp4a.40.2');
   assert.deepEqual(parsed.audioLanguages, ['eng', 'spa']);
   assert.equal(parseHlsMaster('{"error":"not found"}').valid, false);
+});
+
+test('parseHlsMaster picks bitrate of the best variant and reports frame rate and range', () => {
+  const parsed = parseHlsMaster(`#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,FRAME-RATE=25.000,VIDEO-RANGE=SDR
+/1080-low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=1920x1080,FRAME-RATE=23.976,VIDEO-RANGE=HDR10,CODECS="hvc1.1.6.L150"
+/1080-high.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720
+/720.m3u8`);
+  assert.equal(parsed.height, 1080);
+  assert.equal(parsed.bitrate, 12_000_000, 'same height: the higher-bandwidth variant wins');
+  assert.equal(parsed.frameRate, 23.976);
+  assert.equal(parsed.videoRange, 'HDR10');
+  assert.equal(parsed.codec, 'hvc1.1.6.L150');
+});
+
+test('pickProviderMatch prefers IDs, then exact title + year, and never falls back to first result', () => {
+  const items = [
+    { externalId: '111', title: 'Matrix', year: '2020', tmdbId: 999, imdbId: 'tt9999999' },
+    { externalId: '603', title: 'The Matrix', year: '1999', tmdbId: 603, imdbId: 'tt0133093' },
+  ];
+  // IMDb id wins even though the other row is listed first.
+  assert.equal(pickProviderMatch(items, { title: 'Matrix', year: '2020', imdbId: 'tt0133093' }).externalId, '603');
+  // TMDB id wins over a conflicting title match.
+  assert.equal(pickProviderMatch(items, { title: 'Matrix', year: '2020', tmdbId: 603 }).externalId, '603');
+  // Leading article and punctuation differences still match, with the year.
+  assert.equal(pickProviderMatch(items, { title: 'Matrix!', year: '1999' }).externalId, '603');
+  // Same name, different year: a remake must not be played for the original.
+  assert.equal(pickProviderMatch([items[0]], { title: 'Matrix', year: '1999' }), null);
+  // No plausible match at all: report none instead of the first search row.
+  assert.equal(pickProviderMatch(items, { title: 'Completely Different', year: '2001' }), null);
+  assert.equal(pickProviderMatch([], { title: 'The Matrix' }), null);
+});
+
+test('rankSources compares bitrate at equal height and keeps unmeasured streams behind measured ones', () => {
+  const lowBitrate = { url: 'https://cdn.example/low.m3u8', type: 'hls', height: 1080, bitrate: 900_000, tier: 'custom-4k' };
+  const highBitrate = { url: 'https://cdn.example/high.m3u8', type: 'hls', height: 1080, bitrate: 12_000_000, tier: 'generic' };
+  const unmeasured = { url: 'https://cdn.example/master.m3u8', type: 'hls', height: 0, bitrate: 20_000_000, tier: 'custom-4k' };
+  const measured720 = { url: 'https://cdn.example/720.m3u8', type: 'hls', height: 720, bitrate: 2_000_000 };
+  const ordered = rankSources([lowBitrate, unmeasured, highBitrate, measured720]);
+  assert.deepEqual(ordered.map(s => s.url), [
+    highBitrate.url,
+    lowBitrate.url,
+    measured720.url,
+    unmeasured.url,
+  ]);
+});
+
+test('provider-only movie picks up its TMDB id from Cinemeta via the adapter IMDb id', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async url => {
+    const target = String(url);
+    if (target.includes('cinemeta')) {
+      return Response.json({
+        meta: {
+          id: 'tt0133093', type: 'movie', moviedb_id: 603, name: 'The Matrix', year: '1999',
+          description: 'A hacker learns the truth.', genres: ['Action'], imdbRating: '8.7',
+        },
+      });
+    }
+    if (target.includes('bingebang.sx')) {
+      return new Response(`<html><head>
+        <meta property="og:title" content="The Matrix · BingeBang">
+        <meta property="og:description" content="Provider overview">
+        <meta property="og:image" content="https://img.example/matrix.jpg">
+        <title>The Matrix</title></head><body>tt0133093</body></html>`, { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  const ingested = catalog.ingestProviderItem({
+    provider: 'bingebang', externalId: 'the-matrix-1999-x1', type: 'movie', title: 'The Matrix',
+    year: '1999', imdbId: null, tmdbId: null, poster: '', backdrop: '', overview: '', rating: null,
+    genres: [], pageUrl: 'https://bingebang.sx/movie/watch/the-matrix-1999-x1', maxQuality: '4K', playable: true,
+  });
+  assert.ok(ingested);
+  assert.equal(ingested.tmdbId, null);
+  const movie = await catalog.movie(ingested.id);
+  assert.equal(movie.tmdbId, 603, 'TMDB id borrowed from Cinemeta unlocks embed/FMHY sources');
+  assert.equal(movie.description, 'Provider overview');
+});
+
+test('provider-only series picks up its TMDB id from Cinemeta and keeps provider episodes', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async url => {
+    const target = String(url);
+    if (target.includes('cinemeta')) {
+      return Response.json({
+        meta: {
+          id: 'tt0903747', type: 'series', moviedb_id: 1396, name: 'Breaking Bad', year: '2008',
+          description: 'A teacher turns to crime.', genres: ['Drama'], imdbRating: '9.5',
+          videos: [
+            { id: 'tt0903747:1:1', season: 1, episode: 1, title: 'Pilot' },
+            { id: 'tt0903747:1:2', season: 1, episode: 2, title: 'Cat in the Bag' },
+          ],
+        },
+      });
+    }
+    if (target.includes('fli.cx')) {
+      return new Response(`<html><head>
+        <meta property="og:title" content="Breaking Bad - Flicx">
+        <meta property="og:description" content="Provider overview">
+        <meta property="og:image" content="https://img.example/bb.jpg">
+        <title>Breaking Bad</title></head><body>tt0903747</body></html>`, { status: 200 });
+    }
+    return new Response('not found', { status: 404 });
+  };
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  const ingested = catalog.ingestProviderItem({
+    provider: 'flicx', externalId: 'breaking-bad-2008', type: 'series', title: 'Breaking Bad',
+    year: '2008', imdbId: null, tmdbId: null, poster: '', backdrop: '', overview: '', rating: null,
+    genres: [], pageUrl: 'https://fli.cx/tv/breaking-bad-2008', maxQuality: '4K', playable: true,
+  });
+  assert.ok(ingested);
+  const { title, episodes } = await catalog.series(ingested.id);
+  assert.equal(title.tmdbId, 1396);
+  assert.deepEqual(episodes.map(ep => ep.key), [`${ingested.id}:1:1`, `${ingested.id}:1:2`]);
 });
 
 test('isChallengeResponse detects Cloudflare, Turnstile, and Anubis without bypassing', () => {
