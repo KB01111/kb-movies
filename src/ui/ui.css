@@ -201,10 +201,13 @@ main {
 .hero-logo { display: block; max-width: min(380px, 80%); max-height: 120px; margin: 14px 0 16px; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 4px 20px #0009); }
 .hero-title { font-size: clamp(32px, 4.2vw, 60px); line-height: 1; letter-spacing: -.045em; font-weight: 760; margin: 12px 0 14px; text-wrap: balance; }
 .hero .description { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: #d9dde4; }
-.hero-dots { position: absolute; right: 24px; bottom: 22px; display: flex; gap: 6px; z-index: 2; }
+.hero-dots { position: absolute; right: 24px; bottom: 22px; display: flex; align-items: center; gap: 6px; z-index: 2; }
 .hero-dots button { width: 8px; height: 8px; padding: 0; border: 0; border-radius: 99px; background: #ffffff55; transition: width .3s var(--ease), background .2s; }
 .hero-dots button:hover { background: #ffffffa0; }
 .hero-dots button[aria-current] { width: 26px; background: var(--accent); }
+.hero-dots button.hero-toggle { display: grid; place-items: center; width: 26px; height: 26px; margin-left: 4px; border-radius: 50%; background: #0b0d12b3; color: var(--text); }
+.hero-dots button.hero-toggle .icon { width: 13px; height: 13px; }
+.hero-dots button.hero-toggle:hover { background: #0b0d12e6; }
 .eyebrow { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
 
 .description { font-size: 14px; line-height: 1.6; color: #d3d8e0; max-width: 68ch; }
@@ -253,7 +256,10 @@ main {
 /* Title grid & cards */
 .movies-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 26px 18px; }
 .rail { display: grid; grid-auto-flow: column; grid-auto-columns: 158px; gap: 18px; overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; padding: 4px 2px 14px; margin: -4px -2px 0; }
-.rail .movie-card { scroll-snap-align: start; }
+.rail .card-wrap { scroll-snap-align: start; }
+/* The card and its remove control are siblings, so the control is never nested
+   inside the card's button. */
+.card-wrap { position: relative; display: grid; min-width: 0; }
 .movie-card { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 0; border: 0; border-radius: 10px; background: none; color: var(--text); text-align: left; animation: rise .45s var(--ease) both; animation-delay: calc(var(--i, 0) * 22ms); }
 .poster {
   position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 2 / 3; overflow: hidden; margin-bottom: 6px;
@@ -272,10 +278,11 @@ main {
 .quality-badge { position: absolute; top: 8px; right: 8px; z-index: 2; padding: 2px 6px; border-radius: 6px; font-size: 10px; font-weight: 780; letter-spacing: .04em; color: var(--accent-ink); background: var(--accent); box-shadow: 0 2px 8px #0009; }
 .poster-play { position: absolute; z-index: 2; display: grid; place-items: center; width: 46px; height: 46px; border-radius: 50%; color: var(--accent-ink); background: var(--accent); box-shadow: 0 8px 26px #0009; opacity: 0; transform: scale(.8); transition: opacity .2s, transform .25s var(--ease); }
 .poster-play .icon { width: 20px; height: 20px; margin-left: 2px; }
-.movie-card:hover .poster, .movie-card:focus-visible .poster { transform: translateY(-4px); box-shadow: 0 0 0 1px #f5a96b80, 0 18px 34px -14px #000; }
-.movie-card:hover .poster img { transform: scale(1.04); }
-.movie-card:hover .poster::after, .movie-card:focus-visible .poster::after { opacity: 1; }
-.movie-card:hover .poster-play, .movie-card:focus-visible .poster-play { opacity: 1; transform: none; }
+.card-wrap:hover .poster, .movie-card:focus-visible .poster { transform: translateY(-4px); box-shadow: 0 0 0 1px #f5a96b80, 0 18px 34px -14px #000; }
+.card-wrap:hover .poster img { transform: scale(1.04); }
+.card-wrap:hover .poster::after, .movie-card:focus-visible .poster::after { opacity: 1; }
+.card-wrap:hover .poster-play, .movie-card:focus-visible .poster-play { opacity: 1; transform: none; }
+.card-wrap:focus-within .poster { box-shadow: 0 0 0 1px #f5a96b80; }
 .movie-card:focus-visible { outline-offset: 4px; }
 .movie-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 650; line-height: 1.25; }
 .movie-meta { font-size: 12px; color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -288,7 +295,7 @@ main {
   opacity: 0; transition: opacity .18s, background .15s;
 }
 .card-remove .icon { width: 13px; height: 13px; }
-.movie-card:hover .card-remove, .movie-card:focus-within .card-remove, .card-remove:focus-visible { opacity: 1; }
+.card-wrap:hover .card-remove, .card-wrap:focus-within .card-remove, .card-remove:focus-visible { opacity: 1; }
 .card-remove:hover { background: #c94a4a; border-color: #ff7a7a66; }
 .load-more { display: flex; margin: 34px auto 0; min-width: 160px; }
 

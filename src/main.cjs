@@ -3,7 +3,7 @@ const { FiltersEngine, Request } = require('@ghostery/adblocker');
 const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
-const { createMediaDiscovery } = require('./media-discovery.cjs');
+const { createMediaDiscovery, DISCOVERY_FAILOVER_TIMEOUT } = require('./media-discovery.cjs');
 const { MAX_VTT_BYTES, readVttBody } = require('./subtitle-limits.cjs');
 const { createSubtitleService } = require('./subtitles.cjs');
 
@@ -19,6 +19,9 @@ const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_IMG_CACHE_BYTES = 24 * 1024 * 1024;
 const MAX_IMG_CACHE_ITEMS = 200;
 const MAX_IMG_CONCURRENCY = 8;
+// Background maintenance (cache pruning and the source sweep) waits this long after
+// launch so it never competes with the first catalog request for sockets or disk.
+const STARTUP_MAINTENANCE_DELAY = 6000;
 
 protocol.registerSchemesAsPrivileged([{
   scheme: 'kb-app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
@@ -65,9 +68,12 @@ async function launch() {
   const dataDir = temporary ?? app.getPath('userData');
   await mkdir(dataDir, { recursive: true });
   const catalog = new Catalog(join(dataDir, 'movies.sqlite'));
-  if (!isSmoke) {
+  // Cache maintenance is not on the launch path: it runs once the window is up so a
+  // large database never delays the first paint. Retention is unchanged.
+  const pruneCache = () => {
+    if (isSmoke) return;
     try { catalog.pruneCache(); } catch { /* ignore maintenance errors */ }
-  }
+  };
   const filterPackage = await readFile(join(__dirname, '../app-build/filters.bin'));
   const filters = FiltersEngine.deserialize(new Uint8Array(filterPackage));
   const resolver = await createResolver({
@@ -354,6 +360,16 @@ async function launch() {
   }
 
   const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://live.metahub.space https://episodes.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
+  // The renderer's own files never change while the app runs, so they are read once
+  // instead of from disk on every protocol request.
+  const staticBodies = new Map();
+  async function readStatic(path) {
+    const cached = staticBodies.get(path);
+    if (cached) return cached;
+    const body = await readFile(join(__dirname, '..', path));
+    staticBodies.set(path, body);
+    return body;
+  }
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
     if (url.hostname === 'library' && url.pathname === '/img') {
@@ -406,7 +422,7 @@ async function launch() {
     }
     const item = url.hostname === 'library' && staticFiles.get(url.pathname);
     if (!item) return new Response(null, { status: 404 });
-    let body = await readFile(join(__dirname, '..', item[0]));
+    let body = await readStatic(item[0]);
     if (url.pathname === '/') {
       body = body.toString('utf8').replace('<html lang="en">', `<html lang="en" class="${mica ? 'mica' : 'opaque'}">`);
     }
@@ -685,8 +701,15 @@ async function launch() {
     const controller = new AbortController();
     selectionController = controller;
     const started = Date.now();
-    const outcome = await discoverMedia(chosen, controller.signal);
+    // Discovery has already failed for this title, so the viewer has been waiting:
+    // the next attempt gets a shorter window before the player moves on.
+    const failover = (viewing.selectionFailures || 0) > 0;
+    const outcome = await discoverMedia(chosen, controller.signal,
+      failover ? { timeoutMs: DISCOVERY_FAILOVER_TIMEOUT } : undefined);
     const media = outcome?.media ?? null;
+    if (active === viewing && !controller.signal.aborted) {
+      viewing.selectionFailures = media ? 0 : (viewing.selectionFailures || 0) + 1;
+    }
     // A superseded selection says nothing about the provider, so only a finished attempt counts.
     if (chosen.healthKey && active === viewing && !controller.signal.aborted) {
       if (media) {
@@ -926,10 +949,12 @@ async function launch() {
   });
   const sourceTimer = isSmoke ? null : setInterval(maintainSources, 10 * 60_000);
   sourceTimer?.unref();
+  let startupTimer = null;
   app.on('before-quit', () => {
     maintenance.abort();
     findController?.abort();
     clearTimeout(saveBoundsTimer);
+    clearTimeout(startupTimer);
     clearInterval(sourceTimer);
     selectionController?.abort();
     subtitleController?.abort();
@@ -938,7 +963,14 @@ async function launch() {
   });
   await win.loadURL(APP_URL);
   if (!isSmoke) {
-    maintainSources();
+    // Both of these are background work. Starting them after the window has loaded
+    // keeps the launch catalog off the same sockets and disk.
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      pruneCache();
+      maintainSources();
+    }, STARTUP_MAINTENANCE_DELAY);
+    startupTimer.unref?.();
     updater = require('./updater.cjs').startAutoUpdate(state => {
       if (win && !win.isDestroyed()) win.webContents.send('update:status', state);
     });
