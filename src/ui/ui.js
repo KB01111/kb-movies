@@ -277,6 +277,10 @@ function hero(items, type) {
   });
   let current = 0;
   let timer;
+  // Motion-sensitive viewers get a still hero: the rotation never starts, and the
+  // control below lets anyone else stop it.
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  let paused = Boolean(reducedMotion?.matches);
   function show(index) {
     current = (index + slides.length) % slides.length;
     slides.forEach((slide, position) => {
@@ -290,14 +294,29 @@ function hero(items, type) {
   }
   function restart() {
     clearInterval(timer);
-    if (slides.length < 2) return;
+    if (paused || slides.length < 2) return;
     timer = setInterval(() => {
       if (!root.isConnected) { clearInterval(timer); return; }
       if (!root.matches(':hover, :focus-within') && !document.hidden && !player.open && !details.open && !siteDialog.open) show(current + 1);
     }, 8000);
   }
   root.append(...slides);
-  if (items.length > 1) root.append(dots);
+  if (items.length > 1) {
+    const toggle = button('', () => {
+      paused = !paused;
+      syncToggle();
+      restart();
+    }, 'hero-toggle', paused ? 'play' : 'pause');
+    function syncToggle() {
+      toggle.setAttribute('aria-label', paused ? 'Play featured rotation' : 'Pause featured rotation');
+      toggle.title = paused ? 'Play featured rotation' : 'Pause featured rotation';
+      toggle.querySelector('use')?.setAttribute('href', paused ? '#i-play' : '#i-pause');
+      toggle.setAttribute('aria-pressed', String(paused));
+    }
+    syncToggle();
+    dots.append(toggle);
+    root.append(dots);
+  }
   show(0);
   restart();
   return root;
@@ -333,26 +352,21 @@ function appendCards(container, movies, { onRemove } = {}) {
       card.querySelector('.progress').hidden = false;
       card.querySelector('.progress span').style.width = `${movie.seconds / movie.duration * 100}%`;
     }
+    card.addEventListener('click', () => showDetails(movie));
+    // The remove control is a real button beside the card rather than inside it:
+    // interactive content may not be nested in the card's own button.
+    const wrap = element('div', '', 'card-wrap');
+    wrap.append(card);
     if (typeof onRemove === 'function') {
-      const removeBtn = element('span', '', 'card-remove');
-      removeBtn.setAttribute('role', 'button');
-      removeBtn.setAttribute('tabindex', '0');
+      const removeBtn = button('', event => {
+        event.stopPropagation();
+        onRemove(movie, wrap);
+      }, 'card-remove', 'close');
       removeBtn.setAttribute('aria-label', `Remove ${movie.title} from continue watching`);
       removeBtn.title = 'Remove from Continue watching';
-      removeBtn.append(icon('close'));
-      const triggerRemove = event => {
-        event.stopPropagation();
-        event.preventDefault();
-        onRemove(movie, card);
-      };
-      removeBtn.addEventListener('click', triggerRemove);
-      removeBtn.addEventListener('keydown', event => {
-        if (event.key === 'Enter' || event.key === ' ') triggerRemove(event);
-      });
-      card.querySelector('.poster').append(removeBtn);
+      wrap.append(removeBtn);
     }
-    card.addEventListener('click', () => showDetails(movie));
-    container.append(card);
+    container.append(wrap);
   }
 }
 
@@ -1487,6 +1501,28 @@ function formatSourceOption(source) {
   return `${source.source} · ${source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive')}`;
 }
 
+// Mirrors the resolver's ordering — direct before embed before provider page,
+// then measured resolution, then tier — so a source that arrives mid-connect can
+// be compared with the one the player is already trying.
+const SOURCE_KIND_RANK = { hls: 0, file: 0, embed: 1, site: 2 };
+const SOURCE_TIER_RANK = { 'custom-4k': 0, 'custom-dedicated': 1, custom: 2 };
+function sourceRank(source) {
+  return [
+    SOURCE_KIND_RANK[source?.type] ?? 0,
+    -(Number(source?.height) || 0),
+    SOURCE_TIER_RANK[source?.tier] ?? 3,
+  ];
+}
+
+function isBetterSource(candidate, current) {
+  const a = sourceRank(candidate);
+  const b = sourceRank(current);
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return a[index] < b[index];
+  }
+  return false;
+}
+
 function resetVideo() {
   clearTimeout(deadline);
   clearTimeout(osdTimer);
@@ -1592,7 +1628,9 @@ async function selectSource(state, index) {
           levelIndex,
         )));
         qualities.disabled = data.levels.length < 2;
-        if (!qualityPinned && data.levels.length > 1) {
+        // After an Auto fallback the viewer's pin is gone, so a reloaded manifest
+        // must not silently put it back.
+        if (!qualityPinned && !attempt.autoRetried && data.levels.length > 1) {
           // Default to the best rendition available; Auto is still one click away.
           const best = data.levels.length - 1;
           qualities.value = String(best);
@@ -2208,7 +2246,22 @@ video.addEventListener('waiting', () => {
   const state = playback;
   const index = state.index;
   deadline = setTimeout(() => {
-    if (!video.paused && video.readyState < 3) advance(state, index);
+    if (video.paused || video.readyState >= 3) return;
+    // A pinned quality on a host that cannot sustain it is the usual cause of a
+    // long stall. Losing the pin is cheaper than losing the source, so Auto is
+    // tried once before the player fails over.
+    if (hls && qualityPinned && !state.attempt?.autoRetried) {
+      state.attempt.autoRetried = true;
+      qualityPinned = false;
+      qualities.value = '-1';
+      hls.currentLevel = -1;
+      showOsd('Quality: Auto');
+      deadline = setTimeout(() => {
+        if (!video.paused && video.readyState < 3) advance(state, index);
+      }, 12_000);
+      return;
+    }
+    advance(state, index);
   }, 18_000);
 });
 video.addEventListener('error', () => {
@@ -2260,6 +2313,20 @@ api.onSources?.(payload => {
       playback.manualSelection = false;
       void selectSource(playback, next);
     }
+    return;
+  }
+  // Playback starts on the first source that answered, which may be an embed while
+  // a direct stream is still resolving. Before the viewer has any picture and
+  // without a manual pick, the best-ranked newcomer takes over.
+  if (playback.started || playback.manualSelection) return;
+  let best = -1;
+  for (let index = startIndex; index < playback.candidates.length; index += 1) {
+    const source = playback.candidates[index];
+    if (isBlockedSource(source)) continue;
+    if (best < 0 || isBetterSource(source, playback.candidates[best])) best = index;
+  }
+  if (best >= 0 && current && isBetterSource(playback.candidates[best], current)) {
+    void selectSource(playback, best);
   }
 });
 

@@ -1,7 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyMedia, mediaHeaders } from '../src/media-discovery.cjs';
+import { classifyMedia, mediaHeaders, DISCOVERY_FAILOVER_TIMEOUT } from '../src/media-discovery.cjs';
 import { rewritePlaylist } from '../src/media-relay.cjs';
+import { isPlayableSource } from '../src/playable.cjs';
+
+test('an instant source is a direct stream or an embed, never a provider landing page', () => {
+  assert.equal(isPlayableSource({ type: 'hls', url: 'http://127.0.0.1/relay/1.m3u8' }), true);
+  assert.equal(isPlayableSource({ type: 'file', url: 'http://127.0.0.1/relay/1.mp4' }), true);
+  assert.equal(isPlayableSource({ type: 'embed', url: 'https://vidfast.vc/movie/603' }), true);
+  // A landing page cannot identify the episode, so it is not an answer on its own.
+  assert.equal(isPlayableSource({ type: 'site', url: 'https://cno.to/movie/603' }), false);
+  assert.equal(isPlayableSource({ type: 'embed' }), false);
+  assert.equal(isPlayableSource(null), false);
+});
+
+test('a failover discovery attempt is bounded well below a first attempt', () => {
+  assert.ok(DISCOVERY_FAILOVER_TIMEOUT >= 2_000);
+  assert.ok(DISCOVERY_FAILOVER_TIMEOUT < 12_000);
+});
 
 test('media discovery accepts successful manifests and video responses, excluding HTML and segment requests', () => {
   const request = {

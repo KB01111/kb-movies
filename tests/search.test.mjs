@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Catalog } from '../src/catalog.mjs';
+import { Catalog, settleWithin } from '../src/catalog.mjs';
 import { canonicalGenre, canonicalGenres } from '../src/genres.mjs';
 import { isIndianOrigin } from '../src/region.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
@@ -192,4 +192,47 @@ test('a Cinemeta title without genres is not a category match', async t => {
   // into a category page even though adapter rows without genres are kept.
   const page = await catalog.browseCatalog({ section: 'new', genre: 'Action' });
   assert.deepEqual(page.items.map(item => item.title), ['Action Abroad']);
+});
+
+test('a provider that never answers is left out of the page and cached for the next one', async t => {
+  let slowCalls = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      slowCalls += 1;
+      // The first answer arrives long after the page's deadline.
+      if (slowCalls === 1) await new Promise(resolve => setTimeout(resolve, 800));
+      return Response.json({ results: [{ id: '603', title: 'The Matrix', year: '1999', type: 'movie' }] });
+    }
+    return Response.json({ metas: [
+      { type: 'movie', id: 'tt0133093', moviedb_id: 603, name: 'The Matrix', year: '1999', country: 'United States' },
+    ] });
+  });
+
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  // The page answers without the hanging adapter, and names it instead of failing.
+  const started = Date.now();
+  const first = await catalog.browseCatalog({
+    section: 'popular', query: 'matrix', type: 'movie', fanoutDeadlineMs: 40,
+  });
+  assert.ok(Date.now() - started < 300, `the page waited ${Date.now() - started}ms for the slow provider`);
+  assert.deepEqual(first.items.map(item => item.title), ['The Matrix']);
+  assert.equal(first.providerStatus.cno, 'pending');
+
+  // The request that missed the deadline finished in the background, so the next
+  // page reads its rows from the cache instead of asking again.
+  await new Promise(resolve => setTimeout(resolve, 900));
+  const second = await catalog.browseCatalog({ section: 'popular', query: 'matrix', type: 'movie' });
+  assert.notEqual(second.providerStatus.cno, 'pending');
+  assert.equal(slowCalls, 1);
+});
+
+test('settleWithin substitutes a marker for a task that misses the deadline', async () => {
+  const quick = Promise.resolve({ items: [{ id: 'a' }] });
+  const stuck = new Promise(() => {});
+  const [first, second] = await settleWithin([quick, stuck], 30);
+  assert.deepEqual(first, { items: [{ id: 'a' }] });
+  assert.equal(typeof second, 'symbol');
 });

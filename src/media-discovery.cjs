@@ -2,6 +2,9 @@ const { WebContentsView } = require('electron');
 const { publicHttpsUrl, isPrivateIp } = require('./providers/http.mjs');
 
 const DISCOVERY_TIMEOUT = 12_000;
+// A failover attempt has already cost the viewer the previous source's wait, so it
+// gets a shorter window than a first attempt before the player moves on.
+const DISCOVERY_FAILOVER_TIMEOUT = 7_000;
 const FEATURE_MIN_SECONDS = 90;
 const MAX_CANDIDATES = 8;
 const REPLAY_HEADERS = new Set(['origin', 'referer', 'user-agent']);
@@ -116,7 +119,7 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
     }
   });
 
-  return function discover(source, signal) {
+  return function discover(source, signal, { timeoutMs = DISCOVERY_TIMEOUT } = {}) {
     if (signal.aborted || !publicHttpsUrl(source.url)) return Promise.resolve(null);
     const url = new URL(source.url);
     probe?.finish(null);
@@ -130,7 +133,8 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
     contents.on('will-navigate', event => event.preventDefault());
     contents.on('will-attach-webview', event => event.preventDefault());
     return new Promise(resolve => {
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(DISCOVERY_TIMEOUT)]);
+      const budget = Math.max(2_000, Math.min(Number(timeoutMs) || DISCOVERY_TIMEOUT, DISCOVERY_TIMEOUT));
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(budget)]);
       const checks = new AbortController();
       const state = {
         source, contents, signal: checks.signal, hosts: new Map(), headers: new Map(), candidates: new Map(),
@@ -183,4 +187,4 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
   };
 }
 
-module.exports = { createMediaDiscovery, classifyMedia, mediaHeaders };
+module.exports = { createMediaDiscovery, classifyMedia, mediaHeaders, DISCOVERY_FAILOVER_TIMEOUT };

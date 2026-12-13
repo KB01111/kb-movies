@@ -11,6 +11,7 @@ const { families, adaptersFor, createAdapterChecks } = require('./source-adapter
 const { resolveDirectStreams } = require('./providers/registry.mjs');
 const { BROWSER_UA, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
 const { createMediaRelay, probePlaylist, readSubtitle } = require('./media-relay.cjs');
+const { isPlayableSource } = require('./playable.cjs');
 
 const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
 
@@ -224,8 +225,11 @@ async function createResolver({ blocked = () => false } = {}) {
         }
       }
 
-      const hasFastDirect = customMapped.some(item => item.type === 'hls' || item.type === 'file');
-      if (hasFastDirect && typeof onMore === 'function') {
+      // Anything the player can already open is enough to answer with: an embed is
+      // a playable candidate too, so waiting for the slower engine would only delay
+      // playback. Its streams are appended through onMore as they arrive.
+      const hasPlayable = customMapped.some(isPlayableSource);
+      if (hasPlayable && typeof onMore === 'function') {
         void webstreamTask.then(extra => {
           if (!signal?.aborted && Array.isArray(extra) && extra.length) {
             onMore(extra);

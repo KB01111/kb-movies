@@ -22,6 +22,7 @@ const { SoaperFamily } = require('fmhy-webstream/src/extractors/sources/soaper-f
 const { TmdbEmbedCatalogFamily } = require('fmhy-webstream/src/extractors/sources/tmdb-embed-catalog-family');
 const { nextAdapterChecks, playbackRecords } = require('./selection.mjs');
 const { CUSTOM_DOMAINS } = require('./providers/registry.mjs');
+const { sweepBatch } = require('./sweep.cjs');
 
 const families = new Map([
   new AnicineFamily(), new ArrowTvFamily(), new AtlanticFamily(), new BingeBangFamily(),
@@ -83,25 +84,13 @@ function createAdapterChecks() {
   });
   return async (sites, probes, signal, save) => {
     // Check a wide batch each cycle so every compatible source is revalidated
-    // within minutes instead of days; transport concurrency stays at 4.
+    // within minutes instead of days; the transport concurrency stays at 4 and the
+    // sweep itself stops after its budget.
     const batch = nextAdapterChecks(sites, seeds, probes, Date.now(), 48);
-    for (let offset = 0; offset < batch.length && !signal.aborted; offset += 4) {
-      await Promise.all(batch.slice(offset, offset + 4).map(async site => {
-        const source = { ...toRecord(site, 'probe', Date.now()), status: 'unknown' };
-        const result = await runner.recognize(source, signal).catch(() => null);
-        if (signal.aborted) return;
-        const now = Date.now();
-        if (result?.type === 'matched') save(site.domain, now, result.match.familyId, null);
-        else if (result?.failure?.code === 'UNSUPPORTED_SOURCE_PATTERN') save(site.domain, now, null, null);
-        else {
-          // Inconclusive probes keep their previous family so playback does not
-          // lose a matched source, but record the check so the batch rotates on
-          // instead of rescanning the same 48 domains forever. The explicit retry
-          // time brings a transiently failing host back in a later cycle.
-          save(site.domain, now, probes.get(site.domain)?.family ?? null, now + 60 * 60_000);
-        }
-      }));
-    }
+    return sweepBatch(batch, {
+      signal, save, probes, runner,
+      sourceFor: (site, stamp) => ({ ...toRecord(site, 'probe', stamp), status: 'unknown' }),
+    });
   };
 }
 

@@ -11,6 +11,24 @@ const QUALITY_RANK = { '4K': 4, '2160p': 4, '1440p': 3, '1080p': 2, '720p': 1 };
 // reindexed once after an upgrade instead of on every launch.
 const INDEX_VERSION = '1';
 const LIBRARY_PAGE = 60;
+// A slow or dead adapter must not hold up a page. Provider rows that miss this
+// window are reported as pending, and the request they belong to keeps running
+// so the next page, keystroke or Load more reads them from the cache.
+const FANOUT_DEADLINE_MS = 3000;
+const FANOUT_PENDING = Symbol('fanout-pending');
+const EMPTY_FANOUT = { items: [], hasMore: false, stale: false, offsetDelta: 0 };
+
+// Resolves every task, substituting FANOUT_PENDING for one that has not
+// settled after `ms`. The task itself is not cancelled.
+export function settleWithin(tasks, ms) {
+  return Promise.all(tasks.map(task => Promise.race([
+    task,
+    new Promise(resolve => {
+      const timer = setTimeout(() => resolve(FANOUT_PENDING), ms);
+      timer.unref?.();
+    }),
+  ])));
+}
 
 function httpsUrl(value) {
   if (typeof value !== 'string' || !value.startsWith('https://')) return '';
@@ -182,6 +200,27 @@ export class Catalog {
     `);
     this.readSettingStmt = this.db.prepare('SELECT value FROM setting WHERE key = ?');
     this.writeSettingStmt = this.db.prepare('INSERT OR REPLACE INTO setting VALUES (?, ?)');
+    // Playback writes a position every few seconds and suggestions read the index
+    // on every keystroke, so these statements are compiled once rather than per call.
+    this.selectPosition = this.db.prepare('SELECT seconds, duration FROM position WHERE id = ?');
+    this.writePosition = this.db.prepare('INSERT OR REPLACE INTO position VALUES (?, ?, ?, ?)');
+    this.deletePosition = this.db.prepare('DELETE FROM position WHERE id = ?');
+    this.deleteTitlePositions = this.db.prepare('DELETE FROM position WHERE id = ? OR id GLOB ?');
+    this.clearTitle = this.db.prepare('DELETE FROM saved WHERE id = ?');
+    this.addSaved = this.db.prepare('INSERT OR REPLACE INTO saved VALUES (?, ?)');
+    this.readSaved = this.db.prepare('SELECT movie.data FROM saved JOIN movie USING (id) ORDER BY saved.changed DESC');
+    this.readRecent = this.db.prepare(`
+      WITH latest AS (
+        SELECT id, seconds, duration, changed, substr(id, 1, instr(id || ':', ':') - 1) AS title_id,
+          row_number() OVER (PARTITION BY substr(id, 1, instr(id || ':', ':') - 1) ORDER BY changed DESC, rowid DESC) AS visit
+        FROM position WHERE seconds >= 10
+      )
+      SELECT movie.data, latest.* FROM latest JOIN movie ON movie.id = latest.title_id
+      WHERE visit = 1 ORDER BY changed DESC
+    `);
+    // The local browse statement depends on the filter combination; it is compiled
+    // once per shape (genre/type/token count) instead of once per call.
+    this.libraryReads = new Map();
     this.upsertIndex = this.db.prepare('INSERT OR REPLACE INTO movie_index VALUES (?, ?, ?, ?, ?, ?, ?)');
     this.removeIndex = this.db.prepare('DELETE FROM movie_index WHERE id = ?');
     this.clearGenres = this.db.prepare('DELETE FROM movie_genre WHERE id = ?');
@@ -324,10 +363,15 @@ export class Catalog {
       ? ` ORDER BY CASE WHEN i.norm_title = ? THEN 0 WHEN i.norm_title LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, ${ranking}`
       : ` ORDER BY ${ranking}`;
     const relevance = tokens.length ? [normTitle(query), `${escapeLike(normTitle(query))}%`] : [];
-    const read = this.db.prepare(`
+    const sql = `
       SELECT m.data FROM movie m JOIN movie_index i ON i.id = m.id
       ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}${order} LIMIT ? OFFSET ?
-    `);
+    `;
+    let read = this.libraryReads.get(sql);
+    if (!read) {
+      read = this.db.prepare(sql);
+      this.libraryReads.set(sql, read);
+    }
     // Excluded titles are only known after the query runs, so read in batches from the
     // requested offset and keep going until the page is full or the index ends. Reading
     // from that offset is what keeps paging working past any fixed window size.
@@ -531,7 +575,9 @@ export class Catalog {
     });
   }
 
-  async browseCatalog({ section = 'popular', query = '', offset = 0, page = 1, type = 'movie', source = 'all', genre = '' } = {}) {
+  async browseCatalog({
+    section = 'popular', query = '', offset = 0, page = 1, type = 'movie', source = 'all', genre = '', fanoutDeadlineMs = FANOUT_DEADLINE_MS,
+  } = {}) {
     const safePage = Math.max(1, Number(page) || 1);
     const safeOffset = Math.max(0, Number(offset) || 0);
     const trimmed = String(query || '').trim();
@@ -606,25 +652,24 @@ export class Catalog {
 
     // Unified "all" mode: fan out across Cinemeta + custom direct providers in parallel!
     const providerStatus = {};
-    const tasks = [
-      this.browse(section, trimmed, safeOffset, type, category).then(res => {
-        providerStatus.cinemeta = res.stale ? 'cached' : 'ok';
-        return {
-          items: cinemaCategory(res.items),
-          hasMore: !res.stale && res.items.length >= 20,
-          stale: Boolean(res.stale),
-          offsetDelta: res.items.length,
-        };
-      }).catch(() => {
-        providerStatus.cinemeta = 'error';
-        return { items: [], hasMore: false, stale: false, offsetDelta: 0 };
-      }),
-    ];
+    const cinemetaTask = this.browse(section, trimmed, safeOffset, type, category).then(res => {
+      providerStatus.cinemeta = res.stale ? 'cached' : 'ok';
+      return {
+        items: cinemaCategory(res.items),
+        hasMore: !res.stale && res.items.length >= 20,
+        stale: Boolean(res.stale),
+        offsetDelta: res.items.length,
+      };
+    }).catch(() => {
+      providerStatus.cinemeta = 'error';
+      return { items: [], hasMore: false, stale: false, offsetDelta: 0 };
+    });
 
     const fanoutProviders = trimmed ? ['cno', 'play4u', 'bingebang', 'flicx'] : ['cno', 'play4u'];
+    const providerTasks = [];
     for (const pid of fanoutProviders) {
       const pKey = `prov:${pid}:${type}:${category}:${section}:${trimmed || '_'}:p${safePage}`;
-      tasks.push(
+      providerTasks.push(
         this.cached(pKey, trimmed ? 15 * 60_000 : 2 * 3_600_000, async () => {
           const res = trimmed
             ? await searchProviders(trimmed, { type, source: pid, page: safePage, signal: AbortSignal.timeout(6000) })
@@ -647,7 +692,17 @@ export class Catalog {
       );
     }
 
-    const settled = await Promise.all(tasks);
+    // Cinemeta stays authoritative and is still awaited in full; the adapters are
+    // bounded, so a slow host costs the deadline instead of the page.
+    const [cinemetaPart, providerParts] = await Promise.all([
+      cinemetaTask,
+      settleWithin(providerTasks, fanoutDeadlineMs),
+    ]);
+    const settled = [cinemetaPart, ...providerParts.map((part, index) => {
+      if (part !== FANOUT_PENDING) return part;
+      providerStatus[fanoutProviders[index]] = 'pending';
+      return EMPTY_FANOUT;
+    })];
     const merged = new Map();
     const byNormKey = new Map();
     for (const part of settled) {
@@ -887,16 +942,11 @@ export class Catalog {
   }
 
   library() {
-    const saved = this.db.prepare('SELECT movie.data FROM saved JOIN movie USING (id) ORDER BY saved.changed DESC').all();
-    const recent = this.db.prepare(`
-      WITH latest AS (
-        SELECT id, seconds, duration, changed, substr(id, 1, instr(id || ':', ':') - 1) AS title_id,
-          row_number() OVER (PARTITION BY substr(id, 1, instr(id || ':', ':') - 1) ORDER BY changed DESC, rowid DESC) AS visit
-        FROM position WHERE seconds >= 10
-      )
-      SELECT movie.data, latest.* FROM latest JOIN movie ON movie.id = latest.title_id
-      WHERE visit = 1 ORDER BY changed DESC
-    `).iterate();
+    const saved = this.readSaved.all();
+    // Read in full rather than through an iterator: the statement is prepared once
+    // for the life of the catalog, and an iterator left half-consumed would keep it
+    // busy for the next call.
+    const recent = this.readRecent.all();
     const entries = [];
     for (const row of recent) {
       const media = JSON.parse(row.data);
@@ -925,8 +975,8 @@ export class Catalog {
 
   save(id, enabled) {
     if (!this.readMovie.get(id)) throw new Error('Movie is missing from the local catalog.');
-    if (enabled) this.db.prepare('INSERT OR REPLACE INTO saved VALUES (?, ?)').run(id, Date.now());
-    else this.db.prepare('DELETE FROM saved WHERE id = ?').run(id);
+    if (enabled) this.addSaved.run(id, Date.now());
+    else this.clearTitle.run(id);
     return this.library();
   }
 
@@ -937,20 +987,20 @@ export class Catalog {
   }
 
   position(id) {
-    return this.db.prepare('SELECT seconds, duration FROM position WHERE id = ?').get(id) ?? null;
+    return this.selectPosition.get(id) ?? null;
   }
 
   progress(id, seconds, duration) {
     if (Number.isFinite(duration) && duration > 0 && Number.isFinite(seconds) && seconds >= 0 && seconds <= duration) {
-      this.db.prepare('INSERT OR REPLACE INTO position VALUES (?, ?, ?, ?)').run(id, seconds, duration, Date.now());
+      this.writePosition.run(id, seconds, duration, Date.now());
     }
   }
 
   clearPosition(id) {
     if (titleId(id)) {
-      this.db.prepare('DELETE FROM position WHERE id = ? OR id GLOB ?').run(id, `${id}:*`);
+      this.deleteTitlePositions.run(id, `${id}:*`);
     } else if (playbackKey(id)) {
-      this.db.prepare('DELETE FROM position WHERE id = ?').run(id);
+      this.deletePosition.run(id);
     }
     return this.library();
   }
@@ -959,11 +1009,11 @@ export class Catalog {
     const parsed = playbackKey(key);
     if (!parsed) throw new Error('Invalid title or episode.');
     if (!isWatched) {
-      this.db.prepare('DELETE FROM position WHERE id = ?').run(key);
+      this.deletePosition.run(key);
     } else {
       const existing = this.position(key);
       const duration = existing?.duration > 0 ? existing.duration : (parsed.type === 'series' ? 2700 : 3600);
-      this.db.prepare('INSERT OR REPLACE INTO position VALUES (?, ?, ?, ?)').run(key, duration, duration, Date.now());
+      this.writePosition.run(key, duration, duration, Date.now());
     }
     return this.library();
   }
