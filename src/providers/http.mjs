@@ -235,8 +235,9 @@ export function parseHlsMaster(manifest) {
       const resMatch = /RESOLUTION=(\d+)x(\d+)/i.exec(line);
       const width = resMatch ? Number(resMatch[1]) : 0;
       const height = resMatch ? Number(resMatch[2]) : 0;
-      const bandwidth = Number(/BANDWIDTH=(\d+)/i.exec(line)?.[1])
-        || Number(/AVERAGE-BANDWIDTH=(\d+)/i.exec(line)?.[1]) || 0;
+      const attributes = line.slice('#EXT-X-STREAM-INF:'.length).trimEnd().replace(/"[^"]*"/g, '""');
+      const bandwidth = Number(/(?:^|,)\s*BANDWIDTH=(\d+)(?=,|$)/i.exec(attributes)?.[1])
+        || Number(/(?:^|,)\s*AVERAGE-BANDWIDTH=(\d+)(?=,|$)/i.exec(attributes)?.[1]) || 0;
       maxBitrate = Math.max(maxBitrate, bandwidth);
       const candidate = {
         height,
@@ -278,7 +279,8 @@ export function normalizeMatchTitle(value) {
   return String(value ?? '')
     .toLowerCase()
     .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9]+/g, ' ')
+    .normalize('NFC')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }

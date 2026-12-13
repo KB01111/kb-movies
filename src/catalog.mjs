@@ -11,6 +11,7 @@ const QUALITY_RANK = { '4K': 4, '2160p': 4, '1440p': 3, '1080p': 2, '720p': 1 };
 // reindexed once after an upgrade instead of on every launch.
 const INDEX_VERSION = '1';
 const LIBRARY_PAGE = 60;
+const MOVIE_META_RETRY_MS = 60_000;
 
 function httpsUrl(value) {
   if (typeof value !== 'string' || !value.startsWith('https://')) return '';
@@ -157,6 +158,7 @@ export class Catalog {
       CREATE INDEX IF NOT EXISTS movie_genre_genre ON movie_genre (genre, id);
     `);
     this.pending = new Map();
+    this.movieMetaMisses = new Map();
     this.seriesRetryAt = new Map();
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
     this.writeCache = this.db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)');
@@ -708,6 +710,27 @@ export class Catalog {
     };
   }
 
+  movieEnrichment(id) {
+    const now = Date.now();
+    const miss = this.movieMetaMisses.get(id);
+    if (miss?.retryAt > now) return Promise.resolve(miss.meta);
+    const key = `movie-enrichment:${id}`;
+    if (this.pending.has(key)) return this.pending.get(key);
+    const task = fetchResource(`${CINEMETA}/meta/movie/${id}.json`)
+      .then(result => toTitle(result.meta, 'movie')).catch(() => null)
+      .then(meta => {
+        const refreshed = Date.now();
+        for (const [imdb, entry] of this.movieMetaMisses) {
+          if (entry.retryAt <= refreshed) this.movieMetaMisses.delete(imdb);
+        }
+        // A response without TMDB can still supply useful display metadata.
+        if (!meta?.tmdbId) this.movieMetaMisses.set(id, { meta, retryAt: refreshed + MOVIE_META_RETRY_MS });
+        return meta;
+      }).finally(() => this.pending.delete(key));
+    this.pending.set(key, task);
+    return task;
+  }
+
   async movie(id) {
     const existing = this.readMovie.get(id);
     const stored = existing && JSON.parse(existing.data);
@@ -726,8 +749,7 @@ export class Catalog {
         // stays locked out, so borrow the TMDB id from Cinemeta when known.
         const metaImdb = imdbId(detail.imdbId) ? detail.imdbId : imdbId(stored?.imdbId) ? stored.imdbId : null;
         const meta = !detail.tmdbId && metaImdb
-          ? await fetchResource(`${CINEMETA}/meta/movie/${metaImdb}.json`)
-            .then(result => toTitle(result.meta, 'movie')).catch(() => null)
+          ? await this.movieEnrichment(metaImdb)
           : null;
         return this.store({
           ...(stored || {}),
@@ -759,8 +781,7 @@ export class Catalog {
         // Provider page unreachable: still unlock TMDB-keyed sources from a
         // known IMDb id rather than returning a permanently unplayable record.
         if (!stored.tmdbId && imdbId(stored.imdbId)) {
-          const meta = await fetchResource(`${CINEMETA}/meta/movie/${stored.imdbId}.json`)
-            .then(result => toTitle(result.meta, 'movie')).catch(() => null);
+          const meta = await this.movieEnrichment(stored.imdbId);
           if (meta?.tmdbId) {
             return this.store({
               ...stored,

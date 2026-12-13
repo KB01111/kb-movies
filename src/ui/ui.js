@@ -1554,28 +1554,50 @@ function advance(state, index) {
     void selectSource(state, next);
     return;
   }
-  // The first embed batch is a bound, not the whole registry: ask the main
-  // process for the next batch before declaring exhaustion. Appended sources
-  // arrive through onSources, which selects them because the current one failed.
-  if (typeof api.moreSources === 'function' && !state.noMoreSources) {
-    state.noMoreSources = true;
-    playerStatus('Checking more sources', 'Looking for additional providers…');
-    void api.moreSources(state.key).then(count => {
-      if (playback !== state) return;
-      if (!count) exhaustPlayback(state);
-    }).catch(() => {
-      if (playback === state) exhaustPlayback(state);
-    });
-    return;
-  }
-  exhaustPlayback(state);
+  requestMoreSources(state);
 }
 
-async function selectSource(state, index) {
-  const attempt = {};
+function needsSource(state) {
+  return state.exhausted || state.index < 0 || state.failed.has(state.index);
+}
+
+function requestMoreSources(state) {
+  if (playback !== state || state.exhausted) return;
+  if (typeof api.moreSources !== 'function' || state.noMoreSources) {
+    exhaustPlayback(state);
+    return;
+  }
+  const { attempt } = state;
+  if (state.moreSourcesRequest && state.moreSourcesRequest.attempt === attempt) return;
+  const request = { attempt };
+  state.moreSourcesRequest = request;
+  const sourceCount = state.candidates.length;
+  const current = () => playback === state && state.attempt === attempt && !state.exhausted;
+  const done = () => {
+    if (state.moreSourcesRequest === request) state.moreSourcesRequest = null;
+  };
+  playerStatus('Checking more sources', 'Looking for additional providers…');
+  void api.moreSources(state.key).then(count => {
+    done();
+    if (!count) {
+      state.noMoreSources = true;
+      if (current()) exhaustPlayback(state);
+    } else if (current() && state.candidates.length > sourceCount && bestRemainingIndex(state) < 0) {
+      // If onSources already received a blocked batch, keep paging now.
+      // Otherwise onSources will handle the batch when it arrives.
+      requestMoreSources(state);
+    }
+  }).catch(() => {
+    done();
+    if (current()) exhaustPlayback(state);
+  });
+}
+
+async function selectSource(state, index, { upgrade = false } = {}) {
+  const attempt = upgrade ? { upgradePosition: video.currentTime } : {};
   state.attempt = attempt;
   const current = () => playback === state && state.attempt === attempt && !state.exhausted;
-  if (state.started && !video.hidden && !video.seeking && video.currentTime > 0) {
+  if (state.started && !video.hidden && !video.seeking && (upgrade || video.currentTime > 0)) {
     state.resume = { seconds: video.currentTime, duration: video.duration };
     void saveVideoPosition(state);
   }
@@ -1779,7 +1801,7 @@ async function play(movie, episode = null, preferredProvider = null) {
       preferred = bestRemainingIndex(state);
     }
     if (preferred < 0) {
-      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+      requestMoreSources(state);
       return;
     }
     state.manualSelection = false;
@@ -2199,8 +2221,13 @@ video.addEventListener('loadedmetadata', () => {
     advance(playback, playback.index);
     return;
   }
+  const upgradePosition = playback?.attempt?.upgradePosition;
   const seconds = playback?.resume?.seconds;
-  if (seconds > 10 && seconds < video.duration - 30) video.currentTime = seconds;
+  if (upgradePosition !== undefined) {
+    if (upgradePosition > 0 && upgradePosition < video.duration) video.currentTime = upgradePosition;
+  } else if (seconds > 10 && seconds < video.duration - 30) {
+    video.currentTime = seconds;
+  }
   if (playback && candidate && candidate.type !== 'hls') loadOpenSubtitles(playback, playback.attempt, 0);
 });
 for (const event of ['addtrack', 'removetrack', 'change']) {
@@ -2245,7 +2272,9 @@ video.addEventListener('playing', () => {
     }).catch(() => { attempt.subtitleProbe = false; });
   }
   playerStatus(`${candidate.source}${video.videoHeight ? ` · ${formatQuality(video.videoHeight)}` : ''}`);
+  maybeUpgradeSource(playback);
 });
+video.addEventListener('seeked', () => maybeUpgradeSource(playback));
 video.addEventListener('resize', () => {
   if (playback?.started && !video.hidden && video.videoHeight) {
     playerStatus(`${playback.candidates[playback.index].source} · ${formatQuality(video.videoHeight)}`);
@@ -2289,41 +2318,33 @@ api.onSources?.(payload => {
   });
   sources.disabled = false;
   syncSourceBlockButton();
-  // A fresh batch re-opens the door to asking for another one if this batch
-  // also fails; advance() sets the flag again when it next runs out.
-  playback.noMoreSources = false;
   const appendedBest = bestRemainingIndex(playback, startIndex);
-  if (playback.exhausted || playback.index < 0 || playback.failed.has(playback.index)) {
+  if (needsSource(playback)) {
     const fallback = appendedBest >= 0 ? appendedBest : bestRemainingIndex(playback);
-    playback.exhausted = false;
     if (fallback >= 0) {
       playback.manualSelection = false;
       void selectSource(playback, fallback);
     } else {
-      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+      requestMoreSources(playback);
     }
     return;
   }
-  if (playback.manualSelection) return;
-  const current = playback.candidates[playback.index];
-  if (!current) return;
-  // A blocked source only starts when the viewer picked it. If an unblocked
-  // alternative arrives while that is playing, switch to it.
-  if (isBlockedSource(current)) {
-    if (appendedBest >= 0) {
-      playback.manualSelection = false;
-      void selectSource(playback, appendedBest);
-    }
-    return;
-  }
-  // Late-arriving sources (the broad FMHY search finishing after a fast custom
-  // source already started) must not sit unused at the bottom of the list:
-  // switch seamlessly when one beats the current source's quality ceiling.
-  // HLS candidates report their top rendition, so compare against that; a
-  // progressive file can only ever play at its measured height. Position is
-  // preserved by selectSource, and a manual pick is never overridden.
-  if (appendedBest < 0) return;
-  const candidate = playback.candidates[appendedBest];
+  if (playback.manualSelection || appendedBest < 0) return;
+  const attempt = playback.attempt;
+  attempt.upgradeFrom = Math.min(attempt.upgradeFrom ?? startIndex, startIndex);
+  maybeUpgradeSource(playback);
+});
+
+function maybeUpgradeSource(state) {
+  const from = state?.attempt?.upgradeFrom;
+  if (from === undefined || playback !== state || state.manualSelection || needsSource(state)) return;
+  // Keep the current source until playback is active and the seek has settled.
+  if (!state.started || video.hidden || video.paused || video.seeking || video.ended) return;
+  delete state.attempt.upgradeFrom;
+  const index = bestRemainingIndex(state, from);
+  if (index < 0) return;
+  const candidate = state.candidates[index];
+  const current = state.candidates[state.index];
   const currentCeiling = current.type === 'hls'
     ? (Number(current.height) || Number(video.videoHeight) || 0)
     : (Number(video.videoHeight) || Number(current.height) || 0);
@@ -2332,11 +2353,8 @@ api.onSources?.(payload => {
   const better = candidateHeight > currentCeiling
     || (candidateHeight === currentCeiling && currentCeiling > 0
       && candidateBitrate > (Number(current.bitrate) || 0));
-  if (better) {
-    playback.manualSelection = false;
-    void selectSource(playback, appendedBest);
-  }
-});
+  if (better || isBlockedSource(current)) void selectSource(state, index, { upgrade: true });
+}
 
 // App version & auto-update banner
 const updateBanner = $('update-banner');

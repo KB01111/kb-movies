@@ -53,7 +53,7 @@ test('parseHlsMaster picks bitrate of the best variant and reports frame rate an
   const parsed = parseHlsMaster(`#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,FRAME-RATE=25.000,VIDEO-RANGE=SDR
 /1080-low.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=1920x1080,FRAME-RATE=23.976,VIDEO-RANGE=HDR10,CODECS="hvc1.1.6.L150"
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,BANDWIDTH=12000000,RESOLUTION=1920x1080,FRAME-RATE=23.976,VIDEO-RANGE=HDR10,CODECS="hvc1.1.6.L150"
 /1080-high.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720
 /720.m3u8`);
@@ -62,6 +62,22 @@ test('parseHlsMaster picks bitrate of the best variant and reports frame rate an
   assert.equal(parsed.frameRate, 23.976);
   assert.equal(parsed.videoRange, 'HDR10');
   assert.equal(parsed.codec, 'hvc1.1.6.L150');
+});
+
+test('parseHlsMaster falls back to average bandwidth and ignores quoted text', () => {
+  const parsed = parseHlsMaster(`#EXTM3U
+#EXT-X-STREAM-INF:VIDEO="main,BANDWIDTH=9000000,alternate",AVERAGE-BANDWIDTH=2500000
+/variant.m3u8`);
+  assert.equal(parsed.bitrate, 2_500_000);
+});
+
+test('pickProviderMatch matches Unicode titles without accepting unrelated titles or remakes', () => {
+  const wanted = { title: '千と千尋の神隠し', year: '2001' };
+  const unrelated = { title: 'となりのトトロ', year: '2001' };
+  const wrongYear = { ...wanted, year: '2020' };
+  const exact = { ...wanted };
+  assert.equal(pickProviderMatch([unrelated, wrongYear], wanted), null);
+  assert.equal(pickProviderMatch([unrelated, wrongYear, exact], wanted), exact);
 });
 
 test('pickProviderMatch prefers IDs, then exact title + year, and never falls back to first result', () => {
@@ -130,6 +146,48 @@ test('provider-only movie picks up its TMDB id from Cinemeta via the adapter IMD
   const movie = await catalog.movie(ingested.id);
   assert.equal(movie.tmdbId, 603, 'TMDB id borrowed from Cinemeta unlocks embed/FMHY sources');
   assert.equal(movie.description, 'Provider overview');
+});
+
+test('provider movie enrichment shares misses across lookup paths and retries after expiry', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const id = 'src~bingebang~the-matrix-1999-x1';
+  const imdb = 'tt0133093';
+  const meta = { id: imdb, type: 'movie', name: 'The Matrix', description: 'Cinemeta overview' };
+  let providerAvailable = true;
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes(`/meta/movie/${imdb}.json`)) {
+      requests += 1;
+      if (requests === 1) return Response.json({ meta });
+      if (requests === 2) throw new DOMException('Timed out', 'TimeoutError');
+      return Response.json({ meta: { ...meta, moviedb_id: 603 } });
+    }
+    if (providerAvailable && String(url).includes('bingebang.sx')) {
+      return new Response(`<title>The Matrix</title><body>${imdb}</body>`);
+    }
+    return new Response('', { status: 503 });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store({ id, title: 'The Matrix', type: 'movie', imdbId: imdb });
+
+  const [a, b] = await Promise.all([catalog.movie(id), catalog.movie(id)]);
+  assert.equal(a.description, meta.description);
+  assert.equal(b.tmdbId, null);
+  assert.equal(requests, 1);
+  providerAvailable = false;
+  assert.equal((await catalog.movie(id)).tmdbId, null);
+  assert.equal(requests, 1, 'stored IMDb path shares a missing TMDB result');
+
+  t.mock.timers.tick(60_000);
+  assert.equal((await catalog.movie(id)).tmdbId, null);
+  providerAvailable = true;
+  assert.equal((await catalog.movie(id)).tmdbId, null);
+  assert.equal(requests, 2, 'adapter IMDb path shares the stored path timeout');
+
+  t.mock.timers.tick(60_000);
+  assert.equal((await catalog.movie(id)).tmdbId, 603);
+  assert.equal(requests, 3);
 });
 
 test('provider-only series picks up its TMDB id from Cinemeta and keeps provider episodes', async t => {
