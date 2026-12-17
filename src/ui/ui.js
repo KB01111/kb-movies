@@ -1275,15 +1275,21 @@ function syncSubtitleOptions() {
   syncSubtitleTiming();
 }
 
+function subtitleIdentity(subtitle) {
+  return subtitle.upstreamId || subtitle.url;
+}
+
 function appendSubtitleTracks(subtitles, { autoSelect = true } = {}) {
   if (!Array.isArray(subtitles) || !subtitles.length) return false;
   const existing = new Set([...video.textTracks]
-    .map(track => subtitleTrackMeta.get(track)?.url)
+    .map(track => subtitleTrackMeta.get(track)?.identity)
     .filter(Boolean));
   let added = false;
   for (const subtitle of subtitles) {
-    if (!subtitle?.url || existing.has(subtitle.url)) continue;
-    existing.add(subtitle.url);
+    if (!subtitle?.url) continue;
+    const identity = subtitleIdentity(subtitle);
+    if (existing.has(identity)) continue;
+    existing.add(identity);
     const track = document.createElement('track');
     track.kind = 'subtitles';
     track.src = subtitle.url;
@@ -1298,8 +1304,8 @@ function appendSubtitleTracks(subtitles, { autoSelect = true } = {}) {
       if (Math.abs(offset) >= 0.05) corrections.push(`offset ${offset > 0 ? '+' : ''}${offset.toFixed(2)}s`);
       if (Math.abs(scale - 1) > 0.0005) corrections.push(`${scale.toFixed(4)}× time`);
       subtitleTrackMeta.set(textTrack, {
-        url: subtitle.url,
-        source: subtitle.source || '',
+        identity,
+        source: subtitle.source,
         release: subtitle.release ? String(subtitle.release).slice(0, 200) : '',
         sync: corrections.length ? `Auto-synced (${corrections.join(', ')})` : '',
       });
@@ -1339,18 +1345,20 @@ function autoSelectPreferredSubtitle() {
 function candidateSubtitleTracks(state, selectedIndex) {
   const candidates = Array.isArray(state?.candidates) ? state.candidates : [];
   const ordered = [];
-  if (candidates[selectedIndex]) ordered.push(candidates[selectedIndex]);
+  if (candidates[selectedIndex]) ordered.push(selectedIndex);
   for (let index = 0; index < candidates.length; index += 1) {
-    if (index !== selectedIndex && candidates[index]) ordered.push(candidates[index]);
+    if (index !== selectedIndex && candidates[index]) ordered.push(index);
   }
   const seen = new Set();
   const subtitles = [];
-  for (const candidate of ordered) {
-    for (const subtitle of Array.isArray(candidate?.subtitles) ? candidate.subtitles : []) {
-      const url = typeof subtitle?.url === 'string' ? subtitle.url : '';
-      if (!url || seen.has(url)) continue;
-      seen.add(url);
-      subtitles.push(subtitle);
+  for (const index of ordered) {
+    const candidate = candidates[index];
+    for (const subtitle of Array.isArray(candidate.subtitles) ? candidate.subtitles : []) {
+      if (typeof subtitle?.url !== 'string' || !subtitle.url) continue;
+      const identity = subtitleIdentity(subtitle);
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      subtitles.push({ ...subtitle, source: index });
     }
   }
   return subtitles;
@@ -1374,8 +1382,12 @@ function vttTime(seconds) {
 // Hls.js keeps timed-text renditions as TextTracks. Loading one (hidden keeps
 // it off screen) gives the synchronizer a correctly timed reference even when
 // the provider did not list its subtitle tracks in the stream metadata.
-function hlsSubtitleReference(current, timeoutMs = 1500) {
-  const tracks = [...video.textTracks].filter(isSubtitleTrack);
+function hlsSubtitleReference(current, selectedIndex, timeoutMs = 1500) {
+  const eligible = track => {
+    const meta = subtitleTrackMeta.get(track);
+    return isSubtitleTrack(track) && (!meta || meta.source === selectedIndex);
+  };
+  const tracks = [...video.textTracks].filter(eligible);
   const elements = new Set([...video.querySelectorAll('track')]
     .map(element => element.track)
     .filter(Boolean));
@@ -1394,9 +1406,9 @@ function hlsSubtitleReference(current, timeoutMs = 1500) {
           resolve('');
           return;
         }
-        if ([...video.textTracks].some(isSubtitleTrack)) {
+        if ([...video.textTracks].some(eligible)) {
           clearInterval(poll);
-          resolve(hlsSubtitleReference(current, Math.max(200, timeoutMs - grace)));
+          resolve(hlsSubtitleReference(current, selectedIndex, Math.max(200, timeoutMs - grace)));
         } else if (Date.now() >= deadline) {
           clearInterval(poll);
           resolve('');
@@ -1869,7 +1881,7 @@ async function selectSource(state, index) {
           if (!state.subtitleLookup && !attempt.subtitleProbe) {
             attempt.subtitleProbe = true;
             const frameRate = hlsSubtitleFrameRate(engine);
-            void hlsSubtitleReference(current).then(reference => {
+            void hlsSubtitleReference(current, index).then(reference => {
               if (!current()) return;
               state.subtitleReference = reference;
               if (!reference) attempt.subtitleProbe = false;
@@ -2452,7 +2464,7 @@ video.addEventListener('playing', () => {
     const engine = hls;
     const current = () => playback === state && state.attempt === attempt && !state.exhausted && engine === hls;
     attempt.subtitleProbe = true;
-    void hlsSubtitleReference(current).then(reference => {
+    void hlsSubtitleReference(current, state.index).then(reference => {
       if (!current()) return;
       state.subtitleReference = reference;
       if (!reference) attempt.subtitleProbe = false;
@@ -2519,10 +2531,8 @@ api.onSources?.(payload => {
   });
   sources.disabled = false;
   syncSourceBlockButton();
-  const lateSubtitles = payload.appended.flatMap(source =>
-    Array.isArray(source?.subtitles) ? source.subtitles : []);
-  if (!video.hidden && lateSubtitles.length) {
-    appendSubtitleTracks(lateSubtitles, { autoSelect: false });
+  if (!video.hidden) {
+    appendSubtitleTracks(candidateSubtitleTracks(playback, playback.index), { autoSelect: false });
   }
   if (playback.exhausted || playback.index < 0) {
     const appended = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));

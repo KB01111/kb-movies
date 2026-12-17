@@ -41,8 +41,13 @@ async function createResolver({ blocked = () => false } = {}) {
     return `${base}/sub-vtt/${id}/${sig}.vtt`;
   }
 
-  function createSubUrl(targetUrl, headers = {}) {
-    return storeSubTarget({ url: targetUrl, headers });
+  function createSubUrl(targetUrl, headers, isVtt) {
+    // A relay URL can be minted more than once for the same upstream track.
+    const upstreamId = createHmac('sha256', subKey).update(targetUrl.split('#', 1)[0]).digest('hex');
+    const url = isVtt
+      ? relay.createUrl(base, { url: new URL(targetUrl), headers, resource: { kind: 'file' } }).href
+      : storeSubTarget({ url: targetUrl, headers });
+    return { url, upstreamId };
   }
 
   function storeSubtitle(text) {
@@ -124,11 +129,8 @@ async function createResolver({ blocked = () => false } = {}) {
       const safe = publicHttpsUrl(rawUrl);
       if (!safe) return [];
       const isVtt = /\.vtt(?:$|\?)/i.test(safe) && track.format !== 'srt';
-      const subUrl = isVtt
-        ? relay.createUrl(base, { url: new URL(safe), headers: mergedHeaders, resource: { kind: 'file' } }).href
-        : createSubUrl(safe, mergedHeaders);
       return [{
-        url: subUrl,
+        ...createSubUrl(safe, mergedHeaders, isVtt),
         label: track.label || track.language || 'Subtitles',
         language: track.language || '',
       }];

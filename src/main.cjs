@@ -594,8 +594,8 @@ async function launch() {
     return shell.openExternal(url);
   });
 
-  function serializeSource({ source, domain, providerId, height, qualityLabel }) {
-    return { source, domain, providerId, height, qualityLabel };
+  function serializeSource({ source, domain, providerId, height, qualityLabel, subtitles }) {
+    return { source, domain, providerId, height, qualityLabel, subtitles };
   }
 
   // Rebuild registry candidates after a bench so the next domain for the same
