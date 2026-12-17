@@ -177,21 +177,29 @@ export const play4uAdapter = {
     const playData = extractInlineJson(res.text, '__PA_PLAY__');
     if (!playData?.ok || !Array.isArray(playData.streams)) return [];
 
+    // Subtitle tracks are often attached to only one stream variant, so collect
+    // every track before the stream list is trimmed for playback candidates.
+    const subtitles = [];
+    const seenSubtitleUrls = new Set();
+    for (const stream of playData.streams) {
+      for (const sub of Array.isArray(stream?.subtitles) ? stream.subtitles : []) {
+        const subUrl = unsealPlay4u(sub?.url || sub?.src, sealKey);
+        if (!subUrl || seenSubtitleUrls.has(subUrl)) continue;
+        seenSubtitleUrls.add(subUrl);
+        subtitles.push({
+          url: subUrl,
+          label: sub.label || sub.language || 'Subtitles',
+          language: sub.lang || sub.language || '',
+          format: /\.srt(?:$|\?)/i.test(subUrl) ? 'srt' : 'vtt',
+        });
+      }
+    }
+
     const streams = await Promise.all(playData.streams.slice(0, 4).map(async stream => {
       const hlsUrl = unsealPlay4u(stream?.m3u8_url, sealKey);
       if (!hlsUrl) return null;
       const probe = await probeHlsMaster(hlsUrl, { headers: HEADERS, timeoutMs: 5500, signal });
       if (!probe.valid) return null;
-      const subtitles = (Array.isArray(stream.subtitles) ? stream.subtitles : []).flatMap(sub => {
-        const subUrl = unsealPlay4u(sub?.url || sub?.src, sealKey);
-        if (!subUrl) return [];
-        return [{
-          url: subUrl,
-          label: sub.label || sub.language || 'Subtitles',
-          language: sub.lang || sub.language || '',
-          format: /\.srt(?:$|\?)/i.test(subUrl) ? 'srt' : 'vtt',
-        }];
-      });
       return {
         url: hlsUrl,
         type: 'hls',

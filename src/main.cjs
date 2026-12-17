@@ -31,6 +31,7 @@ const staticFiles = new Map([
   ['/', ['src/ui/index.html', 'text/html']],
   ['/ui.css', ['src/ui/ui.css', 'text/css']],
   ['/ui.js', ['src/ui/ui.js', 'text/javascript']],
+  ['/subtitles.js', ['src/ui/subtitles.js', 'text/javascript']],
   ['/hls.js', ['app-build/hls.js', 'text/javascript']],
   ['/icon.svg', ['assets/icon.svg', 'image/svg+xml']],
   ['/icon.png', ['assets/icon.png', 'image/png']],
