@@ -594,8 +594,8 @@ async function launch() {
     return shell.openExternal(url);
   });
 
-  function serializeSource({ source, domain, providerId, height, qualityLabel, subtitles }) {
-    return { source, domain, providerId, height, qualityLabel, subtitles };
+  function serializeSource({ source, domain, providerId, type, tier, height, bitrate, qualityLabel, subtitles }) {
+    return { source, domain, providerId, type, tier, height, bitrate: Number(bitrate) || 0, qualityLabel, subtitles };
   }
 
   // Rebuild registry candidates after a bench so the next domain for the same
@@ -659,8 +659,8 @@ async function launch() {
     }).catch(() => []);
     const direct = [...found.filter(item => item.type !== 'embed'), ...earlySources];
     const customEmbeds = found.filter(item => item.type === 'embed');
-    const registryEmbeds = buildEmbedSources({ tmdbId: media.title.tmdbId, episode: media.episode, health: embedHealth })
-      .slice(0, MAX_PLAYBACK_REGISTRY_EMBEDS);
+    const registryAll = buildEmbedSources({ tmdbId: media.title.tmdbId, episode: media.episode, health: embedHealth });
+    const registryEmbeds = registryAll.slice(0, MAX_PLAYBACK_REGISTRY_EMBEDS);
     const embeds = embedSources(directory.items, media.title.tmdbId, media.episode, [...customEmbeds, ...registryEmbeds], embedHealth);
     // A series landing page cannot identify the selected episode.
     const siteFallbacks = (media.episode ? [] : media.providerRefs || [])
@@ -677,11 +677,33 @@ async function launch() {
     const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
     const position = catalog.position(id);
-    active = { id, sources, media };
+    active = { id, sources, media, registryAll, registryShown: registryEmbeds.length };
     return {
       sources: sources.map(serializeSource),
       resume: media.episode && watched(position) ? null : position, next: media.next,
     };
+  });
+  // Only the first registry batch is listed up front so the automatic
+  // failover stays bounded. When the player exhausts it, append the next
+  // batch; providers beyond the first batch may be the only ones carrying
+  // this title, and a hard cap would silently hide them.
+  handle('play:more', id => {
+    const viewing = active;
+    if (viewing?.id !== id || !Array.isArray(viewing.registryAll)) return 0;
+    const existing = new Set(viewing.sources.map(item => item.url));
+    let additions = [];
+    while (viewing.registryShown < viewing.registryAll.length && !additions.length) {
+      const batch = viewing.registryAll.slice(viewing.registryShown, viewing.registryShown + MAX_PLAYBACK_REGISTRY_EMBEDS);
+      viewing.registryShown += batch.length;
+      additions = embedSources([], viewing.media.title.tmdbId, viewing.media.episode, batch, embedHealth)
+        .filter(item => !existing.has(item.url));
+    }
+    if (!additions.length) return 0;
+    viewing.sources.push(...additions);
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('player:sources', { id: viewing.id, appended: additions.map(serializeSource) });
+    }
+    return additions.length;
   });
   handle('play:select', async (id, index) => {
     const viewing = active;

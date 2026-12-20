@@ -1728,7 +1728,9 @@ function syncSourceOptions(selectedIndex) {
 }
 
 function formatSourceOption(source) {
-  return `${source.source} · ${source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive')}`;
+  const quality = source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive');
+  const bitrate = Number(source.bitrate) || 0;
+  return `${source.source} · ${quality}${bitrate >= 1_000_000 ? ` · ${(bitrate / 1_000_000).toFixed(1)} Mbps` : ''}`;
 }
 
 // Mirrors the resolver's ordering — direct before embed before provider page,
@@ -1740,6 +1742,7 @@ function sourceRank(source) {
   return [
     SOURCE_KIND_RANK[source?.type] ?? 0,
     -(Number(source?.height) || 0),
+    -(Number(source?.bitrate) || 0),
     SOURCE_TIER_RANK[source?.tier] ?? 3,
   ];
 }
@@ -1781,30 +1784,87 @@ function resetVideo() {
   speedLabel.hidden = true;
 }
 
+// Best untried, unblocked candidate by measured height, then bitrate. Ties
+// keep list order, which for embeds is the verified/latency registry order.
+function bestRemainingIndex(state, fromIndex = 0) {
+  let best = -1;
+  state.candidates.forEach((source, position) => {
+    if (position < fromIndex || state.failed.has(position) || isBlockedSource(source)) return;
+    if (best < 0 || isBetterSource(source, state.candidates[best])) {
+      best = position;
+    }
+  });
+  return best;
+}
+
+function exhaustPlayback(state) {
+  state.exhausted = true;
+  resetVideo();
+  const blockedRemaining = state.candidates.some((source, position) =>
+    !state.failed.has(position) && isBlockedSource(source));
+  playerStatus('No playable stream', blockedRemaining
+    ? 'Every remaining source is blocked. Unblock a source to try it again.'
+    : 'All sources checked so far did not provide a stream the player could open.', false);
+}
+
 function advance(state, index) {
   if (playback !== state || state.index !== index || state.failed.has(index)) return;
   state.failed.add(index);
-  const next = state.candidates.findIndex((source, position) =>
-    !state.failed.has(position) && !isBlockedSource(source));
+  const next = bestRemainingIndex(state);
   if (next >= 0) {
     state.manualSelection = false;
-    void selectSource(state, next);
-  } else {
-    state.exhausted = true;
-    resetVideo();
-    const blockedRemaining = state.candidates.some((source, position) =>
-      !state.failed.has(position) && isBlockedSource(source));
-    playerStatus('No playable stream', blockedRemaining
-      ? 'Every remaining source is blocked. Unblock a source to try it again.'
-      : 'The sources checked so far did not provide a stream the player could open.', false);
+    void selectSource(state, next, { fallback: true });
+    return;
   }
+  requestMoreSources(state);
 }
 
-async function selectSource(state, index) {
+function needsSource(state) {
+  return state.exhausted || state.index < 0 || state.failed.has(state.index);
+}
+
+function requestMoreSources(state) {
+  if (playback !== state || state.exhausted) return;
+  if (typeof api.moreSources !== 'function' || state.noMoreSources) {
+    exhaustPlayback(state);
+    return;
+  }
+  const { attempt } = state;
+  if (state.moreSourcesRequest && state.moreSourcesRequest.attempt === attempt) return;
+  const request = { attempt };
+  state.moreSourcesRequest = request;
+  const sourceCount = state.candidates.length;
+  const current = () => playback === state && state.attempt === attempt && !state.exhausted;
+  const done = () => {
+    if (state.moreSourcesRequest === request) state.moreSourcesRequest = null;
+  };
+  playerStatus('Checking more sources', 'Looking for additional providers…');
+  void api.moreSources(state.key).then(count => {
+    done();
+    if (!count) {
+      state.noMoreSources = true;
+      if (current()) exhaustPlayback(state);
+    } else if (current() && state.candidates.length > sourceCount && bestRemainingIndex(state) < 0) {
+      // If onSources already received a blocked batch, keep paging now.
+      // Otherwise onSources will handle the batch when it arrives.
+      requestMoreSources(state);
+    }
+  }).catch(() => {
+    done();
+    if (current()) exhaustPlayback(state);
+  });
+}
+
+async function selectSource(state, index, { upgrade = false, fallback = false } = {}) {
   const attempt = {};
   state.attempt = attempt;
   const current = () => playback === state && state.attempt === attempt && !state.exhausted;
-  if (state.started && !video.hidden && !video.seeking && video.currentTime > 0) {
+  if (upgrade && state.started && !video.hidden && !video.seeking) {
+    state.continuityPosition = video.currentTime;
+  } else if (!upgrade && !fallback) {
+    delete state.continuityPosition;
+  }
+  if (state.started && !video.hidden && !video.seeking && (upgrade || video.currentTime > 0)) {
     state.resume = { seconds: video.currentTime, duration: video.duration };
     void saveVideoPosition(state);
   }
@@ -1863,7 +1923,16 @@ async function selectSource(state, index) {
         // must not silently put it back.
         if (!qualityPinned && !attempt.autoRetried && data.levels.length > 1) {
           // Default to the best rendition available; Auto is still one click away.
-          const best = data.levels.length - 1;
+          // Manifest order is not a quality ranking (many CDNs list the highest
+          // variant first), so pick by measured height, then bitrate, then rate.
+          let best = 0;
+          data.levels.forEach((level, levelIndex) => {
+            const current = data.levels[best];
+            const score = item => [Number(item?.height) || 0, Number(item?.bitrate) || 0, Number(item?.frameRate) || 0];
+            const [h, b, f] = score(level);
+            const [ch, cb, cf] = score(current);
+            if (h > ch || (h === ch && (b > cb || (b === cb && f > cf)))) best = levelIndex;
+          });
           qualities.value = String(best);
           engine.currentLevel = best;
         }
@@ -1996,10 +2065,12 @@ async function play(movie, episode = null, preferredProvider = null) {
     let preferred = preferredProvider ? state.candidates.findIndex(source =>
       source.providerId === preferredProvider.id || source.domain === preferredProvider.domain) : -1;
     if (preferred < 0 || isBlockedSource(state.candidates[preferred])) {
-      preferred = state.candidates.findIndex(source => !isBlockedSource(source));
+      // Best measured quality first (late sources may sit after the ranked
+      // initial list); ties keep registry/list order.
+      preferred = bestRemainingIndex(state);
     }
     if (preferred < 0) {
-      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+      requestMoreSources(state);
       return;
     }
     state.manualSelection = false;
@@ -2425,8 +2496,13 @@ video.addEventListener('loadedmetadata', () => {
     advance(playback, playback.index);
     return;
   }
+  const continuity = playback?.continuityPosition;
   const seconds = playback?.resume?.seconds;
-  if (seconds > 10 && seconds < video.duration - 30) video.currentTime = seconds;
+  if (continuity !== undefined) {
+    if (continuity > 0 && continuity < video.duration) video.currentTime = continuity;
+  } else if (seconds > 10 && seconds < video.duration - 30) {
+    video.currentTime = seconds;
+  }
   if (playback && candidate && candidate.type !== 'hls') loadOpenSubtitles(playback, playback.attempt, 0);
 });
 for (const event of ['addtrack', 'removetrack', 'change']) {
@@ -2451,6 +2527,7 @@ video.addEventListener('pause', noteTheatreActivity);
 video.addEventListener('playing', () => {
   if (!playback || video.hidden) return;
   playback.started = true;
+  delete playback.continuityPosition;
   clearTimeout(deadline);
   scheduleAudioSubtitleSync(showingSubtitleTrack());
   if (fullscreenPending) {
@@ -2472,7 +2549,9 @@ video.addEventListener('playing', () => {
     }).catch(() => { attempt.subtitleProbe = false; });
   }
   playerStatus(`${candidate.source}${video.videoHeight ? ` · ${formatQuality(video.videoHeight)}` : ''}`);
+  maybeUpgradeSource(playback);
 });
+video.addEventListener('seeked', () => maybeUpgradeSource(playback));
 video.addEventListener('resize', () => {
   if (playback?.started && !video.hidden && video.videoHeight) {
     playerStatus(`${playback.candidates[playback.index].source} · ${formatQuality(video.videoHeight)}`);
@@ -2534,42 +2613,45 @@ api.onSources?.(payload => {
   if (!video.hidden) {
     appendSubtitleTracks(candidateSubtitleTracks(playback, playback.index), { autoSelect: false });
   }
-  if (playback.exhausted || playback.index < 0) {
-    const appended = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
-    const fallback = appended >= 0 ? appended : playback.candidates.findIndex(source => !isBlockedSource(source));
+  const appendedBest = bestRemainingIndex(playback, startIndex);
+  if (needsSource(playback)) {
+    const fallback = appendedBest >= 0 ? appendedBest : bestRemainingIndex(playback);
     if (fallback >= 0) {
       playback.manualSelection = false;
-      void selectSource(playback, fallback);
+      void selectSource(playback, fallback, { fallback: true });
     } else {
-      playerStatus('No unblocked source', 'Every source is blocked. Unblock one in the list to start playback.', false);
+      requestMoreSources(playback);
     }
     return;
   }
-  // A blocked source only starts when the viewer picked it. If an unblocked
-  // alternative arrives while that is playing, switch to it.
-  const current = playback.candidates[playback.index];
-  if (current && isBlockedSource(current) && !playback.manualSelection) {
-    const next = playback.candidates.findIndex((source, index) => index >= startIndex && !isBlockedSource(source));
-    if (next >= 0) {
-      playback.manualSelection = false;
-      void selectSource(playback, next);
-    }
-    return;
-  }
-  // Playback starts on the first source that answered, which may be an embed while
-  // a direct stream is still resolving. Before the viewer has any picture and
-  // without a manual pick, the best-ranked newcomer takes over.
-  if (playback.started || playback.manualSelection) return;
-  let best = -1;
-  for (let index = startIndex; index < playback.candidates.length; index += 1) {
-    const source = playback.candidates[index];
-    if (isBlockedSource(source)) continue;
-    if (best < 0 || isBetterSource(source, playback.candidates[best])) best = index;
-  }
-  if (best >= 0 && current && isBetterSource(playback.candidates[best], current)) {
-    void selectSource(playback, best);
-  }
+  if (playback.manualSelection || appendedBest < 0) return;
+  const attempt = playback.attempt;
+  attempt.upgradeFrom = Math.min(attempt.upgradeFrom ?? startIndex, startIndex);
+  maybeUpgradeSource(playback);
 });
+
+function maybeUpgradeSource(state) {
+  const from = state?.attempt?.upgradeFrom;
+  if (from === undefined || playback !== state || state.manualSelection || needsSource(state)) return;
+  // Once playback is active, wait until video is visible and not paused, seeking, or ended.
+  // Before playback starts, let a better newcomer take over immediately.
+  if (state.started && (video.hidden || video.paused || video.seeking || video.ended)) return;
+  delete state.attempt.upgradeFrom;
+  const index = bestRemainingIndex(state, from);
+  if (index < 0) return;
+  const candidate = state.candidates[index];
+  const current = state.candidates[state.index];
+  const currentCeiling = current.type === 'hls'
+    ? (Number(current.height) || Number(video.videoHeight) || 0)
+    : (Number(video.videoHeight) || Number(current.height) || 0);
+  const candidateHeight = Number(candidate.height) || 0;
+  const candidateBitrate = Number(candidate.bitrate) || 0;
+  const better = candidateHeight > currentCeiling
+    || (candidateHeight === currentCeiling && currentCeiling > 0
+      && candidateBitrate > (Number(current.bitrate) || 0))
+    || (!state.started && isBetterSource(candidate, current));
+  if (better || isBlockedSource(current)) void selectSource(state, index, { upgrade: state.started });
+}
 
 // App version & auto-update banner
 const updateBanner = $('update-banner');

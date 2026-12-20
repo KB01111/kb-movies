@@ -1,4 +1,4 @@
-import { BROWSER_UA, exactTitleMatch, fetchJson, fetchText, firstText, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { BROWSER_UA, fetchJson, fetchText, firstText, pickProviderMatch, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://play4u.org';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -163,7 +163,10 @@ export const play4uAdapter = {
       : /^tt\d{7,12}$/.test(title?.imdbId ?? '') ? title.imdbId : '');
     if (!key && title?.title) {
       const found = await this.search({ query: title.title, type: episode ? 'series' : 'movie', page: 1, signal });
-      const match = exactTitleMatch(found.items, title);
+      const match = pickProviderMatch(found.items, {
+        title: title.title, year: title.year, tmdbId: title.tmdbId,
+        imdbId: /^tt\d{7,12}$/.test(title.imdbId || '') ? title.imdbId : title.id,
+      });
       if (match) key = match.imdbId || match.externalId;
     }
     if (!key) return [];
@@ -207,7 +210,12 @@ export const play4uAdapter = {
         providerId: 'play4u',
         domain: 'play4u.org',
         tier: 'custom-dedicated',
-        height: probe.height,
+        // Report only what the master playlist measured; an unmeasured
+        // rendition is Adaptive, not a guessed 1080p that outranks real 720p.
+        height: probe.height || 0,
+        bitrate: probe.bitrate || 0,
+        frameRate: probe.frameRate || 0,
+        videoRange: probe.videoRange || '',
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
         audioLanguages: probe.audioLanguages,
