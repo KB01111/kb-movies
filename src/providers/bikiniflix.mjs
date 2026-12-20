@@ -3,6 +3,8 @@ import { BROWSER_UA, fetchJson, firstText, pickProviderMatch, probeHlsMaster, pu
 const ORIGIN = 'https://bikiniflix.xyz';
 const MEDIA_ORIGIN = 'https://media.bikiniflix.xyz';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
+const API_POLICY = { headers: HEADERS, checkDns: true, allowedOrigins: [ORIGIN] };
+const MEDIA_POLICY = { headers: HEADERS, checkDns: true, allowedOrigins: [MEDIA_ORIGIN] };
 
 function tmdbImage(path, size = 'w500') {
   if (!path || typeof path !== 'string') return '';
@@ -81,7 +83,7 @@ export const bikiniflixAdapter = {
     const apiType = type === 'series' ? 'tv' : 'movie';
     const safePage = Math.max(1, Number(page) || 1);
     const sort = section === 'new' ? '&sort=new' : '';
-    const res = await fetchJson(`${ORIGIN}/api/browse/${apiType}?page=${safePage}${sort}`, { headers: HEADERS, signal });
+    const res = await fetchJson(`${ORIGIN}/api/browse/${apiType}?page=${safePage}${sort}`, { ...API_POLICY, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
     if (!res.ok || !Array.isArray(res.data?.items)) return { items: [], hasMore: false, nextPage: null };
     const genreMap = new Map(
@@ -99,7 +101,7 @@ export const bikiniflixAdapter = {
     const q = String(query).trim();
     if (!q) return this.browse({ type, page, signal });
     const safePage = Math.max(1, Number(page) || 1);
-    const res = await fetchJson(`${ORIGIN}/api/search?q=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
+    const res = await fetchJson(`${ORIGIN}/api/search?q=${encodeURIComponent(q)}&page=${safePage}`, { ...API_POLICY, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
     if (!res.ok || !Array.isArray(res.data?.items)) return { items: [], hasMore: false, nextPage: null };
     const rawItems = res.data.items;
@@ -119,7 +121,7 @@ export const bikiniflixAdapter = {
   async details({ externalId, type = 'movie', signal } = {}) {
     if (!externalId) return null;
     const apiType = type === 'series' ? 'tv' : 'movie';
-    const res = await fetchJson(`${ORIGIN}/api/title/${apiType}/${encodeURIComponent(externalId)}`, { headers: HEADERS, signal });
+    const res = await fetchJson(`${ORIGIN}/api/title/${apiType}/${encodeURIComponent(externalId)}`, { ...API_POLICY, signal });
     if (!res.ok || !res.data) return null;
     const base = toCatalogItem(res.data, type, null, externalId);
     if (!base) return null;
@@ -134,7 +136,7 @@ export const bikiniflixAdapter = {
       for (let i = 0; i < seasons.length; i += 4) {
         const chunk = seasons.slice(i, i + 4);
         const fetched = await Promise.all(chunk.map(s =>
-          fetchJson(`${ORIGIN}/api/title/tv/${encodeURIComponent(externalId)}/season/${s.number}`, { headers: HEADERS, signal, timeoutMs: 5000 })
+          fetchJson(`${ORIGIN}/api/title/tv/${encodeURIComponent(externalId)}/season/${s.number}`, { ...API_POLICY, signal, timeoutMs: 5000 })
             .then(sRes => ({ seasonNumber: s.number, sRes }))
         ));
         for (const { seasonNumber, sRes } of fetched) {
@@ -178,7 +180,7 @@ export const bikiniflixAdapter = {
     if (/^\d{4}$/.test(year)) params.set('year', year);
 
     const endpoint = `${MEDIA_ORIGIN}/source1/${apiType}/${encodeURIComponent(targetId)}${epPath}?${params}`;
-    const res = await fetchJson(endpoint, { headers: HEADERS, timeoutMs: 5000, signal });
+    const res = await fetchJson(endpoint, { ...MEDIA_POLICY, timeoutMs: 5000, signal });
     // Only accept unencoded standard HLS streams; encoded variants (e.g. png-xor)
     // require custom client decoding outside the standard HLS relay.
     if (!res.ok || res.data?.encoded !== 'none' || typeof res.data?.url !== 'string') return [];
@@ -186,7 +188,7 @@ export const bikiniflixAdapter = {
     const fullUrl = mediaAssetUrl(res.data.url);
     if (!fullUrl) return [];
 
-    const probe = await probeHlsMaster(fullUrl, { headers: HEADERS, timeoutMs: 4500, signal });
+    const probe = await probeHlsMaster(fullUrl, { ...MEDIA_POLICY, timeoutMs: 4500, signal });
     if (!probe.valid) return [];
 
     const subtitles = [];
