@@ -951,14 +951,16 @@ export class Catalog {
     const enrichRetryAt = this.seriesEnrichRetryAt.get(id) || 0;
     const needsTmdbEnrich = Boolean(providerKey && cachedData?.title && !cachedData.title.tmdbId && enrichRetryAt <= now);
     const force = this.seriesRefreshDue(cacheKey, now) || needsTmdbEnrich;
+    let refreshed = false;
     const result = await this.cached(cacheKey, 6 * 3_600_000, () => {
+      refreshed = true;
       return providerKey
         ? this.providerSeries(id, providerKey, { cachedEpisodes: cachedData?.episodes || [] })
         : this.cinemetaSeries(id);
     }, force);
     if (providerKey) {
       if (result.items?.title?.tmdbId) this.seriesEnrichRetryAt.delete(id);
-      else this.seriesEnrichRetryAt.set(id, Date.now() + MOVIE_META_RETRY_MS);
+      else if (refreshed) this.seriesEnrichRetryAt.set(id, Date.now() + MOVIE_META_RETRY_MS);
     }
     const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
     if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);

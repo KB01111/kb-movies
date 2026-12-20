@@ -278,9 +278,13 @@ test('provider-only series picks up its TMDB id from Cinemeta and enriches fresh
   const first = await catalog.series(ingested.id);
   assert.equal(first.title.tmdbId, null);
   assert.deepEqual(first.episodes.map(ep => ep.key), [`${ingested.id}:1:1`]);
-  // After retry backoff expires and Cinemeta responds, TMDB id is picked up even within the 6h cache TTL.
+  // Re-reading within the backoff window must not slide the retry deadline forward.
+  t.mock.timers.tick(30_000);
+  const duringBackoff = await catalog.series(ingested.id);
+  assert.equal(duringBackoff.title.tmdbId, null);
+  // After the remaining 30s of the original 60s backoff, enrichment retries and succeeds.
   cinemetaShouldReturnTmdb = true;
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(30_000);
   const second = await catalog.series(ingested.id);
   assert.equal(second.title.tmdbId, 1396);
   assert.deepEqual(second.episodes.map(ep => ep.key), [`${ingested.id}:1:1`, `${ingested.id}:1:2`]);
