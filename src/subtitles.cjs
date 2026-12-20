@@ -484,6 +484,18 @@ function sampleCues(cues, max = MAX_SYNC_CUES) {
   return sampled;
 }
 
+function measureLocalDuration(intervals, offset, minTime, maxTime) {
+  let total = 0;
+  for (let i = 0; i < intervals.length; i += 1) {
+    const start = intervals[i].start + offset;
+    const end = intervals[i].end + offset;
+    if (end <= minTime) continue;
+    if (start >= maxTime) break;
+    total += Math.min(end, maxTime) - Math.max(start, minTime);
+  }
+  return total;
+}
+
 function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 } = {}) {
   const identity = { scale: 1, offset: 0, dice: 0, coverage: 0, matched: 0, overlap: 0, confident: false, identityConfirmed: false };
   if (!Array.isArray(candidateCues) || !Array.isArray(referenceCues) || !candidateCues.length || !referenceCues.length) {
@@ -497,6 +509,12 @@ function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 
   const baseCandidateDuration = totalDuration(candidate);
   if (referenceDuration < 5 || baseCandidateDuration < 5) return identity;
 
+  const refMin = reference[0].start;
+  const refMax = reference[reference.length - 1].end;
+  const referenceSpan = Math.max(0, refMax - refMin);
+  const minOverlap = referenceDuration >= 20 ? 15 : Math.max(6, referenceDuration * 0.72);
+  const minCoverage = referenceDuration >= 20 ? 0.5 : 0.72;
+
   const identityOverlap = measureOverlap(reference, candidate, 0);
   const identityScore = scoreOverlap(referenceDuration, baseCandidateDuration, identityOverlap);
   identity.dice = identityScore.dice;
@@ -504,62 +522,118 @@ function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 
   identity.matched = countMatches(referenceCues, candidate, 0);
   identity.overlap = identityOverlap;
 
-  identity.identityConfirmed = identity.coverage >= 0.5 && identity.matched >= 5 && identity.overlap >= 15;
+  identity.identityConfirmed = identity.coverage >= minCoverage && identity.matched >= 5 && identity.overlap >= minOverlap;
 
-  let scales = SYNC_SCALES;
+  // Always check standard frame-rate ratios alongside any metadata-derived
+  // ratio because subtitle FPS metadata is frequently inaccurate. Only allow a
+  // non-unit scale when the reference spans enough runtime for that ratio to
+  // create at least 2 seconds of measurable drift.
+  const scales = [...SYNC_SCALES];
   if (candidateFps >= 10 && candidateFps <= 120 && fps >= 10 && fps <= 120) {
     const ratio = candidateFps / fps;
-    scales = [1, ...(ratio > 0.5 && ratio < 2 && Math.abs(ratio - 1) > 0.0005 ? [ratio] : [])];
+    if (ratio > 0.5 && ratio < 2 && Math.abs(ratio - 1) > 0.0005) scales.push(ratio);
   }
-  const uniqueScales = [...new Set(scales.map(value => Math.round(value * 1e6) / 1e6).filter(value => value > 0.5 && value < 2))];
+  const uniqueScales = [...new Set(scales
+    .map(value => Math.round(value * 1e6) / 1e6)
+    .filter(value => value > 0.5 && value < 2 && (value === 1 || Math.abs(value - 1) * referenceSpan >= 2.0)))];
 
-  let best = { ...identity, scale: 1, offset: 0 };
+  let unitBest = {
+    ...identity,
+    scale: 1,
+    offset: 0,
+    localDice: (2 * identityOverlap) / Math.max(0.001, referenceDuration + measureLocalDuration(candidate, 0, refMin - 5, refMax + 5)),
+  };
+  let best = unitBest;
+
   for (const scale of uniqueScales) {
     const scaled = scaleCues(candidate, scale);
     const scaledDuration = baseCandidateDuration * scale;
     // A wrong frame rate drifts by minutes across a feature, so the wide pass
-    // deliberately searches far enough to catch it. A plain offset needs less.
+    // deliberately searches far enough to catch it. A plain offset needs less
+    // range and benefits from a finer 0.5s coarse step for short dialogue cues.
     const limit = scale === 1 ? 180 : 900;
-    const step = 1;
-    let bestScale = null;
+    const step = scale === 1 ? 0.5 : 1;
+    const coarseOffsets = [];
+    const coarseCov = [];
+    let maxCov = -1;
     for (let offset = -limit; offset <= limit + 0.001; offset += step) {
       const measured = measureOverlap(reference, scaled, offset);
-      const score = scoreOverlap(referenceDuration, scaledDuration, measured);
-      if (!bestScale || score.coverage > bestScale.coverage + 1e-6 ||
-          (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && score.dice > bestScale.dice + 1e-6) ||
-          (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && Math.abs(score.dice - bestScale.dice) <= 1e-6 &&
-            Math.abs(offset) < Math.abs(bestScale.offset))) {
-        bestScale = {
-          scale, offset, dice: score.dice, coverage: score.coverage,
-          overlap: measured,
-        };
+      const coverage = measured / Math.max(0.001, referenceDuration);
+      coarseOffsets.push(offset);
+      coarseCov.push(coverage);
+      if (coverage > maxCov) maxCov = coverage;
+    }
+    if (!coarseOffsets.length) continue;
+
+    // Refine up to 3 distinct coarse local peaks (>= 3s apart) instead of only
+    // the single highest coarse sample so narrow peaks are never missed.
+    const peakCandidates = [];
+    for (let i = 0; i < coarseOffsets.length; i += 1) {
+      const cov = coarseCov[i];
+      if (cov < maxCov * 0.85) continue;
+      if ((i > 0 && coarseCov[i - 1] > cov) || (i + 1 < coarseOffsets.length && coarseCov[i + 1] > cov)) continue;
+      peakCandidates.push({ offset: coarseOffsets[i], cov });
+    }
+    peakCandidates.sort((a, b) => b.cov - a.cov || Math.abs(a.offset) - Math.abs(b.offset));
+    const topPeaks = [];
+    for (const peak of peakCandidates) {
+      if (topPeaks.every(existing => Math.abs(existing.offset - peak.offset) >= 3)) {
+        topPeaks.push(peak);
+        if (topPeaks.length >= 3) break;
+      }
+    }
+    if (!topPeaks.length) {
+      let fallbackIdx = 0;
+      for (let i = 1; i < coarseCov.length; i += 1) {
+        if (coarseCov[i] > coarseCov[fallbackIdx]) fallbackIdx = i;
+      }
+      topPeaks.push({ offset: coarseOffsets[fallbackIdx], cov: coarseCov[fallbackIdx] });
+    }
+
+    const fine = 0.05;
+    let bestScale = null;
+    for (const peak of topPeaks) {
+      const span = Math.max(1, step);
+      for (let offset = peak.offset - span; offset <= peak.offset + span + 0.001; offset += fine) {
+        const roundedOffset = Math.round(offset * 1000) / 1000;
+        const measured = measureOverlap(reference, scaled, roundedOffset);
+        const score = scoreOverlap(referenceDuration, scaledDuration, measured);
+        if (!bestScale || score.coverage > bestScale.coverage + 1e-6 ||
+            (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && score.dice > bestScale.dice + 1e-6) ||
+            (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && Math.abs(score.dice - bestScale.dice) <= 1e-6 &&
+              Math.abs(roundedOffset) < Math.abs(bestScale.offset))) {
+          bestScale = {
+            scale, offset: roundedOffset, dice: score.dice, coverage: score.coverage,
+            overlap: measured,
+          };
+        }
       }
     }
     if (!bestScale) continue;
-    const fine = 0.05;
-    const coarse = bestScale.offset;
-    for (let offset = coarse - 1; offset <= coarse + 1 + 0.001; offset += fine) {
-      const measured = measureOverlap(reference, scaled, offset);
-      const score = scoreOverlap(referenceDuration, scaledDuration, measured);
-      if (score.coverage > bestScale.coverage + 1e-6 ||
-          (Math.abs(score.coverage - bestScale.coverage) <= 1e-6 && score.dice > bestScale.dice + 1e-6)) {
-        bestScale = {
-          scale, offset: Math.round(offset * 1000) / 1000, dice: score.dice, coverage: score.coverage,
-          overlap: measured,
-        };
-      }
-    }
-    if (bestScale.coverage > best.coverage + 1e-6 ||
-        (Math.abs(bestScale.coverage - best.coverage) <= 1e-6 && bestScale.dice > best.dice + 1e-6)) {
+
+    const localDuration = measureLocalDuration(scaled, bestScale.offset, refMin - 5, refMax + 5);
+    bestScale.localDice = (2 * bestScale.overlap) / Math.max(0.001, referenceDuration + localDuration);
+
+    if (scale === 1) {
+      unitBest = bestScale;
       best = bestScale;
+    } else {
+      // Non-unit frame-rate scaling must clearly beat scale=1 on local F1/Dice
+      // (not just raw coverage, which stretching inflates for free).
+      const clearlyBeatsUnit = bestScale.localDice > unitBest.localDice + 0.03 ||
+        (bestScale.coverage > unitBest.coverage + 0.03 && bestScale.localDice >= unitBest.localDice - 0.01);
+      if (clearlyBeatsUnit && (best.scale === 1 || bestScale.localDice > best.localDice + 1e-6 ||
+          (Math.abs(bestScale.localDice - best.localDice) <= 1e-6 && bestScale.coverage > best.coverage + 1e-6))) {
+        best = bestScale;
+      }
     }
   }
 
   const changed = Math.abs(best.scale - 1) > 0.0005 || Math.abs(best.offset) >= 0.15;
   const improvement = best.coverage - identityScore.coverage;
   best.matched = changed ? countMatches(referenceCues, scaleCues(candidate, best.scale), best.offset) : identity.matched;
-  const confident = changed && best.coverage >= 0.5 && best.matched >= 5 &&
-    best.overlap >= 15 && improvement >= 0.01;
+  const confident = changed && best.coverage >= minCoverage && best.matched >= 5 &&
+    best.overlap >= minOverlap && improvement >= 0.01;
   return confident ? { ...best, confident: true, identityConfirmed: false } : { ...identity, confident: false };
 }
 
