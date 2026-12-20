@@ -11,22 +11,31 @@ const BARE = { movie: '/movie/{tmdb}', tv: '/tv/{tmdb}/{season}/{episode}' };
 const EMBED = { movie: '/embed/movie/{tmdb}', tv: '/embed/tv/{tmdb}/{season}/{episode}' };
 
 export const EMBED_PROVIDERS = [
-  // /movie/{id} and /tv/{id}/{s}/{e}
+  // Highest-uptime 4K / 1080p players first so the initial playback batch carries
+  // the fastest, most reliable hosts before failover pulls in subsequent batches.
   { id: 'vidfast', name: 'VidFast', hosts: ['vidfast.vc', 'vidfast.pro', 'vidfast.xyz', 'vidfast.pm', 'vidfast.net', 'vidfast.me', 'vidfast.io', 'vidfast.in'], ...BARE, verified: true },
+  { id: 'videasy', name: 'Videasy', hosts: ['player.videasy.ws'], ...EMBED, verified: true },
   { id: 'vidlink', name: 'VidLink', hosts: ['vidlink.pro'], ...BARE, verified: true },
-  { id: 'vixsrc', name: 'VixSrc', hosts: ['vixsrc.to'], ...BARE, verified: true },
   { id: 'vidnest', name: 'VidNest', hosts: ['vidnest.fun'], ...BARE, verified: true },
-  { id: 'vidzen', name: 'Vidzen', hosts: ['vidzen.fun'], ...BARE, verified: true },
-  { id: '1embed', name: '1embed', hosts: ['1embed.lol'], ...BARE, verified: true },
-  { id: 'vidly', name: 'Vidly', hosts: ['vidly.pro'], ...BARE, verified: true },
-  { id: 'vidup', name: 'VidUP', hosts: ['vidup.to'], ...BARE, verified: false },
-  { id: 'vidrock', name: 'Vidrock', hosts: ['vidrock.net'], ...BARE, verified: false },
+  { id: 'vidy', name: 'Vidy', hosts: ['www.vidy.st'], ...BARE, verified: true },
+  { id: 'vixsrc', name: 'VixSrc', hosts: ['vixsrc.to'], ...BARE, verified: true },
+  { id: 'vidrock', name: 'Vidrock', hosts: ['vidrock.net'], ...BARE, verified: true },
+  { id: 'vidsrc', name: 'VidSrc', hosts: ['vidsrc.sh'], ...EMBED, verified: true },
 
-  // /embed/movie/{id} and /embed/tv/{id}/{s}/{e}
+  // Additional verified /embed/movie/{id} and /embed/tv/{id}/{s}/{e} players
+  { id: 'atlantic', name: 'Atlantic', hosts: ['embed.atlantic.st'], ...EMBED, verified: true },
+  { id: 'vidcore', name: 'VidCore', hosts: ['vidcore.org', 'vidcore.io'], ...EMBED, verified: true },
   { id: 'vidbolt', name: 'VidBolt', hosts: ['vidbolt.pro', 'vidbolt.xyz'], ...EMBED, verified: true },
-  { id: 'vidcore', name: 'VidCore', hosts: ['vidcore.org'], ...EMBED, verified: true },
-  { id: 'vidgold', name: 'VidGold', hosts: ['vidgold.net'], ...EMBED, verified: true },
+  { id: 'cinesrc', name: 'CineSRC', hosts: ['cinesrc.st'],
+    movie: '/embed/movie/{tmdb}', tv: '/embed/tv/{tmdb}?s={season}&e={episode}', verified: true },
   { id: 'vidzee', name: 'Vidzee', hosts: ['player.vidzee.wtf'], ...EMBED, verified: true },
+  { id: 'vidup', name: 'VidUP', hosts: ['vidup.to'], ...BARE, verified: true },
+  { id: 'primesrc', name: 'PrimeSRC', hosts: ['primesrc.me'],
+    movie: '/embed/movie?tmdb={tmdb}', tv: '/embed/tv?tmdb={tmdb}&season={season}&episode={episode}', verified: true },
+  { id: 'cinelite', name: 'CineLite', hosts: ['embed.cinelite.st', 'embed.cinelite.wtf', 'embed.cinelite.xyz'], ...EMBED, verified: true },
+  { id: '1embed', name: '1embed', hosts: ['1embed.lol'], ...BARE, verified: true },
+  { id: 'vidzen', name: 'Vidzen', hosts: ['vidzen.fun'], ...BARE, verified: true },
+  { id: 'vidgold', name: 'VidGold', hosts: ['vidgold.net'], ...EMBED, verified: true },
   { id: 'nontongo', name: 'NontonGo', hosts: ['nontongo.win'], ...EMBED, verified: true },
   { id: 'zxcstream', name: 'ZXCSTREAM', hosts: ['zxcstream.cc'], ...EMBED, verified: true },
   { id: 'vidstuck', name: 'VidStuck', hosts: ['vidstuck.cc'], ...EMBED, verified: true },
@@ -35,15 +44,9 @@ export const EMBED_PROVIDERS = [
   { id: 'mapple', name: 'Mapple Player', hosts: ['mappletv.uk'], ...EMBED, verified: true },
   { id: 'velarium', name: 'Velarium', hosts: ['velarium.cc'],
     movie: '/en/embed/movie/{tmdb}', tv: '/en/embed/tv/{tmdb}/{season}/{episode}', verified: true },
-
-  // Query-string shapes
-  { id: 'primesrc', name: 'PrimeSRC', hosts: ['primesrc.me'],
-    movie: '/embed/movie?tmdb={tmdb}', tv: '/embed/tv?tmdb={tmdb}&season={season}&episode={episode}', verified: true },
+  { id: 'vidly', name: 'Vidly', hosts: ['vidly.pro'], ...BARE, verified: true },
   { id: '2embed', name: '2embed', hosts: ['www.2embed.cc'],
     movie: '/embed/{tmdb}', tv: '/embedtv/{tmdb}&s={season}&e={episode}', verified: true },
-
-  // The movie path is confirmed but no episode route has been found yet.
-  { id: 'cinesrc', name: 'CineSRC', hosts: ['cinesrc.st'], movie: '/embed/movie/{tmdb}', tv: null, verified: true },
 ];
 
 // Listed on the Sources page but not resolvable through TMDB IDs: they need a
@@ -60,7 +63,6 @@ export const BROWSE_SITES = [
   { name: 'CinemaOS', url: 'https://cinemaos.tech/', tags: ['Movies', 'TV', 'Anime'] },
   { name: 'Cinextream', url: 'https://cinextream.cc/', tags: ['Movies', 'TV'] },
   { name: 'Cinezo', url: 'https://cinezo.live/', tags: ['Movies', 'TV'] },
-  { name: 'Atlantic', url: 'https://embed.atlantic.st/', tags: ['Movies', 'TV'] },
   { name: 'Vumeto', url: 'https://vumeto.xyz/', tags: ['Movies', 'TV'] },
   { name: 'ZoryvaX', url: 'https://zoryva.me/', tags: ['Movies', 'TV'] },
   { name: 'frameXTV', url: 'https://framextv.fun/', tags: ['Movies', 'TV'] },

@@ -26,6 +26,7 @@ test('FMHY preserves categories, wrapped mirrors, exact links and aggregator met
   ]);
   assert.equal(items[0].listing, items[1].listing);
   assert.deepEqual(items[0].references, [{ name: 'Status', url: 'https://status.example/' }]);
+  assert.deepEqual(items[0].tags, []);
   assert.deepEqual(items.slice(2, 4).map(item => [item.url, item.serverCount]), [
     ['https://find.example/?id=1', 21], ['https://find.example/?id=2', 21],
   ]);
@@ -82,6 +83,45 @@ test('v1 remains available offline while the new format is fetched', async t => 
   });
   assert.deepEqual((await cache.sync()).items, items);
   assert.equal((await cache.read()).stale, true);
+});
+
+test('v2 snapshots with old tags remain available offline and re-parse unchanged documents on refresh', async t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  const { createHash } = await import('node:crypto');
+  const digest = createHash('sha256').update(directory).digest('hex');
+  const staleItems = parseDirectory(directory).map((item, idx) =>
+    idx === 0 ? { ...item, tags: ['[Status](https:', 'status.example', ')'] } : item);
+  const now = 2_000_000;
+  catalog.writeCache.run('fmhy-directory-v2', now, JSON.stringify({
+    items: staleItems, checked: now, refreshed: now, digest, etag: '"v2-etag"', lastModified: 'Mon, 01 Jan 2026 00:00:00 GMT',
+  }));
+
+  // Offline: v2 items stay readable and marked stale.
+  const offline = new FmhyDirectory(catalog.readCache, catalog.writeCache, {
+    now: () => now,
+    fetcher: async () => { throw new Error('offline'); },
+  });
+  assert.deepEqual((await offline.read()).items[0].tags, ['[Status](https:', 'status.example', ')']);
+  assert.equal((await offline.sync()).stale, true);
+
+  // Online: does not send stale validators, re-parses the unchanged document digest,
+  // and stores clean tags under v3.
+  const requests = [];
+  const online = new FmhyDirectory(catalog.readCache, catalog.writeCache, {
+    now: () => now + 1000,
+    fetcher: async (_url, options) => {
+      requests.push(options);
+      return new Response(directory, { headers: { etag: '"v2-etag"' } });
+    },
+  });
+  const refreshed = await online.sync();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].headers['If-None-Match'], undefined);
+  assert.equal(requests[0].headers['If-Modified-Since'], undefined);
+  assert.deepEqual(refreshed.items[0].tags, []);
+  assert.equal(refreshed.stale, false);
+  assert.ok(catalog.readCache.get('fmhy-directory-v3'));
 });
 
 test('adapter checks are bounded and deduplicated and playback uses only current directory hosts', () => {

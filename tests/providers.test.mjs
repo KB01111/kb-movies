@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, BROWSER_UA, exactTitleMatch, pickProviderMatch,
+  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, lookupPublic, BROWSER_UA, exactTitleMatch, pickProviderMatch,
 } from '../src/providers/http.mjs';
-import { unsealPlay4u } from '../src/providers/play4u.mjs';
+import { unsealPlay4u, play4uAdapter } from '../src/providers/play4u.mjs';
+import { bikiniflixAdapter } from '../src/providers/bikiniflix.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
 import { cnoAdapter } from '../src/providers/cno.mjs';
 import { flicxAdapter } from '../src/providers/flicx.mjs';
@@ -547,4 +548,178 @@ test('serialized sources keep the fields the renderer ranks and lists subtitles 
     subtitles: source.subtitles,
   });
   assert.equal(serializeSource(null), null);
+});
+
+test('bikiniflixAdapter resolves unencoded 4K HLS with captions and rejects encoded variants', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('media.bikiniflix.xyz/source1/movie/603')) {
+      return Response.json({
+        encoded: 'none',
+        url: '/asset/bikini1/master.m3u8',
+        captions: [
+          { label: 'English', language: 'en', url: '/asset/bikini1/en.vtt' },
+          { label: 'Bad Host', language: 'es', url: 'https://evil.example/es.vtt' },
+        ],
+      });
+    }
+    if (href.includes('media.bikiniflix.xyz/source1/movie/999')) {
+      return Response.json({ encoded: 'png-xor-a5', url: '/asset/bikini4/enc' });
+    }
+    if (href === 'https://media.bikiniflix.xyz/asset/bikini1/master.m3u8') {
+      return new Response(`#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",URI="/asset/bikini1/en.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=29128000,RESOLUTION=3840x2160,FRAME-RATE=23.976,VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L153.B0"
+/asset/bikini1/4k.m3u8`, { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const streams = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0133093', tmdbId: 603, title: 'The Matrix', year: '1999' },
+  });
+  assert.equal(streams.length, 1);
+  assert.equal(streams[0].height, 2160);
+  assert.equal(streams[0].bitrate, 29_128_000);
+  assert.equal(streams[0].videoRange, 'PQ');
+  assert.equal(streams[0].subtitles.length, 1);
+  assert.equal(streams[0].subtitles[0].url, 'https://media.bikiniflix.xyz/asset/bikini1/en.vtt');
+
+  const encoded = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0000999', tmdbId: 999, title: 'Encoded Film', year: '2025' },
+  });
+  assert.deepEqual(encoded, []);
+});
+
+test('bikiniflixAdapter blocks cross-origin redirects and enforces public DNS at connect time', async t => {
+  // Real connection-time transport (globalThis.fetch unmocked) rejects private DNS before connecting.
+  const connBlocked = await fetchSafeBytes('https://rebind.example.org/source1/movie/603', {
+    checkDns: true,
+    allowedOrigins: ['https://rebind.example.org'],
+    lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+  assert.equal(connBlocked.ok, false);
+  assert.equal(connBlocked.blocked, 'ssrf');
+
+  const contacted = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    contacted.push(href);
+    if (href.includes('media.bikiniflix.xyz/source1/movie/603')) {
+      return new Response(null, { status: 302, headers: { location: 'https://internal.example.org/secret' } });
+    }
+    if (href.includes('media.bikiniflix.xyz/source1/movie/604')) {
+      return Response.json({ encoded: 'none', url: '/asset/redir/master.m3u8' });
+    }
+    if (href === 'https://media.bikiniflix.xyz/asset/redir/master.m3u8') {
+      return new Response(null, { status: 302, headers: { location: 'https://internal.example.org/private.m3u8' } });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const apiRedir = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0133093', tmdbId: 603, title: 'The Matrix', year: '1999' },
+  });
+  assert.deepEqual(apiRedir, []);
+  const probeRedir = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0133094', tmdbId: 604, title: 'Redirect Probe', year: '1999' },
+  });
+  assert.deepEqual(probeRedir, []);
+  assert.equal(contacted.some(u => u.includes('internal.example.org')), false, 'must never follow cross-origin redirect');
+
+  // Connection-time DNS lookup rejects private/empty records with ESSRF and passes public records.
+  const privateErr = await new Promise(resolve => {
+    void lookupPublic('rebind.example.org', { family: 0 }, err => resolve(err), async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '127.0.0.1', family: 4 },
+    ]);
+  });
+  assert.equal(privateErr?.code, 'ESSRF');
+
+  const publicRes = await new Promise((resolve, reject) => {
+    void lookupPublic('public.example.org', { family: 0 }, (err, addr, family) => {
+      if (err) reject(err);
+      else resolve({ addr, family });
+    }, async () => [{ address: '93.184.216.34', family: 4 }]);
+  });
+  assert.deepEqual(publicRes, { addr: '93.184.216.34', family: 4 });
+});
+
+test('cnoAdapter resolves movie and episode sources from current detail endpoints', async t => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    seen.push(href);
+    if (href === 'https://cno.to/api/movie/603') {
+      return Response.json({
+        id: 603,
+        sources: [
+          { kind: 'hls', label: 'Server 21', url: '/api/s/21/movie/603' },
+          { kind: 'embed', label: 'Player 1', url: 'https://cinesrc.st/embed/movie/603' },
+        ],
+      });
+    }
+    if (href === 'https://cno.to/api/s/21/movie/603') {
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080\n/1080.m3u8', { status: 200 });
+    }
+    if (href === 'https://cno.to/api/tv/1396/episode/1/1') {
+      return Response.json({
+        sources: [{ kind: 'embed', label: 'Player 1', url: 'https://cinesrc.st/embed/tv/1396?s=1&e=1' }],
+      });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const movieStreams = await cnoAdapter.resolve({ title: { tmdbId: 603, title: 'The Matrix' } });
+  assert.equal(movieStreams.length, 2);
+  assert.equal(movieStreams[0].type, 'hls');
+  assert.equal(movieStreams[0].height, 1080);
+  assert.equal(movieStreams[1].type, 'embed');
+
+  const tvStreams = await cnoAdapter.resolve({
+    title: { tmdbId: 1396, title: 'Breaking Bad' },
+    episode: { season: 1, episode: 1 },
+  });
+  assert.equal(tvStreams.length, 1);
+  assert.equal(tvStreams[0].url, 'https://cinesrc.st/embed/tv/1396?s=1&e=1');
+  assert.ok(seen.includes('https://cno.to/api/movie/603'));
+  assert.ok(seen.includes('https://cno.to/api/tv/1396/episode/1/1'));
+});
+
+test('bingebangAdapter.search uses JSON search API and play4uAdapter.details reads object-keyed seasons', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('bingebang.sx/api/search/movie')) {
+      return Response.json({
+        results: [{
+          id: 1, media_type: 'movie', title: 'The Matrix', year: 1999,
+          poster_path: '/p.jpg', backdrop_path: '/b.jpg', overview: 'Neo',
+          vote_average: 8.3, url: '/movie/watch/the-matrix-1999-yqf335',
+        }],
+        total_pages: 2,
+      });
+    }
+    if (href.includes('play4u.org/series/tt15358446')) {
+      return new Response(`<script>window.__PA_SERIES__ = ${JSON.stringify({
+        imdb_id: 'tt15358446', title: 'Dead Boy Detectives',
+        seasons: {
+          '1': { number: 1, episodes: [{ episode_number: 1, title: 'Pilot', air_date: '2024-04-25' }] },
+        },
+      })};</script>`, { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const bb = await bingebangAdapter.search({ query: 'The Matrix', type: 'movie', page: 1 });
+  assert.equal(bb.items.length, 1);
+  assert.equal(bb.items[0].externalId, 'the-matrix-1999-yqf335');
+  assert.equal(bb.items[0].poster, 'https://image.tmdb.org/t/p/w500/p.jpg');
+  assert.equal(bb.hasMore, true);
+  assert.equal(bb.nextPage, 2);
+
+  const p4 = await play4uAdapter.details({ externalId: 'tt15358446', type: 'series' });
+  assert.equal(p4?.episodes?.length, 1);
+  assert.deepEqual(p4.episodes[0], {
+    season: 1, episode: 1, title: 'Pilot', overview: '', thumbnail: '', released: '2024-04-25',
+  });
 });

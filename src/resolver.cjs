@@ -194,8 +194,8 @@ async function createResolver({ blocked = () => false } = {}) {
             episodes: (episodes || []).map(({ season, episode, title }) => ({ season, episode, title })),
           }),
         }, {
-          deadlineMs: 18_000,
-          sourceConcurrency: 6,
+          deadlineMs: 12_000,
+          sourceConcurrency: 8,
           ...(signal ? { signal } : {}),
         });
         if (signal?.aborted) return [];
@@ -267,6 +267,7 @@ async function createResolver({ blocked = () => false } = {}) {
       // "checking sources" screen for the engine's full 18s deadline. Late
       // arrivals still append (and auto-upgrade in the player) when they land.
       const hasPlayable = customMapped.some(isPlayableSource);
+      const hasMeasuredDirect = customMapped.some(item => (item.type === 'hls' || item.type === 'file') && (Number(item.height) || 0) > 0);
       if (hasPlayable && typeof onMore === 'function') {
         let settled = false;
         let settledResults = [];
@@ -275,12 +276,13 @@ async function createResolver({ blocked = () => false } = {}) {
           settledResults = extra;
           return extra;
         });
+        const graceMs = hasMeasuredDirect ? 1500 : 2500;
         let graceTimer;
         await Promise.race([
           tracked,
           new Promise(resolve => {
             if (signal?.aborted) return resolve();
-            graceTimer = setTimeout(resolve, 2500);
+            graceTimer = setTimeout(resolve, graceMs);
             graceTimer.unref?.();
             signal?.addEventListener('abort', () => {
               clearTimeout(graceTimer);

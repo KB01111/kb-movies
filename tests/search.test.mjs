@@ -295,6 +295,7 @@ test('browsing fans out to every adapter with catalog capability', async t => {
   t.after(() => catalog.db.close());
 
   await catalog.browseCatalog({ section: 'popular', type: 'movie', fanoutDeadlineMs: 2_000 });
+  assert.ok(seen.some(url => url.startsWith('https://bikiniflix.xyz/')), 'bikiniflix browse was not requested');
   assert.ok(seen.some(url => url.startsWith('https://cno.to/')), 'cno browse was not requested');
   assert.ok(seen.some(url => url.startsWith('https://play4u.org/')), 'play4u browse was not requested');
   assert.ok(seen.some(url => url.startsWith('https://bingebang.sx/')), 'bingebang browse was not requested');

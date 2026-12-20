@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 
 export const FMHY_PAGE = 'https://fmhy.net/video#streaming-sites';
 const DOCUMENT = 'https://raw.githubusercontent.com/fmhy/edit/main/docs/video.md';
-const KEY = 'fmhy-directory-v2';
+const KEY = 'fmhy-directory-v3';
 const REFRESH_MS = 6 * 60 * 60_000;
 const RETRY_MS = 15 * 60_000;
 const MAX_DOCUMENT_BYTES = 512 * 1024;
@@ -55,8 +55,9 @@ export function parseDirectory(markdown) {
     const superstar = entry.includes('🌟');
     const starred = superstar || entry.includes('⭐');
     const tags = notes
+      .replace(links, '')
       .split(/\s*\/\s*/)
-      .map(part => part.replace(links, '').replace(/[\p{S}\p{M}\p{Cf}*_]/gu, '').trim())
+      .map(part => part.replace(/[\p{S}\p{M}\p{Cf}*_]/gu, '').trim())
       .filter(part => part && part.length <= 36 && !/^\d+\s+Sources?$/i.test(part) && !/^(?:4K|2160p|1080p|720p|480p)$/i.test(part))
       .slice(0, 6);
     destinations.forEach(({ name, url, mirrorReference = false }, index) => {
@@ -128,10 +129,26 @@ export class FmhyDirectory {
     this.now = now;
     this.save = snapshot => writeCache.run(KEY, snapshot.checked, JSON.stringify(snapshot));
     const stored = readCache.get(KEY);
-    const previous = stored ? null : readCache.get('fmhy-directory-v1');
-    this.snapshot = stored ? JSON.parse(stored.data) : previous ? {
-      items: JSON.parse(previous.data), checked: 0, refreshed: previous.refreshed,
-    } : null;
+    const previousV2 = stored ? null : readCache.get('fmhy-directory-v2');
+    const previousV1 = stored || previousV2 ? null : readCache.get('fmhy-directory-v1');
+    if (stored) {
+      this.snapshot = JSON.parse(stored.data);
+    } else if (previousV2) {
+      const parsed = JSON.parse(previousV2.data);
+      // Retain v2 items for offline use, but drop checked/etag/lastModified/digest
+      // so the next refresh re-fetches and re-parses with the updated tag parser.
+      this.snapshot = {
+        items: Array.isArray(parsed?.items) ? parsed.items : [],
+        checked: 0,
+        refreshed: Number(parsed?.refreshed) || previousV2.refreshed || 0,
+      };
+    } else if (previousV1) {
+      this.snapshot = {
+        items: JSON.parse(previousV1.data), checked: 0, refreshed: previousV1.refreshed,
+      };
+    } else {
+      this.snapshot = null;
+    }
     this.retryAt = 0;
     this.pending = null;
   }
@@ -172,7 +189,7 @@ export class FmhyDirectory {
       });
       const now = this.now();
       let next;
-      if (response.status === 304 && this.snapshot) {
+      if (response.status === 304 && this.snapshot?.digest) {
         next = { ...this.snapshot, checked: now };
       } else {
         if (!response.ok) throw new Error(`FMHY returned ${response.status}`);
