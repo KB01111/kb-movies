@@ -67,6 +67,7 @@ let audioSyncTimer;
 let audioSyncTask;
 let subtitleAudioPersistent;
 let refreshingSubtitleDisplay = false;
+let subtitleMenuTracks = [];
 const audioSyncState = new WeakMap();
 let qualityPinned = false;
 let blockedSourceDomains = loadBlockedSourceDomains();
@@ -1180,8 +1181,11 @@ function applyCueDelay(cue, timing) {
   }
   const start = timing.delay ? Math.max(0, original.start + timing.delay) : original.start;
   const end = timing.delay ? Math.max(start, original.end + timing.delay) : original.end;
-  if (cue.startTime !== start) cue.startTime = start;
-  if (cue.endTime !== end) cue.endTime = end;
+  const startChanged = cue.startTime !== start;
+  const endChanged = cue.endTime !== end;
+  if (startChanged) cue.startTime = start;
+  if (endChanged) cue.endTime = end;
+  return startChanged || endChanged;
 }
 
 function audioSyncStateFor(track) {
@@ -1196,9 +1200,12 @@ function audioSyncStateFor(track) {
 function applySubtitleDelay(track) {
   const timing = subtitleTiming.get(track);
   if (!timing || !track.cues) return;
-  for (const cue of Array.from(track.cues)) applyCueDelay(cue, timing);
+  let changed = false;
+  for (const cue of Array.from(track.cues)) {
+    if (applyCueDelay(cue, timing)) changed = true;
+  }
   // Force Chromium to re-evaluate activeCues immediately (including while paused).
-  if (track.mode === 'showing' && !refreshingSubtitleDisplay) {
+  if (changed && track.mode === 'showing' && !refreshingSubtitleDisplay) {
     refreshingSubtitleDisplay = true;
     try {
       track.mode = 'hidden';
@@ -1279,8 +1286,8 @@ function applySubtitleSelection(index) {
   syncSubtitleTiming();
 }
 
-function syncSubtitleOptions() {
-  const tracks = [...video.textTracks];
+function syncSubtitleOptions(tracks = [...video.textTracks]) {
+  subtitleMenuTracks = tracks.map(track => ({ track, mode: track.mode }));
   const showing = tracks.find(track => isSubtitleTrack(track) && track.mode === 'showing');
   subtitleLabel.hidden = !tracks.some(isSubtitleTrack);
   subtitleSizeLabel.hidden = subtitleLabel.hidden;
@@ -1666,7 +1673,8 @@ async function runAudioSubtitleSync({ manual = false } = {}) {
     while (!task.cancelled && (video.paused || video.readyState < 2) && performance.now() < readyDeadline) {
       await waitMs(100);
     }
-    if (task.cancelled || video.paused || video.readyState < 2) {
+    if (task.cancelled) return;
+    if (video.paused || video.readyState < 2) {
       if (manual) announceSubtitleSync('Start playback to sync', { manual });
       return;
     }
@@ -2731,8 +2739,13 @@ video.addEventListener('loadedmetadata', () => {
 });
 for (const event of ['addtrack', 'removetrack', 'change']) {
   video.textTracks.addEventListener(event, () => {
-    if (refreshingSubtitleDisplay) return;
-    if (playback && !playback.exhausted && !video.hidden) syncSubtitleOptions();
+    if (refreshingSubtitleDisplay || !playback || playback.exhausted || video.hidden) return;
+    const tracks = [...video.textTracks];
+    // Mode changes from a display refresh are queued, but leave the menu state intact.
+    if (event === 'change' && tracks.length === subtitleMenuTracks.length &&
+        tracks.every((track, index) => track === subtitleMenuTracks[index].track &&
+          track.mode === subtitleMenuTracks[index].mode)) return;
+    syncSubtitleOptions(tracks);
   });
 }
 

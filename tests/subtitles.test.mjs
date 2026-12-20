@@ -101,6 +101,23 @@ test('automatic sync finds a constant offset against an existing subtitle', () =
   assert.ok(Math.abs(estimate.scale - 1) < 0.001);
 });
 
+test('automatic sync keeps a valid offset when frame-rate scaling matches too few cues', () => {
+  const long = [100, 330, 630, 940].map(start => ({ start, end: start + 10 }));
+  const short = [210, 500, 810].map(start => ({ start, end: start + 2 }));
+  const reference = [...long, ...short].sort((a, b) => a.start - b.start);
+  // Scaling matches four long lines. The offset matches five lines, including
+  // the shorter cues, and is the only correction with enough matches.
+  const candidate = [
+    ...long.map(({ start, end }) => ({ start: start * 23.976 / 25 + 3, end: end * 23.976 / 25 + 3 })),
+    ...[...long.slice(0, 2), ...short].map(({ start, end }) => ({ start: start + 30, end: end + 30 })),
+  ].sort((a, b) => a.start - b.start);
+
+  const estimate = estimateSync(candidate, reference);
+  assert.equal(estimate.confident, true);
+  assert.equal(estimate.scale, 1);
+  assert.equal(estimate.offset, -30);
+});
+
 test('automatic sync corrects 25fps and 23.976fps subtitle drift', () => {
   const reference = dialogue();
   const candidate = dialogue({ scale: 23.976 / 25, offset: 3 });

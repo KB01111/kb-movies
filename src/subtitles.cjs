@@ -543,7 +543,7 @@ function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 
     offset: 0,
     localDice: (2 * identityOverlap) / Math.max(0.001, referenceDuration + measureLocalDuration(candidate, 0, refMin - 5, refMax + 5)),
   };
-  let best = unitBest;
+  let best = null;
 
   for (const scale of uniqueScales) {
     const scaled = scaleCues(candidate, scale);
@@ -614,27 +614,31 @@ function estimateSync(candidateCues, referenceCues, { fps = 0, candidateFps = 0 
     const localDuration = measureLocalDuration(scaled, bestScale.offset, refMin - 5, refMax + 5);
     bestScale.localDice = (2 * bestScale.overlap) / Math.max(0.001, referenceDuration + localDuration);
 
+    if (scale === 1) unitBest = bestScale;
+
+    // Rank only alignments that pass the confidence gates. Keep the unit
+    // result as the frame-rate comparison baseline even if it cannot be used.
+    const changed = Math.abs(scale - 1) > 0.0005 || Math.abs(bestScale.offset) >= 0.15;
+    if (!changed || bestScale.coverage < minCoverage || bestScale.overlap < minOverlap ||
+        bestScale.coverage - identity.coverage < 0.01) continue;
+    bestScale.matched = countMatches(referenceCues, scaled, bestScale.offset);
+    if (bestScale.matched < 5) continue;
+
     if (scale === 1) {
-      unitBest = bestScale;
       best = bestScale;
     } else {
       // Non-unit frame-rate scaling must clearly beat scale=1 on local F1/Dice
       // (not just raw coverage, which stretching inflates for free).
       const clearlyBeatsUnit = bestScale.localDice > unitBest.localDice + 0.03 ||
         (bestScale.coverage > unitBest.coverage + 0.03 && bestScale.localDice >= unitBest.localDice - 0.01);
-      if (clearlyBeatsUnit && (best.scale === 1 || bestScale.localDice > best.localDice + 1e-6 ||
+      if (clearlyBeatsUnit && (!best || best.scale === 1 || bestScale.localDice > best.localDice + 1e-6 ||
           (Math.abs(bestScale.localDice - best.localDice) <= 1e-6 && bestScale.coverage > best.coverage + 1e-6))) {
         best = bestScale;
       }
     }
   }
 
-  const changed = Math.abs(best.scale - 1) > 0.0005 || Math.abs(best.offset) >= 0.15;
-  const improvement = best.coverage - identityScore.coverage;
-  best.matched = changed ? countMatches(referenceCues, scaleCues(candidate, best.scale), best.offset) : identity.matched;
-  const confident = changed && best.coverage >= minCoverage && best.matched >= 5 &&
-    best.overlap >= minOverlap && improvement >= 0.01;
-  return confident ? { ...best, confident: true, identityConfirmed: false } : { ...identity, confident: false };
+  return best ? { ...best, confident: true, identityConfirmed: false } : identity;
 }
 
 function autoScaleForFps(candidateFps, videoFps) {
