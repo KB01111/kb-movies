@@ -3,6 +3,13 @@ import { decodeHtmlEntities, fetchText, publicHttpsUrl, sanitizeExternalId } fro
 const ORIGIN = 'https://fli.cx';
 const HEADERS = { Referer: `${ORIGIN}/` };
 
+function posterUrl(raw) {
+  const value = String(raw || '');
+  if (value.startsWith('//')) return publicHttpsUrl(`https:${value}`);
+  if (value.startsWith('/')) return publicHttpsUrl(`${ORIGIN}${value}`);
+  return publicHttpsUrl(value);
+}
+
 function parseCards(html, type = 'movie') {
   const pathKind = type === 'series' ? 'tv' : 'movie';
   const seen = new Set();
@@ -24,11 +31,11 @@ function parseCards(html, type = 'movie') {
     let poster = '';
     const nextImg = /\/_next\/image\?url=([^&"'\s]+)/i.exec(inner);
     if (nextImg) {
-      try { poster = publicHttpsUrl(decodeURIComponent(nextImg[1])); } catch { poster = ''; }
+      try { poster = posterUrl(decodeURIComponent(nextImg[1])); } catch { poster = ''; }
     }
     if (!poster) {
       const imgSrc = /<img[^>]+src=["']([^"']+)["']/i.exec(inner)?.[1] || '';
-      poster = imgSrc.startsWith('https://') ? publicHttpsUrl(imgSrc) : '';
+      poster = posterUrl(imgSrc);
     }
     seen.add(externalId);
     items.push({
@@ -86,6 +93,12 @@ export const flicxAdapter = {
       if (alt.blocked) return { items: [], hasMore: false, nextPage: null, blocked: alt.blocked };
       if (alt.ok) items = parseCards(alt.text, type);
     }
+    const needle = q.toLowerCase();
+    const tokens = needle.split(/\s+/).filter(Boolean);
+    items = items.filter(item => {
+      const title = item.title.toLowerCase();
+      return title.includes(needle) || tokens.every(token => title.includes(token));
+    });
     return { items, hasMore: false, nextPage: null };
   },
 

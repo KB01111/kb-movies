@@ -94,6 +94,26 @@ export function embedSources(directory, tmdbId, episode, extraEmbeds = [], healt
   return candidates;
 }
 
+// The renderer only needs a stable, URL-free description of each candidate;
+// keeping type, tier and subtitle tracks lets it rank late arrivals and expose
+// every source's subtitles without a second IPC round-trip.
+export function serializeSource(source) {
+  if (!source || typeof source !== 'object') return null;
+  const { source: name, domain, providerId, type, tier, height, bitrate, qualityLabel, subtitles } = source;
+  const result = {
+    source: name,
+    domain,
+    providerId,
+    type,
+    tier,
+    height: Number(height) || 0,
+    bitrate: Number(bitrate) || 0,
+    qualityLabel,
+  };
+  if (Array.isArray(subtitles)) result.subtitles = subtitles;
+  return result;
+}
+
 const TIER_RANK = { 'custom-4k': 0, 'custom-dedicated': 1, custom: 2 };
 
 export function rankSources(streams) {
@@ -101,8 +121,12 @@ export function rankSources(streams) {
   return unique.sort((a, b) => {
     const kindRank = item => item.type === 'site' ? 2 : item.type === 'embed' ? 1 : 0;
     const tierRank = item => TIER_RANK[item.tier] ?? 3;
+    // Measured height first, then measured bitrate: two 1080p streams are not
+    // equal when one carries twelve times the data. Unknown heights (0) stay
+    // behind measured ones instead of borrowing a default resolution.
     return kindRank(a) - kindRank(b)
-      || (b.height || 0) - (a.height || 0)
+      || (Number(b.height) || 0) - (Number(a.height) || 0)
+      || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0)
       || tierRank(a) - tierRank(b);
   });
 }

@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('movies', {
   sourceDirectory: () => ipcRenderer.invoke('sources:website'),
   openSource: url => ipcRenderer.invoke('sources:open', url),
   find: id => ipcRenderer.invoke('play:find', id),
+  moreSources: id => ipcRenderer.invoke('play:more', id),
   select: (id, index) => ipcRenderer.invoke('play:select', id, index),
   subtitles: (id, options) => ipcRenderer.invoke('subtitles:search', id, options),
   setFullscreen: enabled => ipcRenderer.invoke('play:fullscreen', enabled),

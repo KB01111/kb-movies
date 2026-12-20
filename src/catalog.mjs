@@ -9,7 +9,7 @@ const CINEMETA = 'https://v3-cinemeta.strem.io';
 const QUALITY_RANK = { '4K': 4, '2160p': 4, '1440p': 3, '1080p': 2, '720p': 1 };
 // Bumped whenever the derived index below is rebuilt, so a stored library is
 // reindexed once after an upgrade instead of on every launch.
-const INDEX_VERSION = '1';
+const INDEX_VERSION = '2';
 const LIBRARY_PAGE = 60;
 // A slow or dead adapter must not hold up a page. Provider rows that miss this
 // window are reported as pending, and the request they belong to keeps running
@@ -17,6 +17,7 @@ const LIBRARY_PAGE = 60;
 const FANOUT_DEADLINE_MS = 3000;
 const FANOUT_PENDING = Symbol('fanout-pending');
 const EMPTY_FANOUT = { items: [], hasMore: false, stale: false, offsetDelta: 0 };
+const MOVIE_META_RETRY_MS = 60_000;
 
 // Resolves every task, substituting FANOUT_PENDING for one that has not
 // settled after `ms`. The task itself is not cancelled.
@@ -41,7 +42,8 @@ function httpsUrl(value) {
 }
 
 function normTitle(value) {
-  return String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return String(value ?? '').toLowerCase().replace(/&/g, ' and ').normalize('NFC')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function escapeLike(value) {
@@ -175,7 +177,9 @@ export class Catalog {
       CREATE INDEX IF NOT EXISTS movie_genre_genre ON movie_genre (genre, id);
     `);
     this.pending = new Map();
+    this.movieMetaMisses = new Map();
     this.seriesRetryAt = new Map();
+    this.seriesEnriched = new Set();
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
     this.writeCache = this.db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)');
     this.sources = new FmhyDirectory(this.readCache, this.writeCache);
@@ -598,7 +602,7 @@ export class Catalog {
       return {
         // Filtering by category happens here, so hasMore and nextOffset keep using the
         // upstream page size rather than the number of matches left after filtering.
-        items: this.supplementLibrary(cinemaCategory(res.items), { query: trimmed, genre: category, type, offset: safeOffset }),
+        items: cinemaCategory(res.items),
         stale: Boolean(res.stale),
         hasMore: !res.stale && res.items.length >= 20,
         nextPage: safePage + 1,
@@ -631,12 +635,14 @@ export class Catalog {
         });
         const payload = cachedRes.items;
         return {
-          items: this.supplementLibrary(payload.items || [], { query: trimmed, genre: category, type, offset: safeOffset }),
+          items: payload.items || [],
           stale: Boolean(cachedRes.stale),
           hasMore: Boolean(payload.hasMore),
           nextPage: payload.nextPage ?? null,
           nextOffset: safeOffset + (payload.items?.length || 0),
-          providerStatus: { [source]: payload.items?.length ? (cachedRes.stale ? 'cached' : 'ok') : 'empty' },
+          providerStatus: {
+            [source]: cachedRes.stale ? 'cached' : (payload.items?.length ? 'ok' : 'empty'),
+          },
         };
       } catch {
         return {
@@ -665,7 +671,11 @@ export class Catalog {
       return { items: [], hasMore: false, stale: false, offsetDelta: 0 };
     });
 
-    const fanoutProviders = trimmed ? ['cno', 'play4u', 'bingebang', 'flicx'] : ['cno', 'play4u'];
+    // Both fan-outs follow the adapters' declared capabilities, so a connector
+    // added to the registry is searched and browsed without a second list here.
+    const fanoutProviders = getProviders()
+      .filter(provider => trimmed ? provider.capabilities.search : provider.capabilities.catalog)
+      .map(provider => provider.id);
     const providerTasks = [];
     for (const pid of fanoutProviders) {
       const pKey = `prov:${pid}:${type}:${category}:${section}:${trimmed || '_'}:p${safePage}`;
@@ -674,7 +684,10 @@ export class Catalog {
           const res = trimmed
             ? await searchProviders(trimmed, { type, source: pid, page: safePage, signal: AbortSignal.timeout(6000) })
             : await browseProvider(pid, { type, section, page: safePage, signal: AbortSignal.timeout(6000) });
-          if (res.blocked) throw new Error(`Provider blocked: ${res.blocked}`);
+          if (res.blocked) {
+            providerStatus[pid] = res.blocked;
+            throw new Error(`Provider blocked: ${res.blocked}`);
+          }
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
           return {
@@ -686,7 +699,7 @@ export class Catalog {
           providerStatus[pid] = p.items?.length ? (r.stale ? 'cached' : 'ok') : 'empty';
           return { items: p.items || [], hasMore: Boolean(p.hasMore), stale: Boolean(r.stale), offsetDelta: 0 };
         }).catch(() => {
-          providerStatus[pid] = 'error';
+          if (!providerStatus[pid]) providerStatus[pid] = 'error';
           return { items: [], hasMore: false, stale: false, offsetDelta: 0 };
         })
       );
@@ -763,6 +776,27 @@ export class Catalog {
     };
   }
 
+  movieEnrichment(id) {
+    const now = Date.now();
+    const miss = this.movieMetaMisses.get(id);
+    if (miss?.retryAt > now) return Promise.resolve(miss.meta);
+    const key = `movie-enrichment:${id}`;
+    if (this.pending.has(key)) return this.pending.get(key);
+    const task = fetchResource(`${CINEMETA}/meta/movie/${id}.json`)
+      .then(result => toTitle(result.meta, 'movie')).catch(() => null)
+      .then(meta => {
+        const refreshed = Date.now();
+        for (const [imdb, entry] of this.movieMetaMisses) {
+          if (entry.retryAt <= refreshed) this.movieMetaMisses.delete(imdb);
+        }
+        // A response without TMDB can still supply useful display metadata.
+        if (!meta?.tmdbId) this.movieMetaMisses.set(id, { meta, retryAt: refreshed + MOVIE_META_RETRY_MS });
+        return meta;
+      }).finally(() => this.pending.delete(key));
+    this.pending.set(key, task);
+    return task;
+  }
+
   async movie(id) {
     const existing = this.readMovie.get(id);
     const stored = existing && JSON.parse(existing.data);
@@ -776,21 +810,28 @@ export class Catalog {
         externalId: providerKey.externalId, type: 'movie', pageUrl: ref?.pageUrl,
       }).catch(() => null);
       if (detail) {
+        // HTML adapter details often carry an IMDb id but no TMDB id. Without
+        // one, every TMDB-keyed source (embed registry, FMHY engine, Rive)
+        // stays locked out, so borrow the TMDB id from Cinemeta when known.
+        const metaImdb = imdbId(detail.imdbId) ? detail.imdbId : imdbId(stored?.imdbId) ? stored.imdbId : null;
+        const meta = !detail.tmdbId && metaImdb
+          ? await this.movieEnrichment(metaImdb)
+          : null;
         return this.store({
           ...(stored || {}),
           id,
           type: 'movie',
           title: detail.title || stored?.title || providerKey.externalId,
-          year: detail.year || stored?.year || '',
+          year: detail.year || meta?.year || stored?.year || '',
           imdbId: imdbId(detail.imdbId) ? detail.imdbId : (stored?.imdbId || null),
-          tmdbId: detail.tmdbId || stored?.tmdbId || null,
-          poster: httpsUrl(detail.poster) || stored?.poster || '',
-          backdrop: httpsUrl(detail.backdrop) || stored?.backdrop || '',
-          logo: httpsUrl(detail.logo) || stored?.logo || '',
-          description: detail.overview || stored?.description || '',
-          runtime: detail.runtime || stored?.runtime || '',
-          genres: detail.genres?.length ? detail.genres : (stored?.genres || []),
-          rating: detail.rating || stored?.rating || null,
+          tmdbId: detail.tmdbId || meta?.tmdbId || stored?.tmdbId || null,
+          poster: httpsUrl(detail.poster) || meta?.poster || stored?.poster || '',
+          backdrop: httpsUrl(detail.backdrop) || meta?.backdrop || stored?.backdrop || '',
+          logo: httpsUrl(detail.logo) || meta?.logo || stored?.logo || '',
+          description: detail.overview || meta?.description || stored?.description || '',
+          runtime: detail.runtime || meta?.runtime || stored?.runtime || '',
+          genres: detail.genres?.length ? detail.genres : (meta?.genres?.length ? meta.genres : (stored?.genres || [])),
+          rating: detail.rating || meta?.rating || stored?.rating || null,
           providers: mergeProviders(stored?.providers, [{
             id: providerKey.provider,
             name: getProvider(providerKey.provider)?.name || providerKey.provider,
@@ -802,7 +843,22 @@ export class Catalog {
           maxQuality: pickHigherQuality(stored?.maxQuality, detail.maxQuality),
         });
       }
-      if (stored) return stored;
+      if (stored) {
+        // Provider page unreachable: still unlock TMDB-keyed sources from a
+        // known IMDb id rather than returning a permanently unplayable record.
+        if (!stored.tmdbId && imdbId(stored.imdbId)) {
+          const meta = await this.movieEnrichment(stored.imdbId);
+          if (meta?.tmdbId) {
+            return this.store({
+              ...stored,
+              tmdbId: meta.tmdbId,
+              description: stored.description || meta.description || '',
+              poster: stored.poster || meta.poster || '',
+            });
+          }
+        }
+        return stored;
+      }
       throw new Error('Movie metadata unavailable.');
     }
 
@@ -836,12 +892,18 @@ export class Catalog {
     });
     if (!detail) throw new Error('Series metadata unavailable.');
     // If provider resolved an IMDb ID and has no episodes yet, we can enrich from Cinemeta too.
+    // The same lookup also supplies the TMDB id when episodes exist but the
+    // provider page never exposed one; without it TMDB-keyed sources and the
+    // FMHY engine cannot resolve any episode of this series.
     let videos = detail.episodes || [];
-    if (!videos.length && imdbId(detail.imdbId)) {
-      const cm = await fetchResource(`${CINEMETA}/meta/series/${detail.imdbId}.json`).catch(() => null);
-      if (Array.isArray(cm?.meta?.videos)) {
+    let metaTitle = null;
+    const metaImdb = imdbId(detail.imdbId) ? detail.imdbId : imdbId(stored?.imdbId) ? stored.imdbId : null;
+    if (metaImdb && (!videos.length || !detail.tmdbId)) {
+      const cm = await fetchResource(`${CINEMETA}/meta/series/${metaImdb}.json`).catch(() => null);
+      metaTitle = cm?.meta ? toTitle(cm.meta, 'series') : null;
+      if (!videos.length && Array.isArray(cm?.meta?.videos)) {
         videos = cm.meta.videos
-          .filter(v => !v?.id || String(v.id).startsWith(`${detail.imdbId}:`))
+          .filter(v => !v?.id || String(v.id).startsWith(`${metaImdb}:`))
           .map(({ id: _cmId, ...rest }) => rest);
       }
     }
@@ -850,16 +912,16 @@ export class Catalog {
       id,
       type: 'series',
       title: detail.title || stored?.title || providerKey.externalId,
-      year: detail.year || stored?.year || '',
+      year: detail.year || metaTitle?.year || stored?.year || '',
       imdbId: imdbId(detail.imdbId) ? detail.imdbId : (stored?.imdbId || null),
-      tmdbId: detail.tmdbId || stored?.tmdbId || null,
-      poster: httpsUrl(detail.poster) || stored?.poster || '',
-      backdrop: httpsUrl(detail.backdrop) || stored?.backdrop || '',
-      logo: httpsUrl(detail.logo) || stored?.logo || '',
-      description: detail.overview || stored?.description || '',
-      runtime: detail.runtime || stored?.runtime || '',
-      genres: detail.genres?.length ? detail.genres : (stored?.genres || []),
-      rating: detail.rating || stored?.rating || null,
+      tmdbId: detail.tmdbId || metaTitle?.tmdbId || stored?.tmdbId || null,
+      poster: httpsUrl(detail.poster) || metaTitle?.poster || stored?.poster || '',
+      backdrop: httpsUrl(detail.backdrop) || metaTitle?.backdrop || stored?.backdrop || '',
+      logo: httpsUrl(detail.logo) || metaTitle?.logo || stored?.logo || '',
+      description: detail.overview || metaTitle?.description || stored?.description || '',
+      runtime: detail.runtime || metaTitle?.runtime || stored?.runtime || '',
+      genres: detail.genres?.length ? detail.genres : (metaTitle?.genres?.length ? metaTitle.genres : (stored?.genres || [])),
+      rating: detail.rating || metaTitle?.rating || stored?.rating || null,
       providers: mergeProviders(stored?.providers, [{
         id: providerKey.provider,
         name: getProvider(providerKey.provider)?.name || providerKey.provider,
@@ -888,15 +950,40 @@ export class Catalog {
       const cached = this.readCache.get(cacheKey);
       if (cached) return { ...JSON.parse(cached.data), stale: true, retryAt };
     }
-    const force = this.seriesRefreshDue(cacheKey, now);
+    const force = this.seriesRefreshDue(cacheKey, now) || this.providerSeriesNeedsEnrichment(cacheKey, id);
     const result = await this.cached(cacheKey, 6 * 3_600_000, () => {
       const providerKey = parseProviderTitleId(id);
       return providerKey ? this.providerSeries(id, providerKey) : this.cinemetaSeries(id);
     }, force);
     const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
-    if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);
-    else this.seriesRetryAt.delete(cacheKey);
+    if (result.stale) {
+      this.seriesRetryAt.set(cacheKey, nextRetryAt);
+      // Let the next retry window try the enrichment again.
+      this.seriesEnriched.delete(id);
+    } else {
+      this.seriesRetryAt.delete(cacheKey);
+    }
     return { ...result.items, stale: result.stale, retryAt: nextRetryAt };
+  }
+
+  // A provider-only series cached before its TMDB id was known would stay
+  // locked out of the embed registry and FMHY engine for the full six-hour
+  // cache. Re-run providerSeries once to enrich it, then write the cache.
+  providerSeriesNeedsEnrichment(cacheKey, id) {
+    if (!parseProviderTitleId(id)) return false;
+    const cached = this.readCache.get(cacheKey);
+    if (!cached) return false;
+    try {
+      if (JSON.parse(cached.data)?.title?.tmdbId) {
+        this.seriesEnriched.delete(id);
+        return false;
+      }
+      if (this.seriesEnriched.has(id)) return false;
+      this.seriesEnriched.add(id);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async seriesDetails(id) {

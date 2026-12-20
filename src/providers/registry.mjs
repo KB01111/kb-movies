@@ -52,7 +52,10 @@ export async function searchProviders(query, { type = 'movie', source = 'all', p
   const items = settled.flatMap(r => r.items || []);
   const hasMore = settled.some(r => r.hasMore);
   const nextPage = hasMore ? (Number(page) || 1) + 1 : null;
-  return { items, hasMore, nextPage, providerStatus };
+  // A single-source search needs the adapter's block reason itself, not only
+  // the per-provider map, so the catalog can surface a verification check.
+  const blocked = settled.find(r => r.blocked)?.blocked;
+  return { items, hasMore, nextPage, providerStatus, ...(blocked ? { blocked } : {}) };
 }
 
 export async function getProviderDetails(providerId, { externalId, type = 'movie', pageUrl, signal } = {}) {
