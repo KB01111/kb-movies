@@ -236,3 +236,119 @@ test('settleWithin substitutes a marker for a task that misses the deadline', as
   assert.deepEqual(first, { items: [{ id: 'a' }] });
   assert.equal(typeof second, 'symbol');
 });
+
+test('non-Latin titles are indexed, searchable and kept distinct by year', async t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store(movie('tt9000101', '千と千尋の神隠し', '2001', ['Animation']));
+  catalog.store(movie('tt9000102', 'もののけ姫', '2001', ['Animation']));
+
+  assert.deepEqual(catalog.searchLocal('神隠し').map(item => item.id), ['tt9000101']);
+  assert.deepEqual(catalog.searchLocal('もののけ').map(item => item.id), ['tt9000102']);
+
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      return Response.json({ results: [{ id: '777', title: 'もののけ姫', year: '2001', type: 'movie' }] });
+    }
+    if (href.includes('v3-cinemeta')) {
+      return Response.json({ metas: [
+        { type: 'movie', id: 'tt9000101', name: '千と千尋の神隠し', year: '2001', country: 'Japan' },
+      ] });
+    }
+    return Response.json({});
+  });
+
+  const result = await catalog.browseCatalog({ section: 'popular', query: '2001', type: 'movie' });
+  assert.equal(new Set(result.items.map(item => item.id)).size, 2);
+  assert.ok(result.items.some(item => item.title === '千と千尋の神隠し'));
+  assert.ok(result.items.some(item => item.title === 'もののけ姫'));
+});
+
+test('index migration rebuilds stored provider_item norm_title keys', t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store(movie('tt0211915', 'Amélie', '2001', ['Comedy']));
+  catalog.upsertProviderItem.run(
+    'cno', 'movie', '194', 'tt0211915', 'Amélie', 'am lie', '2001', '', '{}', Date.now(),
+  );
+  catalog.db.prepare("INSERT OR REPLACE INTO meta VALUES ('index', '1')").run();
+  catalog.migrateIndex();
+
+  const row = catalog.db.prepare(
+    "SELECT norm_title FROM provider_item WHERE provider = 'cno' AND external_id = '194'",
+  ).get();
+  assert.equal(row.norm_title, 'amélie');
+});
+
+test('browsing fans out to every adapter with catalog capability', async t => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    seen.push(href);
+    if (href.includes('cno.to')) return Response.json({ results: [], totalPages: 1 });
+    if (href.includes('play4u.org')) return Response.json({ items: [], pages: 1 });
+    if (href.includes('v3-cinemeta')) return Response.json({ metas: [] });
+    return new Response('<html><body>no cards</body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  await catalog.browseCatalog({ section: 'popular', type: 'movie', fanoutDeadlineMs: 2_000 });
+  assert.ok(seen.some(url => url.startsWith('https://cno.to/')), 'cno browse was not requested');
+  assert.ok(seen.some(url => url.startsWith('https://play4u.org/')), 'play4u browse was not requested');
+  assert.ok(seen.some(url => url.startsWith('https://bingebang.sx/')), 'bingebang browse was not requested');
+  assert.ok(seen.some(url => url.startsWith('https://fli.cx/')), 'flicx browse was not requested');
+});
+
+test('a blocked provider search preserves challenge status across stale cache and concurrent callers', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return new Response('<title>Just a moment...</title>', {
+        status: 403, headers: { 'content-type': 'text/html' },
+      });
+    }
+    return Response.json({ metas: [] });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  // Concurrent all-source and single-source requests share the in-flight cache task.
+  const [allRes, singleRes] = await Promise.all([
+    catalog.browseCatalog({ query: 'the matrix', source: 'all', type: 'movie' }),
+    catalog.browseCatalog({ query: 'the matrix', source: 'cno', type: 'movie' }),
+  ]);
+  assert.equal(allRes.providerStatus.cno, 'challenge');
+  assert.equal(singleRes.providerStatus.cno, 'challenge');
+
+  // Even when an expired cache entry exists (with empty items), challenge is not overwritten.
+  catalog.writeCache.run(
+    'prov:cno:movie::popular:the matrix:p1',
+    0,
+    JSON.stringify({ items: [], hasMore: false, nextPage: null }),
+  );
+  const staleSingle = await catalog.browseCatalog({ query: 'the matrix', source: 'cno', type: 'movie' });
+  assert.equal(staleSingle.stale, true);
+  assert.equal(staleSingle.providerStatus.cno, 'challenge');
+
+  const staleAll = await catalog.browseCatalog({ query: 'the matrix', source: 'all', type: 'movie' });
+  assert.equal(staleAll.providerStatus.cno, 'challenge');
+});
+
+test('an explicit provider page is not supplemented with other sources', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/browse')) {
+      return Response.json({ results: [{ id: '888', title: 'Dune Part Two', year: '2024', type: 'movie' }], totalPages: 1 });
+    }
+    return Response.json({ metas: [] });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store(movie('tt0133093', 'The Matrix', '1999', ['Action']));
+
+  const result = await catalog.browseCatalog({ section: 'popular', source: 'cno', type: 'movie' });
+  assert.deepEqual(result.items.map(item => item.title), ['Dune Part Two']);
+});

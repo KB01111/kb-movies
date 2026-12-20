@@ -1,7 +1,24 @@
-import { decodeHtmlEntities, fetchText, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { decodeHtmlEntities, fetchText, normalizeMatchTitle, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://fli.cx';
 const HEADERS = { Referer: `${ORIGIN}/` };
+
+function posterUrl(raw) {
+  const value = String(raw || '');
+  if (value.startsWith('//')) return publicHttpsUrl(`https:${value}`);
+  if (value.startsWith('/')) return publicHttpsUrl(`${ORIGIN}${value}`);
+  return publicHttpsUrl(value);
+}
+
+function filterSearchItems(items, query) {
+  const needle = normalizeMatchTitle(query);
+  if (!needle) return items;
+  const tokens = needle.split(' ').filter(Boolean);
+  return items.filter(item => {
+    const title = normalizeMatchTitle(item.title);
+    return title.includes(needle) || tokens.every(token => title.includes(token));
+  });
+}
 
 function parseCards(html, type = 'movie') {
   const pathKind = type === 'series' ? 'tv' : 'movie';
@@ -24,11 +41,11 @@ function parseCards(html, type = 'movie') {
     let poster = '';
     const nextImg = /\/_next\/image\?url=([^&"'\s]+)/i.exec(inner);
     if (nextImg) {
-      try { poster = publicHttpsUrl(decodeURIComponent(nextImg[1])); } catch { poster = ''; }
+      try { poster = posterUrl(decodeURIComponent(nextImg[1])); } catch { poster = ''; }
     }
     if (!poster) {
       const imgSrc = /<img[^>]+src=["']([^"']+)["']/i.exec(inner)?.[1] || '';
-      poster = imgSrc.startsWith('https://') ? publicHttpsUrl(imgSrc) : '';
+      poster = posterUrl(imgSrc);
     }
     seen.add(externalId);
     items.push({
@@ -79,12 +96,12 @@ export const flicxAdapter = {
     if (!q) return this.browse({ type, page, signal });
     let res = await fetchText(`${ORIGIN}/search?q=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
-    let items = res.ok ? parseCards(res.text, type) : [];
+    let items = res.ok ? filterSearchItems(parseCards(res.text, type), q) : [];
     if (!items.length) {
       // Older deployments accept the query as `query`; try it before reporting nothing.
       const alt = await fetchText(`${ORIGIN}/search?query=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
       if (alt.blocked) return { items: [], hasMore: false, nextPage: null, blocked: alt.blocked };
-      if (alt.ok) items = parseCards(alt.text, type);
+      if (alt.ok) items = filterSearchItems(parseCards(alt.text, type), q);
     }
     return { items, hasMore: false, nextPage: null };
   },

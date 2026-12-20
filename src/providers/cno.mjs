@@ -78,10 +78,11 @@ export const cnoAdapter = {
     const res = await fetchJson(`${ORIGIN}/api/search?q=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
     if (!res.ok || !Array.isArray(res.data?.results)) return { items: [], hasMore: false, nextPage: null };
+    const rawResults = res.data.results;
     const wantApiType = type === 'series' ? 'tv' : 'movie';
     // Results without a type field are kept: the search endpoint omits it for some
     // rows, and dropping them hid whole titles from search.
-    const items = res.data.results
+    const items = rawResults
       .filter(item => {
         const declared = item?.type || item?.media_type;
         return !declared || declared === wantApiType;
@@ -89,7 +90,7 @@ export const cnoAdapter = {
       .map(item => toCatalogItem(item, type))
       .filter(Boolean);
     const totalPages = Number(res.data.totalPages) || 1;
-    const hasMore = safePage < totalPages;
+    const hasMore = safePage < totalPages && rawResults.length > 0;
     return { items, hasMore, nextPage: hasMore ? safePage + 1 : null };
   },
 

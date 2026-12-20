@@ -59,7 +59,7 @@ async function launch() {
   const { Catalog } = await import('./catalog.mjs');
   const { titleId, playbackKey, watched } = await import('./episodes.mjs');
   const { FMHY_PAGE } = await import('./fmhy-directory.mjs');
-  const { canCheckAdapter, embedSources, rankSources } = await import('./selection.mjs');
+  const { canCheckAdapter, embedSources, rankSources, serializeSource } = await import('./selection.mjs');
   const { findProviderByDomain } = await import('./providers/registry.mjs');
   const { EmbedHealth, EMBED_PROVIDERS, BROWSE_SITES, buildEmbedSources } = await import('./providers/embed-registry.mjs');
   const { fetchSafeBytes, publicHttpsUrl } = await import('./providers/http.mjs');
@@ -593,10 +593,6 @@ async function launch() {
     if (!publicHttps(url)) throw new Error('Invalid external URL.');
     return shell.openExternal(url);
   });
-
-  function serializeSource({ source, domain, providerId, type, tier, height, bitrate, qualityLabel, subtitles }) {
-    return { source, domain, providerId, type, tier, height, bitrate: Number(bitrate) || 0, qualityLabel, subtitles };
-  }
 
   // Rebuild registry candidates after a bench so the next domain for the same
   // provider becomes selectable without starting a new source search.

@@ -5,10 +5,12 @@ import {
 } from '../src/providers/http.mjs';
 import { unsealPlay4u } from '../src/providers/play4u.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
+import { cnoAdapter } from '../src/providers/cno.mjs';
+import { flicxAdapter } from '../src/providers/flicx.mjs';
 import { providerTitleId, titleId, playbackKey, normalizeEpisodes } from '../src/episodes.mjs';
 import { Catalog } from '../src/catalog.mjs';
 import { parseDirectory } from '../src/fmhy-directory.mjs';
-import { rankSources, embedSources, nextAdapterChecks } from '../src/selection.mjs';
+import { rankSources, embedSources, nextAdapterChecks, serializeSource } from '../src/selection.mjs';
 
 test('play4u unseal decodes XOR-obfuscated HTTPS URLs and rejects unsafe targets', () => {
   const seal = (plain, key = 'pa4u-stream-seal-v1') => {
@@ -466,4 +468,83 @@ test('bingebangAdapter.search does not pollute results with unrelated titles', a
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('bingebang card year comes from the slug, not a poster path', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response(
+      '<a href="/movie/watch/dune-part-two-2024-abc123"><img alt="Dune Part Two" src="https://img.example/poster-2019.jpg"></a>',
+      { status: 200, headers: { 'content-type': 'text/html' } },
+    );
+    const res = await bingebangAdapter.browse({ type: 'movie', page: 1 });
+    assert.equal(res.items[0].year, '2024');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('flicx search keeps only matching titles, normalizes punctuation, resolves relative posters, and falls back to ?query=', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async url => {
+      const href = String(url);
+      if (href.includes('?q=Spider-Man')) {
+        return new Response(`<html>
+          <a href="/movie/unrelated-film-2020"><img alt="Unrelated Film" src="https://img.example/unrelated.jpg"></a>
+        </html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (href.includes('?query=Spider-Man')) {
+        return new Response(`<html>
+          <a href="/movie/spider-man-2002"><img src="/images/spider-man.jpg"></a>
+          <a href="/movie/unrelated-film-2020"><img alt="Unrelated Film" src="https://img.example/unrelated.jpg"></a>
+        </html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('', { status: 404 });
+    };
+    const res = await flicxAdapter.search({ query: 'Spider-Man', type: 'movie', page: 1 });
+    assert.deepEqual(res.items.map(item => item.title), ['Spider Man']);
+    assert.equal(res.items[0].poster, 'https://fli.cx/images/spider-man.jpg');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('cno search checks upstream emptiness before applying the local type filter', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async url => {
+      const href = String(url);
+      if (href.includes('page=1')) {
+        return Response.json({ results: [{ id: '55', title: 'Series Only', type: 'tv', year: '2024' }], totalPages: 3 });
+      }
+      return Response.json({ results: [], totalPages: 3 });
+    };
+    const page1 = await cnoAdapter.search({ query: 'test', type: 'movie', page: 1 });
+    assert.deepEqual(page1.items, []);
+    assert.equal(page1.hasMore, true);
+    assert.equal(page1.nextPage, 2);
+
+    const page2 = await cnoAdapter.search({ query: 'test', type: 'movie', page: 2 });
+    assert.deepEqual(page2.items, []);
+    assert.equal(page2.hasMore, false);
+    assert.equal(page2.nextPage, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('serialized sources keep the fields the renderer ranks and lists subtitles by', () => {
+  const source = {
+    url: 'http://127.0.0.1/relay/1.m3u8',
+    source: 'VidFast', domain: 'vidfast.vc', providerId: 'vidfast', type: 'hls', tier: 'custom-4k',
+    height: 1080, bitrate: 8_000_000, qualityLabel: '1080p',
+    subtitles: [{ url: 'http://127.0.0.1/sub-vtt/1/sig.vtt', label: 'English', language: 'en' }],
+  };
+  assert.deepEqual(serializeSource(source), {
+    source: 'VidFast', domain: 'vidfast.vc', providerId: 'vidfast', type: 'hls', tier: 'custom-4k',
+    height: 1080, bitrate: 8_000_000, qualityLabel: '1080p',
+    subtitles: source.subtitles,
+  });
+  assert.equal(serializeSource(null), null);
 });

@@ -94,6 +94,26 @@ export function embedSources(directory, tmdbId, episode, extraEmbeds = [], healt
   return candidates;
 }
 
+// The renderer only needs a stable, URL-free description of each candidate;
+// keeping type, tier and subtitle tracks lets it rank late arrivals and expose
+// every source's subtitles without a second IPC round-trip.
+export function serializeSource(source) {
+  if (!source || typeof source !== 'object') return null;
+  const { source: name, domain, providerId, type, tier, height, bitrate, qualityLabel, subtitles } = source;
+  const result = {
+    source: name,
+    domain,
+    providerId,
+    type,
+    tier,
+    height: Number(height) || 0,
+    bitrate: Number(bitrate) || 0,
+    qualityLabel,
+  };
+  if (Array.isArray(subtitles)) result.subtitles = subtitles;
+  return result;
+}
+
 const TIER_RANK = { 'custom-4k': 0, 'custom-dedicated': 1, custom: 2 };
 
 export function rankSources(streams) {
