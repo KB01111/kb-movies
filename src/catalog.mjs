@@ -9,7 +9,7 @@ const CINEMETA = 'https://v3-cinemeta.strem.io';
 const QUALITY_RANK = { '4K': 4, '2160p': 4, '1440p': 3, '1080p': 2, '720p': 1 };
 // Bumped whenever the derived index below is rebuilt, so a stored library is
 // reindexed once after an upgrade instead of on every launch.
-const INDEX_VERSION = '1';
+const INDEX_VERSION = '2';
 const LIBRARY_PAGE = 60;
 const MOVIE_META_RETRY_MS = 60_000;
 // A slow or dead adapter must not hold up a page. Provider rows that miss this
@@ -42,7 +42,8 @@ function httpsUrl(value) {
 }
 
 function normTitle(value) {
-  return String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return String(value ?? '').toLowerCase().replace(/&/g, ' and ').normalize('NFC')
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function escapeLike(value) {
@@ -273,7 +274,12 @@ export class Catalog {
       return { items, refreshed, stale: false };
     }).catch(error => {
       if (!cached) throw error;
-      return { items: JSON.parse(cached.data), refreshed: cached.refreshed, stale: true };
+      return {
+        items: JSON.parse(cached.data),
+        refreshed: cached.refreshed,
+        stale: true,
+        ...(error?.blocked ? { blocked: error.blocked } : {}),
+      };
     }).finally(() => this.pending.delete(key));
     this.pending.set(key, task);
     return task;
@@ -333,6 +339,12 @@ export class Catalog {
     try {
       this.db.exec('DELETE FROM movie_index; DELETE FROM movie_genre;');
       for (const row of this.db.prepare('SELECT data FROM movie').iterate()) this.indexMovie(JSON.parse(row.data));
+      const updateProviderNorm = this.db.prepare(
+        'UPDATE provider_item SET norm_title = ? WHERE provider = ? AND type = ? AND external_id = ?'
+      );
+      for (const row of this.db.prepare('SELECT provider, type, external_id, title FROM provider_item').iterate()) {
+        updateProviderNorm.run(normTitle(row.title), row.provider, row.type, row.external_id);
+      }
       this.db.prepare('INSERT OR REPLACE INTO meta VALUES (?, ?)').run('index', INDEX_VERSION);
       this.db.exec('COMMIT');
     } catch (error) {
@@ -601,7 +613,7 @@ export class Catalog {
       return {
         // Filtering by category happens here, so hasMore and nextOffset keep using the
         // upstream page size rather than the number of matches left after filtering.
-        items: this.supplementLibrary(cinemaCategory(res.items), { query: trimmed, genre: category, type, offset: safeOffset }),
+        items: cinemaCategory(res.items),
         stale: Boolean(res.stale),
         hasMore: !res.stale && res.items.length >= 20,
         nextPage: safePage + 1,
@@ -614,15 +626,15 @@ export class Catalog {
       const provider = getProvider(source);
       if (!provider) throw new Error('Unknown catalog provider.');
       const cacheKey = `prov:${source}:${type}:${category}:${section}:${trimmed || '_'}:p${safePage}`;
-      let blockedReason = null;
       try {
         const cachedRes = await this.cached(cacheKey, trimmed ? 15 * 60_000 : 2 * 3_600_000, async () => {
           const res = trimmed
             ? await searchProviders(trimmed, { type, source, page: safePage, signal: AbortSignal.timeout(7500) })
             : await browseProvider(source, { type, section, page: safePage, signal: AbortSignal.timeout(7500) });
           if (res.blocked) {
-            blockedReason = res.blocked;
-            throw new Error(`Provider blocked: ${res.blocked}`);
+            const error = new Error(`Provider blocked: ${res.blocked}`);
+            error.blocked = res.blocked;
+            throw error;
           }
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
@@ -634,21 +646,23 @@ export class Catalog {
         });
         const payload = cachedRes.items;
         return {
-          items: this.supplementLibrary(payload.items || [], { query: trimmed, genre: category, type, offset: safeOffset }),
+          items: payload.items || [],
           stale: Boolean(cachedRes.stale),
           hasMore: Boolean(payload.hasMore),
           nextPage: payload.nextPage ?? null,
           nextOffset: safeOffset + (payload.items?.length || 0),
-          providerStatus: { [source]: payload.items?.length ? (cachedRes.stale ? 'cached' : 'ok') : 'empty' },
+          providerStatus: {
+            [source]: cachedRes.blocked || (cachedRes.stale ? 'cached' : (payload.items?.length ? 'ok' : 'empty')),
+          },
         };
-      } catch {
+      } catch (error) {
         return {
           items: [],
           stale: false,
           hasMore: false,
           nextPage: null,
           nextOffset: safeOffset,
-          providerStatus: { [source]: blockedReason || 'error' },
+          providerStatus: { [source]: error?.blocked || 'error' },
         };
       }
     }
@@ -668,7 +682,11 @@ export class Catalog {
       return { items: [], hasMore: false, stale: false, offsetDelta: 0 };
     });
 
-    const fanoutProviders = trimmed ? ['cno', 'play4u', 'bingebang', 'flicx'] : ['cno', 'play4u'];
+    // Both fan-outs follow the adapters' declared capabilities, so a connector
+    // added to the registry is searched and browsed without a second list here.
+    const fanoutProviders = getProviders()
+      .filter(provider => trimmed ? provider.capabilities.search : provider.capabilities.catalog)
+      .map(provider => provider.id);
     const providerTasks = [];
     for (const pid of fanoutProviders) {
       const pKey = `prov:${pid}:${type}:${category}:${section}:${trimmed || '_'}:p${safePage}`;
@@ -677,7 +695,11 @@ export class Catalog {
           const res = trimmed
             ? await searchProviders(trimmed, { type, source: pid, page: safePage, signal: AbortSignal.timeout(6000) })
             : await browseProvider(pid, { type, section, page: safePage, signal: AbortSignal.timeout(6000) });
-          if (res.blocked) throw new Error(`Provider blocked: ${res.blocked}`);
+          if (res.blocked) {
+            const error = new Error(`Provider blocked: ${res.blocked}`);
+            error.blocked = res.blocked;
+            throw error;
+          }
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
           return {
@@ -686,10 +708,10 @@ export class Catalog {
           };
         }).then(r => {
           const p = r.items;
-          providerStatus[pid] = p.items?.length ? (r.stale ? 'cached' : 'ok') : 'empty';
+          providerStatus[pid] = r.blocked || (r.stale ? 'cached' : (p.items?.length ? 'ok' : 'empty'));
           return { items: p.items || [], hasMore: Boolean(p.hasMore), stale: Boolean(r.stale), offsetDelta: 0 };
-        }).catch(() => {
-          providerStatus[pid] = 'error';
+        }).catch(error => {
+          providerStatus[pid] = error?.blocked || 'error';
           return { items: [], hasMore: false, stale: false, offsetDelta: 0 };
         })
       );

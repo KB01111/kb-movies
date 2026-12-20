@@ -15,6 +15,7 @@ const subtitleLabel = $('subtitle-label');
 const subtitleDelayLabel = $('subtitle-delay-label');
 const subtitleDelayValue = $('subtitle-delay-value');
 const subtitleAutoSync = $('subtitle-autosync');
+const subtitleSyncStatus = $('subtitle-sync-status');
 const subtitleSizeLabel = $('subtitle-size-label');
 const subtitleSizeSelect = $('subtitle-size-select');
 const sourceBlock = $('source-block');
@@ -1469,6 +1470,7 @@ function cancelAudioSubtitleSync() {
     audioSyncTask.cancelled = true;
     audioSyncTask = undefined;
   }
+  setAutoSyncBusy(false);
 }
 
 function waitMs(ms) {
@@ -1547,11 +1549,28 @@ function createSubtitleAnalyser() {
   }
 }
 
+function announceSubtitleSync(message, { manual = false } = {}) {
+  showOsd(message);
+  if (!manual || !subtitleSyncStatus) return;
+  subtitleSyncStatus.textContent = '';
+  requestAnimationFrame(() => {
+    if (subtitleSyncStatus) subtitleSyncStatus.textContent = message;
+  });
+}
+
+function setAutoSyncBusy(busy) {
+  if (!subtitleAutoSync) return;
+  subtitleAutoSync.disabled = busy;
+  subtitleAutoSync.textContent = busy ? 'Syncing…' : 'Auto-sync';
+  if (busy) subtitleAutoSync.setAttribute('aria-busy', 'true');
+  else subtitleAutoSync.removeAttribute('aria-busy');
+}
+
 async function runAudioSubtitleSync({ manual = false } = {}) {
   const state = playback;
   const track = showingSubtitleTrack();
   if (!state || !track || video.hidden || !player.open) {
-    if (manual) showOsd('Select subtitles first');
+    if (manual) announceSubtitleSync('Select subtitles first', { manual });
     return;
   }
   if (manual) audioSyncAttempted.add(track);
@@ -1565,23 +1584,25 @@ async function runAudioSubtitleSync({ manual = false } = {}) {
   }
   const task = { cancelled: false };
   audioSyncTask = task;
-  if (manual) showOsd('Syncing subtitles to audio…');
-  const readyDeadline = performance.now() + (manual ? 3000 : 10000);
-  while (!task.cancelled && (video.paused || video.readyState < 2) && performance.now() < readyDeadline) {
-    await waitMs(120);
+  if (manual) {
+    setAutoSyncBusy(true);
+    announceSubtitleSync('Syncing subtitles to audio…', { manual });
   }
-  if (task.cancelled || video.paused || video.readyState < 2) {
-    if (manual) showOsd('Start playback to sync');
-    if (audioSyncTask === task) audioSyncTask = undefined;
-    return;
-  }
-  const audio = createSubtitleAnalyser();
-  if (!audio) {
-    if (manual) showOsd("Couldn't analyze audio");
-    if (audioSyncTask === task) audioSyncTask = undefined;
-    return;
-  }
+  let audio = null;
   try {
+    const readyDeadline = performance.now() + (manual ? 3000 : 10000);
+    while (!task.cancelled && (video.paused || video.readyState < 2) && performance.now() < readyDeadline) {
+      await waitMs(120);
+    }
+    if (task.cancelled || video.paused || video.readyState < 2) {
+      if (manual) announceSubtitleSync('Start playback to sync', { manual });
+      return;
+    }
+    audio = createSubtitleAnalyser();
+    if (!audio) {
+      if (manual) announceSubtitleSync("Couldn't analyze audio", { manual });
+      return;
+    }
     if (audio.context.state === 'suspended') await audio.context.resume().catch(() => {});
     const samples = [];
     const startedAt = performance.now();
@@ -1601,15 +1622,17 @@ async function runAudioSubtitleSync({ manual = false } = {}) {
     if (task.cancelled || playback !== state || !player.open || video.hidden || showingSubtitleTrack() !== track) return;
     const cues = subtitleCuesForSync(track);
     if (!cues.length) {
-      if (manual) showOsd('Subtitles not loaded yet');
+      if (manual) announceSubtitleSync('Subtitles not loaded yet', { manual });
       return;
     }
     const estimate = estimateSubtitleDelay(samples, cues);
     if (!estimate) {
-      if (manual) showOsd("Couldn't sync subtitles");
+      if (manual) announceSubtitleSync("Couldn't sync subtitles", { manual });
+      else audioSyncAttempted.add(track);
       return;
     }
     if (task.cancelled || playback !== state || showingSubtitleTrack() !== track) return;
+    audioSyncAttempted.add(track);
     const delay = Math.max(-SUBTITLE_DELAY_LIMIT, Math.min(SUBTITLE_DELAY_LIMIT,
       Math.round(estimate.delayMs / 100) / 10));
     const timing = subtitleTimingFor(track);
@@ -1617,10 +1640,13 @@ async function runAudioSubtitleSync({ manual = false } = {}) {
     bindSubtitleTiming(track);
     applySubtitleDelay(track);
     subtitleDelayValue.textContent = formatDelay(delay);
-    showOsd(delay === 0 ? 'Subtitles already in sync' : `Subtitles synced ${formatDelay(delay)}`);
+    announceSubtitleSync(delay === 0 ? 'Subtitles already in sync' : `Subtitles synced ${formatDelay(delay)}`, { manual });
   } finally {
-    audio.close();
-    if (audioSyncTask === task) audioSyncTask = undefined;
+    audio?.close();
+    if (audioSyncTask === task) {
+      audioSyncTask = undefined;
+      if (manual) setAutoSyncBusy(false);
+    }
   }
 }
 
@@ -1639,7 +1665,6 @@ function scheduleAudioSubtitleSync(track) {
     if (current !== track || !playback || playback.exhausted || video.hidden || video.paused) return;
     if (subtitleTimingFor(track).delay !== 0 || subtitleTrackMeta.get(track)?.sync) return;
     if (audioSyncAttempted.has(track)) return;
-    audioSyncAttempted.add(track);
     void runAudioSubtitleSync({ manual: false }).catch(() => {});
   }, 6000);
 }

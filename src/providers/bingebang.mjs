@@ -28,14 +28,14 @@ function parseCards(html, type = 'movie') {
     const poster = rawPoster.startsWith('//') ? publicHttpsUrl(`https:${rawPoster}`)
       : rawPoster.startsWith('/') ? publicHttpsUrl(`${ORIGIN}${rawPoster}`)
       : publicHttpsUrl(rawPoster);
-    const yearMatch = /\b((?:19|20)\d{2})\b/.exec(inner);
+    const yearMatch = /\b((?:19|20)\d{2})\b/.exec(inner.replace(/<[^>]*>/g, ' '));
     seen.add(externalId);
     items.push({
       provider: 'bingebang',
       externalId,
       type,
       title,
-      year: yearMatch?.[1] || yearFromSlug,
+      year: yearFromSlug || yearMatch?.[1] || '',
       poster,
       backdrop: '',
       overview: '',
