@@ -11,6 +11,7 @@ const { families, adaptersFor, createAdapterChecks } = require('./source-adapter
 const { resolveDirectStreams } = require('./providers/registry.mjs');
 const { BROWSER_UA, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
 const { createMediaRelay, probePlaylist, readSubtitle } = require('./media-relay.cjs');
+const { isPlayableSource } = require('./playable.cjs');
 
 const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
 
@@ -40,8 +41,13 @@ async function createResolver({ blocked = () => false } = {}) {
     return `${base}/sub-vtt/${id}/${sig}.vtt`;
   }
 
-  function createSubUrl(targetUrl, headers = {}) {
-    return storeSubTarget({ url: targetUrl, headers });
+  function createSubUrl(targetUrl, headers, isVtt) {
+    // A relay URL can be minted more than once for the same upstream track.
+    const upstreamId = createHmac('sha256', subKey).update(targetUrl.split('#', 1)[0]).digest('hex');
+    const url = isVtt
+      ? relay.createUrl(base, { url: new URL(targetUrl), headers, resource: { kind: 'file' } }).href
+      : storeSubTarget({ url: targetUrl, headers });
+    return { url, upstreamId };
   }
 
   function storeSubtitle(text) {
@@ -123,11 +129,8 @@ async function createResolver({ blocked = () => false } = {}) {
       const safe = publicHttpsUrl(rawUrl);
       if (!safe) return [];
       const isVtt = /\.vtt(?:$|\?)/i.test(safe) && track.format !== 'srt';
-      const subUrl = isVtt
-        ? relay.createUrl(base, { url: new URL(safe), headers: mergedHeaders, resource: { kind: 'file' } }).href
-        : createSubUrl(safe, mergedHeaders);
       return [{
-        url: subUrl,
+        ...createSubUrl(safe, mergedHeaders, isVtt),
         label: track.label || track.language || 'Subtitles',
         language: track.language || '',
       }];
@@ -263,7 +266,8 @@ async function createResolver({ blocked = () => false } = {}) {
       // then hand it to onMore instead of making the viewer stare at the
       // "checking sources" screen for the engine's full 18s deadline. Late
       // arrivals still append (and auto-upgrade in the player) when they land.
-      if (customMapped.length && typeof onMore === 'function') {
+      const hasPlayable = customMapped.some(isPlayableSource);
+      if (hasPlayable && typeof onMore === 'function') {
         let settled = false;
         let settledResults = [];
         const tracked = webstreamTask.then(extra => {
@@ -271,7 +275,20 @@ async function createResolver({ blocked = () => false } = {}) {
           settledResults = extra;
           return extra;
         });
-        await Promise.race([tracked, new Promise(resolve => setTimeout(resolve, 2500))]);
+        let graceTimer;
+        await Promise.race([
+          tracked,
+          new Promise(resolve => {
+            if (signal?.aborted) return resolve();
+            graceTimer = setTimeout(resolve, 2500);
+            graceTimer.unref?.();
+            signal?.addEventListener('abort', () => {
+              clearTimeout(graceTimer);
+              resolve();
+            }, { once: true });
+          }),
+        ]);
+        clearTimeout(graceTimer);
         if (signal?.aborted) return [];
         if (settled) return [...customMapped, ...settledResults];
         void tracked.then(extra => {

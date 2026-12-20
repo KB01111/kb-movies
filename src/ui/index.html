@@ -19,6 +19,7 @@
     <symbol id="i-sources" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.3-4.3"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path class="fill" d="M8 5.2v13.6a.8.8 0 0 0 1.2.7l10.6-6.8a.8.8 0 0 0 0-1.4L9.2 4.5A.8.8 0 0 0 8 5.2z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect class="fill" x="7" y="5" width="3.5" height="14" rx="1"/><rect class="fill" x="13.5" y="5" width="3.5" height="14" rx="1"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
@@ -145,6 +146,7 @@
           <button type="button" class="delay-button" id="subtitle-delay-reset" title="Reset subtitle timing">Reset</button>
           <button type="button" class="delay-button" data-delay="0.1" title="Subtitles 0.1s later">+0.1s</button>
           <button type="button" class="delay-button" data-delay="0.5" title="Subtitles 0.5s later">+0.5s</button>
+          <button type="button" class="delay-button" id="subtitle-autosync" title="Sync subtitles to the audio">Auto-sync</button>
           <output id="subtitle-delay-value" aria-live="polite">0.0s</output>
         </span>
       </span>
