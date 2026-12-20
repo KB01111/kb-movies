@@ -55,8 +55,9 @@ export function parseDirectory(markdown) {
     const superstar = entry.includes('🌟');
     const starred = superstar || entry.includes('⭐');
     const tags = notes
+      .replace(links, '')
       .split(/\s*\/\s*/)
-      .map(part => part.replace(links, '').replace(/[\p{S}\p{M}\p{Cf}*_]/gu, '').trim())
+      .map(part => part.replace(/[\p{S}\p{M}\p{Cf}*_]/gu, '').trim())
       .filter(part => part && part.length <= 36 && !/^\d+\s+Sources?$/i.test(part) && !/^(?:4K|2160p|1080p|720p|480p)$/i.test(part))
       .slice(0, 6);
     destinations.forEach(({ name, url, mirrorReference = false }, index) => {

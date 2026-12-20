@@ -1,7 +1,47 @@
-import { decodeHtmlEntities, fetchText, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { decodeHtmlEntities, fetchJson, fetchText, firstText, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://bingebang.sx';
 const HEADERS = { Referer: `${ORIGIN}/` };
+
+function tmdbImage(path, size = 'w500') {
+  if (!path || typeof path !== 'string') return '';
+  if (path.startsWith('https://')) return publicHttpsUrl(path);
+  if (path.startsWith('/')) return `https://image.tmdb.org/t/p/${size}${path}`;
+  return '';
+}
+
+function toApiCatalogItem(raw, fallbackType = 'movie') {
+  const title = String(raw?.title || raw?.name || '').trim();
+  if (!raw || !title) return null;
+  const declared = raw.media_type || raw.type;
+  const type = declared === 'tv' || declared === 'series' || fallbackType === 'series' ? 'series' : 'movie';
+  const relUrl = typeof raw.url === 'string' && raw.url.startsWith('/') ? raw.url : '';
+  const slugMatch = /\/(?:movie|tv)\/watch\/([^"'?#]+)/i.exec(relUrl);
+  const externalId = sanitizeExternalId(slugMatch?.[1] || String(raw.id ?? ''));
+  if (!externalId) return null;
+  const imdbId = typeof raw.imdb_id === 'string' && /^tt\d{7,12}$/.test(raw.imdb_id) ? raw.imdb_id : null;
+  const rawTmdb = Number(raw.tmdb_id);
+  return {
+    provider: 'bingebang',
+    externalId,
+    type,
+    title,
+    year: String(raw.year || raw.release_date || raw.first_air_date || '').slice(0, 4),
+    poster: tmdbImage(raw.poster_path || raw.poster, 'w500'),
+    backdrop: tmdbImage(raw.backdrop_path || raw.backdrop, 'w1280'),
+    overview: typeof raw.overview === 'string' ? raw.overview : '',
+    rating: Number(raw.vote_average || raw.rating) || null,
+    genres: Array.isArray(raw.genres) ? raw.genres.map(g => (typeof g === 'string' ? g : g?.name || '')).filter(Boolean).slice(0, 6) : [],
+    country: firstText(raw.country, raw.origin_country),
+    language: firstText(raw.original_language, raw.language),
+    popularity: Number(raw.popularity) || 0,
+    imdbId,
+    tmdbId: Number.isSafeInteger(rawTmdb) && rawTmdb > 0 ? rawTmdb : null,
+    pageUrl: relUrl ? `${ORIGIN}${relUrl}` : `${ORIGIN}/${type === 'series' ? 'tv' : 'movie'}/watch/${encodeURIComponent(externalId)}`,
+    maxQuality: '4K',
+    playable: true,
+  };
+}
 
 function parseCards(html, type = 'movie') {
   const pathKind = type === 'series' ? 'tv' : 'movie';
@@ -82,6 +122,14 @@ export const bingebangAdapter = {
     if (!q) return this.browse({ type, page, signal });
     const safePage = Math.max(1, Number(page) || 1);
     const apiType = type === 'series' ? 'tv' : 'movie';
+    const apiRes = await fetchJson(`${ORIGIN}/api/search/${apiType}?query=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
+    if (apiRes.blocked) return { items: [], hasMore: false, nextPage: null, blocked: apiRes.blocked };
+    if (apiRes.ok && Array.isArray(apiRes.data?.results)) {
+      const items = apiRes.data.results.map(item => toApiCatalogItem(item, type)).filter(Boolean);
+      const totalPages = Number(apiRes.data.total_pages || apiRes.data.totalPages) || 1;
+      const hasMore = safePage < totalPages && apiRes.data.results.length > 0;
+      return { items, hasMore, nextPage: hasMore ? safePage + 1 : null };
+    }
     let res = await fetchText(`${ORIGIN}/explore?type=${apiType}&q=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
     let cards = res.ok ? parseCards(res.text, type) : [];

@@ -35,7 +35,6 @@ const seeds = new Map(deploymentSourceRegistry.records.filter(record => families
   .map(record => [record.canonicalDomain, record]));
 // Seed live-verified 4K FMHY domains backed by existing families so they work immediately.
 for (const [domain, familyId, name, section] of [
-  ['bingebang.sx', 'bingebang', 'BingeBang', 'Stream Aggregators'],
   ['www.movy.sx', 'movy', 'Movy', 'Stream Aggregators'],
 ]) {
   if (!seeds.has(domain) && families.has(familyId)) {

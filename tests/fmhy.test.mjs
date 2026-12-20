@@ -26,6 +26,7 @@ test('FMHY preserves categories, wrapped mirrors, exact links and aggregator met
   ]);
   assert.equal(items[0].listing, items[1].listing);
   assert.deepEqual(items[0].references, [{ name: 'Status', url: 'https://status.example/' }]);
+  assert.deepEqual(items[0].tags, []);
   assert.deepEqual(items.slice(2, 4).map(item => [item.url, item.serverCount]), [
     ['https://find.example/?id=1', 21], ['https://find.example/?id=2', 21],
   ]);

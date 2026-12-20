@@ -20,6 +20,11 @@ test('movies and episodes are built from TMDB ids with the right route per provi
   const movie = buildEmbedSources({ tmdbId: 550 });
   const byName = name => movie.find(item => item.source === name)?.url;
   assert.equal(byName('VidFast'), 'https://vidfast.vc/movie/550');
+  assert.equal(byName('Videasy'), 'https://player.videasy.ws/embed/movie/550');
+  assert.equal(byName('Vidy'), 'https://www.vidy.st/movie/550');
+  assert.equal(byName('VidSrc'), 'https://vidsrc.sh/embed/movie/550');
+  assert.equal(byName('Atlantic'), 'https://embed.atlantic.st/embed/movie/550');
+  assert.equal(byName('CineLite'), 'https://embed.cinelite.st/embed/movie/550');
   assert.equal(byName('VidBolt'), 'https://vidbolt.pro/embed/movie/550');
   assert.equal(byName('PrimeSRC'), 'https://primesrc.me/embed/movie?tmdb=550');
   assert.equal(byName('Velarium'), 'https://velarium.cc/en/embed/movie/550');
@@ -27,11 +32,15 @@ test('movies and episodes are built from TMDB ids with the right route per provi
   const episode = buildEmbedSources({ tmdbId: 1399, episode: { season: 2, episode: 5 } });
   const url = name => episode.find(item => item.source === name)?.url;
   assert.equal(url('VidFast'), 'https://vidfast.vc/tv/1399/2/5');
+  assert.equal(url('Videasy'), 'https://player.videasy.ws/embed/tv/1399/2/5');
+  assert.equal(url('Vidy'), 'https://www.vidy.st/tv/1399/2/5');
+  assert.equal(url('VidSrc'), 'https://vidsrc.sh/embed/tv/1399/2/5');
+  assert.equal(url('Atlantic'), 'https://embed.atlantic.st/embed/tv/1399/2/5');
+  assert.equal(url('CineLite'), 'https://embed.cinelite.st/embed/tv/1399/2/5');
   assert.equal(url('VidCore'), 'https://vidcore.org/embed/tv/1399/2/5');
   assert.equal(url('PrimeSRC'), 'https://primesrc.me/embed/tv?tmdb=1399&season=2&episode=5');
   assert.equal(url('2embed'), 'https://www.2embed.cc/embedtv/1399&s=2&e=5');
-  // CineSRC has no episode route yet.
-  assert.equal(url('CineSRC'), undefined);
+  assert.equal(url('CineSRC'), 'https://cinesrc.st/embed/tv/1399?s=2&e=5');
   assert.ok(movie.some(item => item.source === 'CineSRC'));
   for (const item of [...movie, ...episode]) assert.equal(new URL(item.url).protocol, 'https:');
 });

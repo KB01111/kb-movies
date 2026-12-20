@@ -1,9 +1,10 @@
+import { bikiniflixAdapter } from './bikiniflix.mjs';
 import { cnoAdapter } from './cno.mjs';
 import { play4uAdapter } from './play4u.mjs';
 import { bingebangAdapter } from './bingebang.mjs';
 import { flicxAdapter } from './flicx.mjs';
 
-const adapters = [cnoAdapter, play4uAdapter, bingebangAdapter, flicxAdapter];
+const adapters = [bikiniflixAdapter, cnoAdapter, play4uAdapter, bingebangAdapter, flicxAdapter];
 const byId = new Map(adapters.map(a => [a.id, a]));
 const byDomain = new Map();
 for (const adapter of adapters) {
@@ -73,15 +74,19 @@ export async function resolveDirectStreams({ title, episode, episodes, providerR
   directAdapters.sort((a, b) => Number(refsByProvider.has(b.id)) - Number(refsByProvider.has(a.id)));
 
   const budgetSignal = signal || AbortSignal.timeout(9000);
-  const results = await Promise.allSettled(directAdapters.map(adapter =>
-    adapter.resolve({
+  const results = await Promise.allSettled(directAdapters.map(adapter => {
+    const adapterTimeout = AbortSignal.timeout(5500);
+    const adapterSignal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([budgetSignal, adapterTimeout])
+      : budgetSignal;
+    return adapter.resolve({
       title,
       episode,
       episodes,
       providerRef: refsByProvider.get(adapter.id) ?? null,
-      signal: budgetSignal,
-    })
-  ));
+      signal: adapterSignal,
+    });
+  }));
 
   const streams = [];
   for (const r of results) {
