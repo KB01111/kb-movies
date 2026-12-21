@@ -1,4 +1,4 @@
-import { estimateSubtitleDelay } from './subtitles.js';
+import { estimateSubtitleDelay, hasCuesNearTime, scoreSpeechFrame } from './subtitles.js';
 
 const $ = id => document.getElementById(id);
 const api = window.movies;
@@ -66,7 +66,9 @@ let subtitleSelectionGeneration = 0;
 let audioSyncTimer;
 let audioSyncTask;
 let subtitleAudioPersistent;
-const audioSyncAttempted = new WeakSet();
+let refreshingSubtitleDisplay = false;
+let subtitleMenuTracks = [];
+const audioSyncState = new WeakMap();
 let qualityPinned = false;
 let blockedSourceDomains = loadBlockedSourceDomains();
 let siteState = { open: false, url: '', title: '', loading: false, canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false };
@@ -1179,14 +1181,39 @@ function applyCueDelay(cue, timing) {
   }
   const start = timing.delay ? Math.max(0, original.start + timing.delay) : original.start;
   const end = timing.delay ? Math.max(start, original.end + timing.delay) : original.end;
-  if (cue.startTime !== start) cue.startTime = start;
-  if (cue.endTime !== end) cue.endTime = end;
+  const startChanged = cue.startTime !== start;
+  const endChanged = cue.endTime !== end;
+  if (startChanged) cue.startTime = start;
+  if (endChanged) cue.endTime = end;
+  return startChanged || endChanged;
+}
+
+function audioSyncStateFor(track) {
+  let state = audioSyncState.get(track);
+  if (!state) {
+    state = { attempts: 0, done: false, nextRetryAt: 0 };
+    audioSyncState.set(track, state);
+  }
+  return state;
 }
 
 function applySubtitleDelay(track) {
   const timing = subtitleTiming.get(track);
   if (!timing || !track.cues) return;
-  for (const cue of Array.from(track.cues)) applyCueDelay(cue, timing);
+  let changed = false;
+  for (const cue of Array.from(track.cues)) {
+    if (applyCueDelay(cue, timing)) changed = true;
+  }
+  // Force Chromium to re-evaluate activeCues immediately (including while paused).
+  if (changed && track.mode === 'showing' && !refreshingSubtitleDisplay) {
+    refreshingSubtitleDisplay = true;
+    try {
+      track.mode = 'hidden';
+      track.mode = 'showing';
+    } finally {
+      refreshingSubtitleDisplay = false;
+    }
+  }
 }
 
 function bindSubtitleTiming(track) {
@@ -1219,7 +1246,7 @@ function adjustSubtitleDelay(delta) {
   const track = showingSubtitleTrack();
   if (!track) return;
   cancelAudioSubtitleSync();
-  audioSyncAttempted.add(track);
+  audioSyncStateFor(track).done = true;
   const timing = subtitleTimingFor(track);
   timing.delay = Math.max(-SUBTITLE_DELAY_LIMIT, Math.min(SUBTITLE_DELAY_LIMIT,
     Math.round((timing.delay + delta) * 10) / 10));
@@ -1232,6 +1259,7 @@ function resetSubtitleDelay() {
   const track = showingSubtitleTrack();
   if (!track) return;
   cancelAudioSubtitleSync();
+  audioSyncStateFor(track).done = true;
   subtitleTimingFor(track).delay = 0;
   applySubtitleDelay(track);
   subtitleDelayValue.textContent = formatDelay(0);
@@ -1258,8 +1286,8 @@ function applySubtitleSelection(index) {
   syncSubtitleTiming();
 }
 
-function syncSubtitleOptions() {
-  const tracks = [...video.textTracks];
+function syncSubtitleOptions(tracks = [...video.textTracks]) {
+  subtitleMenuTracks = tracks.map(track => ({ track, mode: track.mode }));
   const showing = tracks.find(track => isSubtitleTrack(track) && track.mode === 'showing');
   subtitleLabel.hidden = !tracks.some(isSubtitleTrack);
   subtitleSizeLabel.hidden = subtitleLabel.hidden;
@@ -1304,17 +1332,22 @@ function appendSubtitleTracks(subtitles, { autoSelect = true } = {}) {
       const corrections = [];
       if (Math.abs(offset) >= 0.05) corrections.push(`offset ${offset > 0 ? '+' : ''}${offset.toFixed(2)}s`);
       if (Math.abs(scale - 1) > 0.0005) corrections.push(`${scale.toFixed(4)}× time`);
+      const verifiedSync = Boolean(subtitle.synced || subtitle.identityConfirmed || corrections.length);
       subtitleTrackMeta.set(textTrack, {
         identity,
         source: subtitle.source,
         release: subtitle.release ? String(subtitle.release).slice(0, 200) : '',
-        sync: corrections.length ? `Auto-synced (${corrections.join(', ')})` : '',
+        verifiedSync,
+        sync: corrections.length
+          ? `Auto-synced (${corrections.join(', ')})`
+          : subtitle.identityConfirmed ? 'Verified in sync' : '',
       });
       // The browser inserts cues for external tracks internally, bypassing the
       // addCue wrapper, so reapply a delay the viewer set before the load ended.
       track.addEventListener('load', () => {
         bindSubtitleTiming(textTrack);
         applySubtitleDelay(textTrack);
+        if (showingSubtitleTrack() === textTrack) scheduleAudioSubtitleSync(textTrack);
       });
     }
     added = true;
@@ -1383,7 +1416,7 @@ function vttTime(seconds) {
 // Hls.js keeps timed-text renditions as TextTracks. Loading one (hidden keeps
 // it off screen) gives the synchronizer a correctly timed reference even when
 // the provider did not list its subtitle tracks in the stream metadata.
-function hlsSubtitleReference(current, selectedIndex, timeoutMs = 1500) {
+function hlsSubtitleReference(current, selectedIndex, timeoutMs = 2500) {
   const eligible = track => {
     const meta = subtitleTrackMeta.get(track);
     return isSubtitleTrack(track) && (!meta || meta.source === selectedIndex);
@@ -1392,13 +1425,14 @@ function hlsSubtitleReference(current, selectedIndex, timeoutMs = 1500) {
   const elements = new Set([...video.querySelectorAll('track')]
     .map(element => element.track)
     .filter(Boolean));
-  const track = tracks.find(item => item.cues?.length) ||
+  const track = tracks.find(item => (item.cues?.length || 0) >= 12) ||
+    tracks.find(item => item.cues?.length) ||
     tracks.find(item => !elements.has(item)) ||
     tracks[0];
   if (!track) {
     // Hls.js can create subtitle tracks just after playback starts. Give it a
     // short grace period before deciding there is no reference at all.
-    const grace = Math.min(600, timeoutMs);
+    const grace = Math.min(700, timeoutMs);
     return new Promise(resolve => {
       const deadline = Date.now() + grace;
       const poll = setInterval(() => {
@@ -1409,7 +1443,7 @@ function hlsSubtitleReference(current, selectedIndex, timeoutMs = 1500) {
         }
         if ([...video.textTracks].some(eligible)) {
           clearInterval(poll);
-          resolve(hlsSubtitleReference(current, selectedIndex, Math.max(200, timeoutMs - grace)));
+          resolve(hlsSubtitleReference(current, selectedIndex, Math.max(400, timeoutMs - grace)));
         } else if (Date.now() >= deadline) {
           clearInterval(poll);
           resolve('');
@@ -1428,12 +1462,14 @@ function hlsSubtitleReference(current, selectedIndex, timeoutMs = 1500) {
       return `${vttTime(original?.start ?? cue.startTime)} --> ${vttTime(original?.end ?? cue.endTime)}\n${String(cue.text || '').slice(0, 4000)}`;
     }).join('\n\n')}`;
   };
-  if (track.cues?.length) return Promise.resolve(serialize());
+  if ((track.cues?.length || 0) >= 12) return Promise.resolve(serialize());
   return new Promise(resolve => {
     const previousMode = track.mode;
     const generation = subtitleSelectionGeneration;
     let changedMode = false;
     let finished = false;
+    let lastCount = track.cues?.length || 0;
+    let stableSince = lastCount >= 5 ? Date.now() : 0;
     let poll;
     let timer;
     const finish = () => {
@@ -1448,18 +1484,35 @@ function hlsSubtitleReference(current, selectedIndex, timeoutMs = 1500) {
       }
       resolve(text);
     };
-    const check = () => { if (track.cues?.length) finish(); };
+    const check = () => {
+      const count = track.cues?.length || 0;
+      if (count >= 12) {
+        finish();
+        return;
+      }
+      if (count !== lastCount) {
+        lastCount = count;
+        stableSince = count >= 5 ? Date.now() : 0;
+      } else if (count >= 5 && stableSince && Date.now() - stableSince >= 400) {
+        finish();
+      }
+    };
     if (previousMode === 'disabled') {
       track.mode = 'hidden';
       changedMode = track.mode === 'hidden';
     }
-    poll = setInterval(check, 250);
+    poll = setInterval(check, 200);
     timer = setTimeout(finish, timeoutMs);
     setTimeout(check, 100);
   });
 }
 
-const AUDIO_SYNC_SAMPLE_MS = 15000;
+const AUDIO_SYNC_MANUAL_MIN_MS = 8000;
+const AUDIO_SYNC_MANUAL_MAX_MS = 22000;
+const AUDIO_SYNC_AUTO_MIN_MS = 12000;
+const AUDIO_SYNC_AUTO_MAX_MS = 20000;
+const AUDIO_SYNC_MAX_AUTO_ATTEMPTS = 4;
+const AUDIO_SYNC_RETRY_MS = 30000;
 
 function cancelAudioSubtitleSync() {
   if (audioSyncTimer) {
@@ -1490,42 +1543,60 @@ function subtitleCuesForSync(track) {
 }
 
 function measureSpeechEnergy(audio) {
-  const data = new Uint8Array(audio.analyser.frequencyBinCount);
-  audio.analyser.getByteFrequencyData(data);
-  const sampleRate = audio.context.sampleRate || 48000;
-  const binWidth = sampleRate / audio.analyser.fftSize;
-  const start = Math.max(1, Math.floor(250 / binWidth));
-  const end = Math.min(data.length, Math.ceil(3800 / binWidth));
-  if (end <= start) return 0;
-  let sum = 0;
-  for (let index = start; index < end; index += 1) {
-    const value = data[index] / 255;
-    sum += value * value;
+  audio.analyser.getFloatFrequencyData(audio.bins);
+  let hasSignal = false;
+  for (let i = 0; i < audio.bins.length; i += 1) {
+    if (Number.isFinite(audio.bins[i]) && audio.bins[i] > -140) {
+      hasSignal = true;
+      break;
+    }
   }
-  return Math.sqrt(sum / (end - start));
+  if (!hasSignal) return { energy: 0, hasSignal: false };
+  return {
+    energy: scoreSpeechFrame(
+      audio.bins,
+      audio.context.sampleRate || 48000,
+      audio.analyser.fftSize,
+      video.playbackRate || 1,
+    ),
+    hasSignal: true,
+  };
 }
 
-function createSubtitleAnalyser() {
+function createSubtitleAnalyser({ forceElementSource = false } = {}) {
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtor) return null;
   try {
-    if (typeof video.captureStream === 'function') {
+    // Once createMediaElementSource owns the video element, always reuse it
+    // instead of calling captureStream on the hijacked element.
+    if (!forceElementSource && !subtitleAudioPersistent && typeof video.captureStream === 'function') {
       let stream = null;
       try { stream = video.captureStream(); } catch { stream = null; }
-      const tracks = stream?.getAudioTracks?.() || [];
+      const tracks = (stream?.getAudioTracks?.() || []).filter(t => t.readyState === 'live');
       if (stream && tracks.length) {
         const context = new AudioCtor();
         const source = context.createMediaStreamSource(stream);
         const analyser = context.createAnalyser();
-        analyser.fftSize = 1024;
-        analyser.smoothingTimeConstant = 0.15;
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.1;
+        // Connect through a zero-gain sink so Chromium always pulls frames
+        // through the graph without doubling playback audio.
+        const sink = context.createGain();
+        sink.gain.value = 0;
         source.connect(analyser);
+        analyser.connect(sink);
+        sink.connect(context.destination);
+        const bins = new Float32Array(analyser.frequencyBinCount);
         return {
           context,
           source,
           analyser,
+          bins,
+          isCaptureStream: true,
           close() {
             try { source.disconnect(); } catch { /* ignore */ }
+            try { analyser.disconnect(); } catch { /* ignore */ }
+            try { sink.disconnect(); } catch { /* ignore */ }
             try { stream.getTracks().forEach(track => track.stop()); } catch { /* ignore */ }
             try { void context.close().catch(() => {}); } catch { /* ignore */ }
           },
@@ -1538,10 +1609,11 @@ function createSubtitleAnalyser() {
       const source = context.createMediaElementSource(video);
       source.connect(context.destination);
       const analyser = context.createAnalyser();
-      analyser.fftSize = 1024;
-      analyser.smoothingTimeConstant = 0.15;
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0.1;
       source.connect(analyser);
-      subtitleAudioPersistent = { context, source, analyser };
+      const bins = new Float32Array(analyser.frequencyBinCount);
+      subtitleAudioPersistent = { context, source, analyser, bins, isCaptureStream: false };
     }
     return { ...subtitleAudioPersistent, close() { /* keep the media element audio graph */ } };
   } catch {
@@ -1558,10 +1630,12 @@ function announceSubtitleSync(message, { manual = false } = {}) {
   });
 }
 
-function setAutoSyncBusy(busy) {
+function setAutoSyncBusy(busy, label = '') {
   if (!subtitleAutoSync) return;
-  subtitleAutoSync.disabled = busy;
-  subtitleAutoSync.textContent = busy ? 'Syncing…' : 'Auto-sync';
+  subtitleAutoSync.disabled = false;
+  subtitleAutoSync.classList.toggle('active', Boolean(busy));
+  subtitleAutoSync.textContent = busy ? (label || 'Syncing…') : 'Auto-sync';
+  subtitleAutoSync.title = busy ? 'Click to cancel auto-sync' : 'Sync subtitles to the audio';
   if (busy) subtitleAutoSync.setAttribute('aria-busy', 'true');
   else subtitleAutoSync.removeAttribute('aria-busy');
 }
@@ -1569,11 +1643,16 @@ function setAutoSyncBusy(busy) {
 async function runAudioSubtitleSync({ manual = false } = {}) {
   const state = playback;
   const track = showingSubtitleTrack();
+  if (manual && audioSyncTask?.manual) {
+    cancelAudioSubtitleSync();
+    announceSubtitleSync('Auto-sync cancelled', { manual: true });
+    return;
+  }
   if (!state || !track || video.hidden || !player.open) {
     if (manual) announceSubtitleSync('Select subtitles first', { manual });
     return;
   }
-  if (manual) audioSyncAttempted.add(track);
+  const trackState = audioSyncStateFor(track);
   if (audioSyncTimer) {
     clearTimeout(audioSyncTimer);
     audioSyncTimer = undefined;
@@ -1582,91 +1661,219 @@ async function runAudioSubtitleSync({ manual = false } = {}) {
     audioSyncTask.cancelled = true;
     audioSyncTask = undefined;
   }
-  const task = { cancelled: false };
+  const task = { cancelled: false, manual, track };
   audioSyncTask = task;
   if (manual) {
-    setAutoSyncBusy(true);
-    announceSubtitleSync('Syncing subtitles to audio…', { manual });
+    setAutoSyncBusy(true, 'Syncing…');
+    announceSubtitleSync('Listening to dialogue to sync subtitles…', { manual });
   }
   let audio = null;
   try {
     const readyDeadline = performance.now() + (manual ? 3000 : 10000);
     while (!task.cancelled && (video.paused || video.readyState < 2) && performance.now() < readyDeadline) {
-      await waitMs(120);
+      await waitMs(100);
     }
-    if (task.cancelled || video.paused || video.readyState < 2) {
+    if (task.cancelled) return;
+    if (video.paused || video.readyState < 2) {
       if (manual) announceSubtitleSync('Start playback to sync', { manual });
       return;
     }
+
+    // Fail fast if subtitle cues are not loaded yet instead of sampling for 15s first.
+    const cueDeadline = performance.now() + (manual ? 2000 : 3000);
+    while (!task.cancelled && !subtitleCuesForSync(track).length && performance.now() < cueDeadline) {
+      await waitMs(120);
+    }
+    if (task.cancelled || playback !== state || !player.open || video.hidden || showingSubtitleTrack() !== track) return;
+    if (!subtitleCuesForSync(track).length) {
+      if (manual) announceSubtitleSync('Subtitles not loaded yet', { manual });
+      return;
+    }
+
     audio = createSubtitleAnalyser();
     if (!audio) {
       if (manual) announceSubtitleSync("Couldn't analyze audio", { manual });
       return;
     }
     if (audio.context.state === 'suspended') await audio.context.resume().catch(() => {});
+
+    const sampleIntervalMs = 50;
+    const minSampleMs = manual ? AUDIO_SYNC_MANUAL_MIN_MS : AUDIO_SYNC_AUTO_MIN_MS;
+    const maxSampleMs = manual ? AUDIO_SYNC_MANUAL_MAX_MS : AUDIO_SYNC_AUTO_MAX_MS;
+    const currentDelayMs = manual ? Math.round((subtitleTimingFor(track).delay || 0) * 1000) : 0;
+    const estimateOptions = manual
+      ? { minDelayMs: -45000, maxDelayMs: 45000, stepMs: 100, minConfidence: 0.2, minZScore: 2.2, currentDelayMs }
+      : { minDelayMs: -45000, maxDelayMs: 45000, stepMs: 100, minConfidence: 0.28, minZScore: 2.8, currentDelayMs: 0 };
+
     const samples = [];
-    const startedAt = performance.now();
-    const sampleIntervalMs = 100;
-    let lastSampleAt = -Infinity;
+    let collectedMs = 0;
+    let lastTickAt = performance.now();
+    let sinceLastSample = sampleIntervalMs;
+    let nextCheckAtMs = minSampleMs;
+    let signalFrames = 0;
+    let fellBackToElement = false;
+    let previousEstimate = null;
+    let lockedEstimate = null;
+    let lastLabelSec = -1;
+
     while (!task.cancelled && playback === state && player.open && !video.hidden && showingSubtitleTrack() === track) {
-      const elapsed = performance.now() - startedAt;
-      if (elapsed >= AUDIO_SYNC_SAMPLE_MS) break;
+      const now = performance.now();
+      const dt = Math.min(250, Math.max(0, now - lastTickAt));
+      lastTickAt = now;
+
       if (!video.paused && video.readyState >= 2) {
-        if (lastSampleAt < 0 || elapsed - lastSampleAt >= sampleIntervalMs) {
-          lastSampleAt = elapsed;
-          samples.push({ time: video.currentTime, energy: measureSpeechEnergy(audio) });
+        collectedMs += dt;
+        sinceLastSample += dt;
+        if (sinceLastSample >= sampleIntervalMs) {
+          sinceLastSample = 0;
+          const reading = measureSpeechEnergy(audio);
+          if (reading.hasSignal) signalFrames += 1;
+          samples.push({ time: video.currentTime, energy: reading.energy });
         }
+
+        // If captureStream produced only digital silence after 1.8s of playback,
+        // transparently switch to MediaElementAudioSourceNode and restart capture.
+        if (!fellBackToElement && audio.isCaptureStream && collectedMs >= 1800 && signalFrames === 0) {
+          fellBackToElement = true;
+          audio.close();
+          audio = createSubtitleAnalyser({ forceElementSource: true });
+          if (!audio) break;
+          if (audio.context.state === 'suspended') await audio.context.resume().catch(() => {});
+          samples.length = 0;
+          collectedMs = 0;
+          nextCheckAtMs = minSampleMs;
+          previousEstimate = null;
+          continue;
+        }
+
+        if (manual) {
+          const sec = Math.floor(collectedMs / 1000);
+          if (sec !== lastLabelSec) {
+            lastLabelSec = sec;
+            setAutoSyncBusy(true, sec > 0 ? `Syncing… ${sec}s` : 'Syncing…');
+          }
+        }
+
+        if (collectedMs >= nextCheckAtMs) {
+          nextCheckAtMs += 2000;
+          const cues = subtitleCuesForSync(track);
+          const candidate = cues.length ? estimateSubtitleDelay(samples, cues, estimateOptions) : null;
+          const strong = candidate && candidate.confidence >= 0.65 && candidate.score >= 0.3 && candidate.zScore >= 3.0;
+          if (strong && previousEstimate && Math.abs(candidate.delayMs - previousEstimate.delayMs) <= 150) {
+            lockedEstimate = candidate;
+            break;
+          }
+          previousEstimate = candidate;
+        }
+
+        if (collectedMs >= maxSampleMs) break;
+      } else if (manual && lastLabelSec !== -2) {
+        lastLabelSec = -2;
+        setAutoSyncBusy(true, 'Paused…');
       }
-      await waitMs(80);
+
+      await waitMs(40);
     }
+
     if (task.cancelled || playback !== state || !player.open || video.hidden || showingSubtitleTrack() !== track) return;
     const cues = subtitleCuesForSync(track);
     if (!cues.length) {
       if (manual) announceSubtitleSync('Subtitles not loaded yet', { manual });
       return;
     }
-    const estimate = estimateSubtitleDelay(samples, cues);
-    if (!estimate) {
-      if (manual) announceSubtitleSync("Couldn't sync subtitles", { manual });
-      else audioSyncAttempted.add(track);
+
+    const estimate = lockedEstimate || estimateSubtitleDelay(samples, cues, estimateOptions);
+    const accepted = estimate && (manual || (estimate.confidence >= 0.55 && estimate.score >= 0.28 && estimate.zScore >= 2.8));
+
+    if (!accepted) {
+      if (manual) {
+        if (signalFrames === 0) {
+          announceSubtitleSync('No audio signal detected', { manual });
+        } else if (!hasCuesNearTime(cues, video.currentTime, 60, 2)) {
+          announceSubtitleSync('No dialogue nearby — try during speech', { manual });
+        } else {
+          announceSubtitleSync("Couldn't sync — try during clear dialogue", { manual });
+        }
+      } else {
+        trackState.attempts += 1;
+        if (trackState.attempts >= AUDIO_SYNC_MAX_AUTO_ATTEMPTS) {
+          trackState.done = true;
+        } else {
+          trackState.nextRetryAt = Date.now() + AUDIO_SYNC_RETRY_MS;
+        }
+      }
       return;
     }
+
     if (task.cancelled || playback !== state || showingSubtitleTrack() !== track) return;
-    audioSyncAttempted.add(track);
+    trackState.done = true;
     const delay = Math.max(-SUBTITLE_DELAY_LIMIT, Math.min(SUBTITLE_DELAY_LIMIT,
       Math.round(estimate.delayMs / 100) / 10));
+
+    if (!manual && Math.abs(delay) < 0.2) {
+      // Track is already in sync; stay silent during background auto-sync.
+      return;
+    }
+
     const timing = subtitleTimingFor(track);
     timing.delay = delay;
     bindSubtitleTiming(track);
     applySubtitleDelay(track);
     subtitleDelayValue.textContent = formatDelay(delay);
-    announceSubtitleSync(delay === 0 ? 'Subtitles already in sync' : `Subtitles synced ${formatDelay(delay)}`, { manual });
+    announceSubtitleSync(
+      delay === 0 ? 'Subtitles already in sync'
+        : manual ? `Subtitles synced ${formatDelay(delay)}`
+          : `Subtitles auto-synced ${formatDelay(delay)}`,
+      { manual },
+    );
   } finally {
     audio?.close();
     if (audioSyncTask === task) {
       audioSyncTask = undefined;
       if (manual) setAutoSyncBusy(false);
     }
+    // If an automatic attempt was inconclusive and retries remain, schedule
+    // the next check once dialogue is active.
+    if (!manual && !task.cancelled && playback === state && showingSubtitleTrack() === track && !trackState.done) {
+      scheduleAudioSubtitleSync(track);
+    }
   }
 }
 
 function scheduleAudioSubtitleSync(track) {
+  if (!track || video.hidden || !player.open) return;
+  // Never kill or duplicate a sync task already running for this track.
+  if (audioSyncTask?.track === track) return;
   if (audioSyncTimer) {
     clearTimeout(audioSyncTimer);
     audioSyncTimer = undefined;
   }
-  if (!track || video.hidden || !player.open) return;
-  if (subtitleTrackMeta.get(track)?.sync) return;
+  if (subtitleTrackMeta.get(track)?.verifiedSync) return;
   if (subtitleTimingFor(track).delay !== 0) return;
-  if (audioSyncAttempted.has(track)) return;
+  const trackState = audioSyncStateFor(track);
+  if (trackState.done || trackState.attempts >= AUDIO_SYNC_MAX_AUTO_ATTEMPTS) return;
+
+  const waitForRetry = Math.max(0, trackState.nextRetryAt - Date.now());
+  const cues = subtitleCuesForSync(track);
+  const nearDialogue = cues.length > 0 && hasCuesNearTime(cues, video.currentTime, 45, 3);
+  const delayMs = waitForRetry > 0 ? waitForRetry : (nearDialogue ? 4000 : 4500);
+
   audioSyncTimer = setTimeout(() => {
     audioSyncTimer = undefined;
     const current = showingSubtitleTrack();
     if (current !== track || !playback || playback.exhausted || video.hidden || video.paused) return;
-    if (subtitleTimingFor(track).delay !== 0 || subtitleTrackMeta.get(track)?.sync) return;
-    if (audioSyncAttempted.has(track)) return;
+    if (audioSyncTask?.track === track) return;
+    if (subtitleTimingFor(track).delay !== 0 || subtitleTrackMeta.get(track)?.verifiedSync) return;
+    const latest = audioSyncStateFor(track);
+    if (latest.done || latest.attempts >= AUDIO_SYNC_MAX_AUTO_ATTEMPTS) return;
+    const liveCues = subtitleCuesForSync(track);
+    if (!liveCues.length || !hasCuesNearTime(liveCues, video.currentTime, 45, 3)) {
+      // Still in opening studio logos / silent intro — wait until playback reaches dialogue.
+      scheduleAudioSubtitleSync(track);
+      return;
+    }
     void runAudioSubtitleSync({ manual: false }).catch(() => {});
-  }, 6000);
+  }, delayMs);
 }
 
 // OpenSubtitles is searched after the stream starts so playback never waits on
@@ -2532,7 +2739,13 @@ video.addEventListener('loadedmetadata', () => {
 });
 for (const event of ['addtrack', 'removetrack', 'change']) {
   video.textTracks.addEventListener(event, () => {
-    if (playback && !playback.exhausted && !video.hidden) syncSubtitleOptions();
+    if (refreshingSubtitleDisplay || !playback || playback.exhausted || video.hidden) return;
+    const tracks = [...video.textTracks];
+    // Mode changes from a display refresh are queued, but leave the menu state intact.
+    if (event === 'change' && tracks.length === subtitleMenuTracks.length &&
+        tracks.every((track, index) => track === subtitleMenuTracks[index].track &&
+          track.mode === subtitleMenuTracks[index].mode)) return;
+    syncSubtitleOptions(tracks);
   });
 }
 
@@ -2576,7 +2789,12 @@ video.addEventListener('playing', () => {
   playerStatus(`${candidate.source}${video.videoHeight ? ` · ${formatQuality(video.videoHeight)}` : ''}`);
   maybeUpgradeSource(playback);
 });
-video.addEventListener('seeked', () => maybeUpgradeSource(playback));
+video.addEventListener('seeked', () => {
+  maybeUpgradeSource(playback);
+  if (playback?.started && !video.hidden && !video.paused) {
+    scheduleAudioSubtitleSync(showingSubtitleTrack());
+  }
+});
 video.addEventListener('resize', () => {
   if (playback?.started && !video.hidden && video.videoHeight) {
     playerStatus(`${playback.candidates[playback.index].source} · ${formatQuality(video.videoHeight)}`);

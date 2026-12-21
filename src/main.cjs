@@ -107,9 +107,22 @@ async function launch() {
   }
 
   function useSubtitleReferences(viewing, stream) {
+    // Prioritize full dialogue tracks (especially English) over forced/signs
+    // tracks and alphabetically-first languages so OpenSubtitles alignment
+    // always gets a complete timing reference.
+    const scoreRef = track => {
+      const label = `${track?.label || ''} ${track?.language || ''}`.toLowerCase();
+      let score = 0;
+      if (/\b(?:forced|signs?|songs?|commentary|lyrics)\b/i.test(label)) score -= 100;
+      if (/\b(?:sdh|hi|cc|hearing)\b/i.test(label)) score -= 10;
+      if (/\b(?:en|eng|english)\b/i.test(label)) score += 30;
+      return score;
+    };
     viewing.referenceSubtitles = (Array.isArray(stream?.subtitles) ? stream.subtitles : [])
-      .map(track => track?.url)
-      .filter(url => typeof url === 'string' && url.startsWith(`${resolver.base}/`))
+      .filter(track => typeof track?.url === 'string' && track.url.startsWith(`${resolver.base}/`))
+      .map((track, index) => ({ url: track.url, score: scoreRef(track), index }))
+      .sort((a, b) => b.score - a.score || a.index - b.index)
+      .map(entry => entry.url)
       .slice(0, 4);
   }
   const discoverMedia = createMediaDiscovery(
@@ -807,6 +820,7 @@ async function launch() {
         scale: found.scale,
         score: found.score,
         synced: found.synced,
+        identityConfirmed: Boolean(found.identityConfirmed),
         syncSource: found.syncSource,
         release: String(found.release || '').slice(0, 200),
       }],

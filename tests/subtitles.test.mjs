@@ -101,6 +101,23 @@ test('automatic sync finds a constant offset against an existing subtitle', () =
   assert.ok(Math.abs(estimate.scale - 1) < 0.001);
 });
 
+test('automatic sync keeps a valid offset when frame-rate scaling matches too few cues', () => {
+  const long = [100, 330, 630, 940].map(start => ({ start, end: start + 10 }));
+  const short = [210, 500, 810].map(start => ({ start, end: start + 2 }));
+  const reference = [...long, ...short].sort((a, b) => a.start - b.start);
+  // Scaling matches four long lines. The offset matches five lines, including
+  // the shorter cues, and is the only correction with enough matches.
+  const candidate = [
+    ...long.map(({ start, end }) => ({ start: start * 23.976 / 25 + 3, end: end * 23.976 / 25 + 3 })),
+    ...[...long.slice(0, 2), ...short].map(({ start, end }) => ({ start: start + 30, end: end + 30 })),
+  ].sort((a, b) => a.start - b.start);
+
+  const estimate = estimateSync(candidate, reference);
+  assert.equal(estimate.confident, true);
+  assert.equal(estimate.scale, 1);
+  assert.equal(estimate.offset, -30);
+});
+
 test('automatic sync corrects 25fps and 23.976fps subtitle drift', () => {
   const reference = dialogue();
   const candidate = dialogue({ scale: 23.976 / 25, offset: 3 });
@@ -679,4 +696,41 @@ test('without references the first usable candidate still wins', async () => {
   assert.ok(result);
   assert.match(result.text, /First candidate/);
   assert.equal(result.syncSource, 'none');
+});
+
+test('automatic sync still detects 25fps drift when OpenSubtitles FPS metadata is mislabeled', () => {
+  const reference = dialogue();
+  const candidate = dialogue({ scale: 23.976 / 25, offset: 3 });
+  // Metadata claims both are 23.976fps even though the subtitle is actually 25fps.
+  const estimate = estimateSync(candidate, reference, { fps: 23.976, candidateFps: 23.976 });
+  assert.equal(estimate.confident, true);
+  assert.ok(Math.abs(estimate.scale - 25 / 23.976) < 0.002, `scale ${estimate.scale}`);
+  assert.ok(Math.abs(estimate.offset + 3) <= 0.25, `offset ${estimate.offset}`);
+});
+
+test('short partial references keep unit scale and align short HLS cue windows', () => {
+  // 7 cues totaling ~13s of speech (typical first 2 HLS segments).
+  const full = Array.from({ length: 120 }, (_, i) => ({
+    start: i * 5.2 + 4,
+    end: i * 5.2 + 5.9,
+    text: `Line ${i}`,
+  }));
+  const shortRef = full.slice(2, 9); // 7 cues, ~13.3s total speech, ~33s span
+  const shifted = full.map(cue => ({ ...cue, start: cue.start + 8.5, end: cue.end + 8.5 }));
+  const estimate = estimateSync(shifted, shortRef);
+  assert.equal(estimate.confident, true);
+  assert.equal(estimate.scale, 1);
+  assert.ok(Math.abs(estimate.offset + 8.5) <= 0.1, `offset ${estimate.offset}`);
+});
+
+test('automatic sync finds half-second offset on rapid short dialogue cues', () => {
+  const reference = Array.from({ length: 180 }, (_, i) => {
+    const start = i * 11.3 + 5;
+    return { start, end: start + 0.65, text: `Quick ${i}` };
+  });
+  const candidate = reference.map(cue => ({ ...cue, start: cue.start + 7.5, end: cue.end + 7.5 }));
+  const estimate = estimateSync(candidate, reference);
+  assert.equal(estimate.confident, true);
+  assert.equal(estimate.scale, 1);
+  assert.ok(Math.abs(estimate.offset + 7.5) <= 0.1, `offset ${estimate.offset}`);
 });
