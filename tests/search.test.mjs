@@ -354,39 +354,76 @@ test('an explicit provider page is not supplemented with other sources', async t
   assert.deepEqual(result.items.map(item => item.title), ['Dune Part Two']);
 });
 
-test('browseCatalog merges and persists TMDB ids and provider refs onto Cinemeta records when providers settle first', async t => {
+test('browseCatalog keeps provider links without copying unverified TMDB ids and guards excluded relinks and conflicts', async t => {
+  let providerImdb = null;
+  let cinemetaMetas = [{ type: 'series', id: 'tt10709628', name: 'Astartes', releaseInfo: '2018' }];
   t.mock.method(globalThis, 'fetch', async url => {
     const href = String(url);
     if (href.includes('cno.to/api/search')) {
       return Response.json({
-        results: [{ id: '345777', title: 'Astartes', year: '2018', type: 'tv' }],
+        results: [{ id: '345777', title: 'Astartes', year: '2018', type: 'tv', ...(providerImdb ? { imdbId: providerImdb } : {}) }],
         totalPages: 1,
       });
     }
     if (href.includes('v3-cinemeta')) {
-      // Delay Cinemeta so Cno ingests src~cno~345777 before tt10709628 exists in SQLite.
       await new Promise(resolve => setTimeout(resolve, 40));
-      return Response.json({ metas: [
-        { type: 'series', id: 'tt10709628', name: 'Astartes', releaseInfo: '2018' },
-      ] });
+      return Response.json({ metas: cinemetaMetas });
     }
     return new Response('', { status: 404 });
   });
-  const catalog = new Catalog(':memory:');
-  t.after(() => catalog.db.close());
 
-  const result = await catalog.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
-  assert.equal(result.items.length, 1);
-  assert.equal(result.items[0].id, 'tt10709628');
-  assert.equal(result.items[0].tmdbId, 345777);
-  assert.deepEqual(result.items[0].providers.map(p => p.id), ['cno']);
-
-  const stored = JSON.parse(catalog.readMovie.get('tt10709628').data);
-  assert.equal(stored.tmdbId, 345777);
-  assert.deepEqual(stored.providers.map(p => p.id), ['cno']);
-
-  const provRow = catalog.db.prepare(
+  // Unverified provider match (no imdbId): link provider, keep tmdbId null, do not relink.
+  const unverified = new Catalog(':memory:');
+  t.after(() => unverified.db.close());
+  const r1 = await unverified.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
+  assert.equal(r1.items.length, 1);
+  assert.equal(r1.items[0].id, 'tt10709628');
+  assert.equal(r1.items[0].tmdbId, null);
+  assert.deepEqual(r1.items[0].providers.map(p => p.id), ['cno']);
+  assert.equal(JSON.parse(unverified.readMovie.get('tt10709628').data).tmdbId, null);
+  assert.equal(unverified.db.prepare(
     "SELECT canonical_id FROM provider_item WHERE provider = 'cno' AND type = 'series' AND external_id = '345777'",
-  ).get();
-  assert.equal(provRow.canonical_id, 'tt10709628');
+  ).get().canonical_id, 'src~cno~345777');
+
+  // Direct ingest without matching imdbId also keeps tmdbId null on an IMDb record.
+  unverified.ingestProviderItem({
+    provider: 'cno', externalId: '345777', type: 'series', title: 'Astartes', year: '2018',
+    tmdbId: 345777, imdbId: null, pageUrl: 'https://cno.to/show/345777',
+  });
+  assert.equal(JSON.parse(unverified.readMovie.get('tt10709628').data).tmdbId, null);
+
+  // Explicit matching imdbId: copies tmdbId, persists, and relinks src~ row.
+  providerImdb = 'tt10709628';
+  const verified = new Catalog(':memory:');
+  t.after(() => verified.db.close());
+  const r2 = await verified.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
+  assert.equal(r2.items[0].tmdbId, 345777);
+  assert.equal(JSON.parse(verified.readMovie.get('tt10709628').data).tmdbId, 345777);
+  assert.equal(verified.db.prepare(
+    "SELECT canonical_id FROM provider_item WHERE provider = 'cno' AND type = 'series' AND external_id = '345777'",
+  ).get().canonical_id, 'tt10709628');
+
+  // Excluded canonical record: skips both store and relink.
+  const excludedCat = new Catalog(':memory:');
+  t.after(() => excludedCat.db.close());
+  excludedCat.store({ id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', excluded: true });
+  excludedCat.upsertProviderItem.run(
+    'cno', 'series', '345777', 'src~cno~345777', 'Astartes', 'astartes', '2018',
+    'https://cno.to/show/345777', JSON.stringify({ tmdbId: 345777, imdbId: 'tt10709628' }), Date.now(),
+  );
+  excludedCat.persistCatalogMerges(
+    new Map([['tt10709628', { id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: 345777, providers: [] }]]),
+    [['tt10709628', 'cno', 'series', '345777']],
+  );
+  assert.equal(excludedCat.db.prepare(
+    "SELECT canonical_id FROM provider_item WHERE provider = 'cno' AND type = 'series' AND external_id = '345777'",
+  ).get().canonical_id, 'src~cno~345777');
+
+  // Conflicting explicit imdbIds on the same title+year remain separate.
+  cinemetaMetas = [{ type: 'series', id: 'tt9999999', name: 'Astartes', releaseInfo: '2018' }];
+  const conflictCat = new Catalog(':memory:');
+  t.after(() => conflictCat.db.close());
+  const r3 = await conflictCat.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
+  assert.equal(r3.items.length, 2);
+  assert.equal(r3.items.find(i => i.id === 'tt9999999').tmdbId, null);
 });
