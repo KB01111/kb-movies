@@ -633,8 +633,15 @@ async function launch() {
     // A title opened long after the last sweep gets a fresh source check in the
     // background so newly healthy adapters are pulling by the next play.
     if (Date.now() - lastMaintenance > 30 * 60_000) maintainSources();
-    const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
+    let [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
+    if (!media.title.tmdbId && typeof catalog.enrichMissingTmdb === 'function') {
+      const enriched = await catalog.enrichMissingTmdb(media.title, { signal: controller.signal }).catch(() => media.title);
+      if (sequence !== requestSequence || controller.signal.aborted) return null;
+      if (enriched && enriched !== media.title) {
+        media = { ...media, title: enriched, providerRefs: enriched.providers || media.providerRefs };
+      }
+    }
     const earlySources = [];
     const found = await resolver.find(media, directory.items, catalog.probes(), {
       signal: controller.signal,
