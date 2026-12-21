@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { FmhyDirectory } from './fmhy-directory.mjs';
 import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, nextReleaseAt, released, releaseRefreshDue, watched } from './episodes.mjs';
 import { getProviders, getProvider, browseProvider, searchProviders, getProviderDetails } from './providers/registry.mjs';
+import { pickProviderMatch } from './providers/http.mjs';
 import { canonicalGenres, GENRES } from './genres.mjs';
 import { isIndianOrigin } from './region.mjs';
 
@@ -90,6 +91,26 @@ export function rankSearchResults(items, query) {
 
 function pickHigherQuality(a = '', b = '') {
   return (QUALITY_RANK[b] || 0) > (QUALITY_RANK[a] || 0) ? b : a;
+}
+
+function validTmdbId(value) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function mergeCatalogItem(base, incoming, { allowTmdb = true } = {}) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === 'id' || key === 'providers' || key === 'maxQuality' || key === 'excluded') continue;
+    if (key === 'tmdbId' && !allowTmdb) continue;
+    const existing = merged[key];
+    const empty = existing == null || existing === '' || (Array.isArray(existing) && !existing.length);
+    const hasValue = value != null && value !== '' && (!Array.isArray(value) || value.length > 0);
+    if (empty && hasValue) merged[key] = value;
+  }
+  merged.providers = mergeProviders(base.providers, incoming.providers);
+  merged.maxQuality = pickHigherQuality(base.maxQuality, incoming.maxQuality);
+  return merged;
 }
 
 function mergeProviders(existing = [], incoming = []) {
@@ -194,6 +215,12 @@ export class Catalog {
     this.seriesPositions = this.db.prepare('SELECT id, seconds, duration FROM position WHERE id GLOB ? ORDER BY changed DESC, rowid DESC');
     this.upsertProviderItem = this.db.prepare('INSERT OR REPLACE INTO provider_item VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
     this.findProviderByKey = this.db.prepare('SELECT canonical_id FROM provider_item WHERE provider = ? AND type = ? AND external_id = ?');
+    this.findProviderItemsByCanonical = this.db.prepare(
+      'SELECT provider, type, external_id, page_url, data FROM provider_item WHERE canonical_id = ?'
+    );
+    this.relinkProviderCanonical = this.db.prepare(
+      "UPDATE provider_item SET canonical_id = ? WHERE provider = ? AND type = ? AND external_id = ? AND canonical_id LIKE 'src~%'"
+    );
     this.findCanonicalByNorm = this.db.prepare(`
       SELECT canonical_id FROM provider_item WHERE norm_title = ? AND type = ? AND (year = ? OR year = '' OR ? = '')
       ORDER BY CASE WHEN canonical_id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 1
@@ -730,16 +757,34 @@ export class Catalog {
     })];
     const merged = new Map();
     const byNormKey = new Map();
+    const toPersist = new Map();
+    const relinks = [];
+    const recordPersist = (canonical, providerRow, sameId) => {
+      if (!imdbId(canonical.id)) return;
+      const allowTmdb = sameId || providerRow.imdbId === canonical.id
+        || (Boolean(providerRow.year) && providerRow.year === canonical.year);
+      if (allowTmdb) {
+        const type = canonical.type === 'series' ? 'series' : 'movie';
+        for (const ref of Array.isArray(providerRow.providers) ? providerRow.providers : []) {
+          if (ref?.id && ref?.externalId) relinks.push([canonical.id, ref.id, type, ref.externalId]);
+        }
+      }
+      toPersist.set(canonical.id, canonical);
+    };
     for (const part of settled) {
       for (const item of part.items) {
         const nk = `${normTitle(item.title)}::${item.year || ''}`;
         if (merged.has(item.id)) {
           const prev = merged.get(item.id);
-          merged.set(item.id, {
-            ...prev,
-            providers: mergeProviders(prev.providers, item.providers),
-            maxQuality: pickHigherQuality(prev.maxQuality, item.maxQuality),
-          });
+          const next = mergeCatalogItem(prev, item);
+          merged.set(item.id, next);
+          if (imdbId(item.id) && (
+            (!validTmdbId(prev.tmdbId) && validTmdbId(next.tmdbId))
+            || next.providers.length > (prev.providers?.length || 0)
+            || next.maxQuality !== prev.maxQuality
+          )) {
+            recordPersist(next, item, true);
+          }
           continue;
         }
         // Prefer IMDb-backed record over src~ duplicate for same title+year
@@ -747,24 +792,41 @@ export class Catalog {
         if (existingId && merged.has(existingId)) {
           const prev = merged.get(existingId);
           if (imdbId(item.id) && !imdbId(existingId)) {
+            const allowTmdb = prev.imdbId === item.id || (Boolean(prev.year) && prev.year === item.year);
+            const next = mergeCatalogItem(item, prev, { allowTmdb });
             merged.delete(existingId);
-            merged.set(item.id, {
-              ...item,
-              providers: mergeProviders(prev.providers, item.providers),
-              maxQuality: pickHigherQuality(prev.maxQuality, item.maxQuality),
-            });
+            merged.set(item.id, next);
             byNormKey.set(nk, item.id);
+            recordPersist(next, prev, false);
           } else {
-            merged.set(existingId, {
-              ...prev,
-              providers: mergeProviders(prev.providers, item.providers),
-              maxQuality: pickHigherQuality(prev.maxQuality, item.maxQuality),
-            });
+            const allowTmdb = !imdbId(existingId) || item.imdbId === existingId
+              || (Boolean(item.year) && item.year === prev.year);
+            const next = mergeCatalogItem(prev, item, { allowTmdb });
+            merged.set(existingId, next);
+            if (imdbId(existingId)) recordPersist(next, item, false);
           }
           continue;
         }
         merged.set(item.id, item);
         if (normTitle(item.title)) byNormKey.set(nk, item.id);
+      }
+    }
+
+    if (toPersist.size) {
+      this.db.exec('BEGIN');
+      try {
+        for (const entry of toPersist.values()) {
+          const known = this.readMovie.get(entry.id);
+          if (known && JSON.parse(known.data).excluded) continue;
+          this.store(entry);
+        }
+        for (const [canonicalId, provider, itemType, externalId] of relinks) {
+          this.relinkProviderCanonical.run(canonicalId, provider, itemType, externalId);
+        }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
       }
     }
 
@@ -987,7 +1049,151 @@ export class Catalog {
     const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
     if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);
     else this.seriesRetryAt.delete(cacheKey);
-    return { ...result.items, stale: result.stale, retryAt: nextRetryAt };
+    let title = result.items?.title;
+    if (title?.id) {
+      const storedRow = this.readMovie.get(title.id);
+      if (storedRow) {
+        const stored = JSON.parse(storedRow.data);
+        title = mergeCatalogItem(title, {
+          tmdbId: validTmdbId(stored.tmdbId),
+          imdbId: imdbId(stored.imdbId) ? stored.imdbId : null,
+          providers: stored.providers || [],
+          maxQuality: stored.maxQuality || '',
+        });
+      }
+    }
+    return { ...result.items, title, stale: result.stale, retryAt: nextRetryAt };
+  }
+
+  // Some Cinemeta series records (e.g. tt10709628) omit moviedb_id, leaving
+  // every TMDB-keyed source unused. Check already-ingested provider_item rows
+  // first, then confirm an exact IMDb match via custom adapter details.
+  async enrichMissingTmdb(title, { signal } = {}) {
+    if (!title || validTmdbId(title.tmdbId)) return title;
+    const wantedImdb = imdbId(title.id) ? title.id : imdbId(title.imdbId) ? title.imdbId : null;
+    if (!wantedImdb || !title.title) return title;
+    const mediaType = title.type === 'series' ? 'series' : 'movie';
+
+    const localRows = this.findProviderItemsByCanonical.all(wantedImdb);
+    for (const row of localRows) {
+      let data = null;
+      try { data = JSON.parse(row.data); } catch { continue; }
+      const tmdb = validTmdbId(data?.tmdbId);
+      if (!tmdb || (data?.imdbId && data.imdbId !== wantedImdb)) continue;
+      const adapter = getProvider(row.provider);
+      const stored = this.store({
+        ...title,
+        id: title.id,
+        tmdbId: tmdb,
+        providers: mergeProviders(title.providers, [{
+          id: row.provider,
+          name: adapter?.name || row.provider,
+          domain: adapter?.domains?.[0] || '',
+          externalId: row.external_id,
+          pageUrl: httpsUrl(row.page_url),
+          maxQuality: data?.maxQuality || adapter?.maxQuality || '',
+        }]),
+        maxQuality: pickHigherQuality(title.maxQuality, data?.maxQuality || adapter?.maxQuality || ''),
+      });
+      this.seriesEnrichRetryAt.delete(wantedImdb);
+      return stored;
+    }
+
+    const now = Date.now();
+    if ((this.seriesEnrichRetryAt.get(wantedImdb) || 0) > now) return title;
+    const timeout = AbortSignal.timeout(4500);
+    const combined = signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([signal, timeout])
+      : (signal || timeout);
+
+    let searchRes;
+    try {
+      searchRes = await searchProviders(title.title, {
+        type: mediaType, source: 'all', page: 1, signal: combined,
+      });
+    } catch {
+      if (!signal?.aborted) this.seriesEnrichRetryAt.set(wantedImdb, Date.now() + MOVIE_META_RETRY_MS);
+      return title;
+    }
+    if (signal?.aborted) return title;
+
+    const byProvider = new Map();
+    for (const item of searchRes?.items || []) {
+      if (!item?.provider || !item?.externalId) continue;
+      if (!validTmdbId(item.tmdbId) && item.imdbId !== wantedImdb) continue;
+      const list = byProvider.get(item.provider) || [];
+      list.push(item);
+      byProvider.set(item.provider, list);
+    }
+    const candidates = [...byProvider.values()]
+      .map(items => pickProviderMatch(items, { title: title.title, year: title.year, imdbId: wantedImdb }))
+      .filter(Boolean)
+      .slice(0, 4);
+
+    if (!candidates.length) {
+      if (!signal?.aborted) this.seriesEnrichRetryAt.set(wantedImdb, Date.now() + MOVIE_META_RETRY_MS);
+      return title;
+    }
+
+    const detailTimeout = AbortSignal.timeout(3500);
+    const detailSignal = signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([signal, detailTimeout])
+      : (signal || detailTimeout);
+    const settledDetails = await Promise.allSettled(candidates.map(candidate =>
+      getProviderDetails(candidate.provider, {
+        externalId: candidate.externalId,
+        type: mediaType,
+        pageUrl: candidate.pageUrl,
+        signal: detailSignal,
+      }).then(detail => ({ candidate, detail }))
+    ));
+    if (signal?.aborted) return title;
+
+    let tmdbId = null;
+    const matchedProviders = [];
+    let bestDetail = null;
+    for (const res of settledDetails) {
+      if (res.status !== 'fulfilled' || !res.value.detail) continue;
+      const { candidate, detail } = res.value;
+      const candidateTmdb = validTmdbId(detail.tmdbId) || validTmdbId(candidate.tmdbId);
+      if (detail.imdbId !== wantedImdb || !candidateTmdb) continue;
+      if (!tmdbId) {
+        tmdbId = candidateTmdb;
+        bestDetail = detail;
+      }
+      const adapter = getProvider(candidate.provider);
+      matchedProviders.push({
+        id: candidate.provider,
+        name: adapter?.name || candidate.provider,
+        domain: adapter?.domains?.[0] || '',
+        externalId: candidate.externalId,
+        pageUrl: httpsUrl(detail.pageUrl) || httpsUrl(candidate.pageUrl),
+        maxQuality: detail.maxQuality || candidate.maxQuality || adapter?.maxQuality || '',
+      });
+    }
+
+    if (!tmdbId) {
+      if (!signal?.aborted) this.seriesEnrichRetryAt.set(wantedImdb, Date.now() + MOVIE_META_RETRY_MS);
+      return title;
+    }
+
+    const stored = this.store({
+      ...title,
+      id: title.id,
+      tmdbId,
+      year: title.year || bestDetail?.year || '',
+      poster: title.poster || httpsUrl(bestDetail?.poster) || '',
+      backdrop: title.backdrop || httpsUrl(bestDetail?.backdrop) || '',
+      logo: title.logo || httpsUrl(bestDetail?.logo) || '',
+      description: title.description || bestDetail?.overview || '',
+      runtime: title.runtime || bestDetail?.runtime || '',
+      genres: title.genres?.length ? title.genres : (bestDetail?.genres || []),
+      rating: title.rating || bestDetail?.rating || null,
+      providers: mergeProviders(title.providers, matchedProviders),
+      maxQuality: matchedProviders.reduce((acc, entry) => pickHigherQuality(acc, entry.maxQuality), title.maxQuality || ''),
+    });
+    this.seriesEnrichRetryAt.delete(wantedImdb);
+    return stored;
   }
 
   async seriesDetails(id) {

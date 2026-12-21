@@ -353,3 +353,40 @@ test('an explicit provider page is not supplemented with other sources', async t
   const result = await catalog.browseCatalog({ section: 'popular', source: 'cno', type: 'movie' });
   assert.deepEqual(result.items.map(item => item.title), ['Dune Part Two']);
 });
+
+test('browseCatalog merges and persists TMDB ids and provider refs onto Cinemeta records when providers settle first', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      return Response.json({
+        results: [{ id: '345777', title: 'Astartes', year: '2018', type: 'tv' }],
+        totalPages: 1,
+      });
+    }
+    if (href.includes('v3-cinemeta')) {
+      // Delay Cinemeta so Cno ingests src~cno~345777 before tt10709628 exists in SQLite.
+      await new Promise(resolve => setTimeout(resolve, 40));
+      return Response.json({ metas: [
+        { type: 'series', id: 'tt10709628', name: 'Astartes', releaseInfo: '2018' },
+      ] });
+    }
+    return new Response('', { status: 404 });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  const result = await catalog.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].id, 'tt10709628');
+  assert.equal(result.items[0].tmdbId, 345777);
+  assert.deepEqual(result.items[0].providers.map(p => p.id), ['cno']);
+
+  const stored = JSON.parse(catalog.readMovie.get('tt10709628').data);
+  assert.equal(stored.tmdbId, 345777);
+  assert.deepEqual(stored.providers.map(p => p.id), ['cno']);
+
+  const provRow = catalog.db.prepare(
+    "SELECT canonical_id FROM provider_item WHERE provider = 'cno' AND type = 'series' AND external_id = '345777'",
+  ).get();
+  assert.equal(provRow.canonical_id, 'tt10709628');
+});

@@ -27,6 +27,7 @@ test('movies and episodes are built from TMDB ids with the right route per provi
   assert.equal(byName('CineLite'), 'https://embed.cinelite.st/embed/movie/550');
   assert.equal(byName('VidBolt'), 'https://vidbolt.pro/embed/movie/550');
   assert.equal(byName('PrimeSRC'), 'https://primesrc.me/embed/movie?tmdb=550');
+  assert.equal(byName('Mapple Player'), 'https://mapple.fun/watch/movie/550');
   assert.equal(byName('Velarium'), 'https://velarium.cc/en/embed/movie/550');
 
   const episode = buildEmbedSources({ tmdbId: 1399, episode: { season: 2, episode: 5 } });
@@ -40,6 +41,7 @@ test('movies and episodes are built from TMDB ids with the right route per provi
   assert.equal(url('VidCore'), 'https://vidcore.org/embed/tv/1399/2/5');
   assert.equal(url('PrimeSRC'), 'https://primesrc.me/embed/tv?tmdb=1399&season=2&episode=5');
   assert.equal(url('2embed'), 'https://www.2embed.cc/embedtv/1399&s=2&e=5');
+  assert.equal(url('Mapple Player'), 'https://mapple.fun/watch/tv/1399-2-5');
   assert.equal(url('CineSRC'), 'https://cinesrc.st/embed/tv/1399?s=2&e=5');
   assert.ok(movie.some(item => item.source === 'CineSRC'));
   for (const item of [...movie, ...episode]) assert.equal(new URL(item.url).protocol, 'https:');

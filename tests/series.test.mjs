@@ -220,3 +220,71 @@ test('a failed refresh serves expired series data with a retry deadline until ba
   assert.equal((await catalog.seriesDetails('tt16358384')).stale, false);
   assert.equal(episodeFetches, 4);
 });
+
+test('enrichMissingTmdb resolves from local provider items and confirms adapter details by IMDb id', async t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  // Local provider_item hit resolves immediately without network calls.
+  catalog.store({ id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [] });
+  catalog.upsertProviderItem.run(
+    'cno', 'series', '345777', 'tt10709628', 'Astartes', 'astartes', '2018',
+    'https://cno.to/show/345777',
+    JSON.stringify({ tmdbId: 345777, maxQuality: '4K' }),
+    Date.now(),
+  );
+  const localEnriched = await catalog.enrichMissingTmdb({
+    id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [],
+  });
+  assert.equal(localEnriched.tmdbId, 345777);
+  assert.deepEqual(localEnriched.providers.map(p => p.id), ['cno']);
+
+  // Cached series entry overlays updated tmdbId and providers from the movie table.
+  catalog.writeCache.run('series:tt10709628', Date.now(), JSON.stringify({
+    title: { id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [] },
+    episodes: [{ key: 'tt10709628:2:1', season: 2, episode: 1, title: 'Episode #2.1', aired: null }],
+  }));
+  const pb = await catalog.playback('tt10709628:2:1');
+  assert.equal(pb.title.tmdbId, 345777);
+  assert.deepEqual(pb.providerRefs.map(p => p.id), ['cno']);
+
+  // Network fallback confirms IMDb id from adapter details and ignores mismatched IMDb ids.
+  let detailImdb = 'tt9999999';
+  let detailCalls = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      return Response.json({
+        results: [{ id: '345777', title: 'Astartes', year: '2018', type: 'tv' }],
+        totalPages: 1,
+      });
+    }
+    if (href.includes('cno.to/api/tv/345777') && !href.includes('/season/')) {
+      detailCalls += 1;
+      return Response.json({
+        id: 345777, type: 'tv', title: 'Astartes', year: 2018, imdbId: detailImdb, seasonList: [],
+      });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const mismatchCatalog = new Catalog(':memory:');
+  t.after(() => mismatchCatalog.db.close());
+  const baseTitle = { id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [] };
+  mismatchCatalog.store(baseTitle);
+  const rejected = await mismatchCatalog.enrichMissingTmdb(baseTitle);
+  assert.equal(rejected.tmdbId, null);
+  assert.equal(detailCalls, 1);
+
+  // Cooldown avoids repeating failed lookups immediately.
+  await mismatchCatalog.enrichMissingTmdb(baseTitle);
+  assert.equal(detailCalls, 1);
+
+  // Once the cooldown expires and details confirm the IMDb id, tmdbId is stored.
+  detailImdb = 'tt10709628';
+  mismatchCatalog.seriesEnrichRetryAt.clear();
+  const confirmed = await mismatchCatalog.enrichMissingTmdb(baseTitle);
+  assert.equal(confirmed.tmdbId, 345777);
+  assert.deepEqual(confirmed.providers.map(p => p.id), ['cno']);
+  assert.equal(JSON.parse(mismatchCatalog.readMovie.get('tt10709628').data).tmdbId, 345777);
+});
