@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('movies', {
   sources: force => ipcRenderer.invoke('sources', force),
   sourceDirectory: () => ipcRenderer.invoke('sources:website'),
   openSource: url => ipcRenderer.invoke('sources:open', url),
+  audioPreference: () => ipcRenderer.invoke('settings:audio'),
+  setAudioPreference: lang => ipcRenderer.invoke('settings:set-audio', lang),
   find: id => ipcRenderer.invoke('play:find', id),
   moreSources: id => ipcRenderer.invoke('play:more', id),
   select: (id, index) => ipcRenderer.invoke('play:select', id, index),

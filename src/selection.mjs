@@ -1,4 +1,5 @@
 import { EMBED_PROVIDERS, healthKey } from './providers/embed-registry.mjs';
+import { audioSourceTier } from './ui/audio.js';
 
 const registryHealthKeys = new Map(EMBED_PROVIDERS.flatMap(provider =>
   provider.hosts.map(host => [host, healthKey(provider.id, host)])));
@@ -89,6 +90,8 @@ export function embedSources(directory, tmdbId, episode, extraEmbeds = [], healt
       height: 0,
       source: extra.source || extra.host,
       url: extra.url,
+      ...(Array.isArray(extra.audioLanguages) && extra.audioLanguages.length ? { audioLanguages: extra.audioLanguages } : {}),
+      ...(extra.audioLabel ? { audioLabel: extra.audioLabel } : {}),
     });
   }
   return candidates;
@@ -99,7 +102,7 @@ export function embedSources(directory, tmdbId, episode, extraEmbeds = [], healt
 // every source's subtitles without a second IPC round-trip.
 export function serializeSource(source) {
   if (!source || typeof source !== 'object') return null;
-  const { source: name, domain, providerId, type, tier, height, bitrate, qualityLabel, subtitles } = source;
+  const { source: name, domain, providerId, type, tier, height, bitrate, qualityLabel, audioLanguages, audioLabel, subtitles } = source;
   const result = {
     source: name,
     domain,
@@ -110,21 +113,22 @@ export function serializeSource(source) {
     bitrate: Number(bitrate) || 0,
     qualityLabel,
   };
+  if (Array.isArray(audioLanguages) && audioLanguages.length) result.audioLanguages = audioLanguages;
+  if (audioLabel) result.audioLabel = audioLabel;
   if (Array.isArray(subtitles)) result.subtitles = subtitles;
   return result;
 }
 
 const TIER_RANK = { 'custom-4k': 0, 'custom-dedicated': 1, custom: 2 };
 
-export function rankSources(streams) {
+export function rankSources(streams, { preferredAudio = '' } = {}) {
   const unique = [...new Map(streams.map(stream => [stream.url, stream])).values()];
   return unique.sort((a, b) => {
-    const kindRank = item => item.type === 'site' ? 2 : item.type === 'embed' ? 1 : 0;
     const tierRank = item => TIER_RANK[item.tier] ?? 3;
-    // Measured height first, then measured bitrate: two 1080p streams are not
-    // equal when one carries twelve times the data. Unknown heights (0) stay
-    // behind measured ones instead of borrowing a default resolution.
-    return kindRank(a) - kindRank(b)
+    // Preferred audio language and stream kind first, then measured height and
+    // bitrate: two 1080p streams are not equal when one carries twelve times
+    // the data. Unknown heights (0) stay behind measured ones.
+    return audioSourceTier(a, preferredAudio) - audioSourceTier(b, preferredAudio)
       || (Number(b.height) || 0) - (Number(a.height) || 0)
       || (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0)
       || tierRank(a) - tierRank(b);

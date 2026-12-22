@@ -308,6 +308,22 @@ main {
 @keyframes shimmer { to { background-position: -300% 0; } }
 
 /* Sources */
+.audio-pref-card {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 20px;
+  padding: 14px 18px; margin-bottom: 22px;
+  border-radius: var(--radius); background: var(--layer-alt); border: 1px solid var(--line);
+}
+.audio-pref-copy { display: grid; gap: 3px; min-width: 0; }
+.audio-pref-copy strong { font-size: 14px; font-weight: 700; }
+.audio-pref-copy p { font-size: 12px; color: var(--soft); line-height: 1.45; }
+.audio-pref-control { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.audio-pref-control select {
+  height: 34px; min-width: 190px; padding: 0 10px;
+  border: 1px solid var(--line-strong); border-radius: 7px;
+  background: #1f2430; color: var(--text); font-size: 12.5px; font-weight: 600;
+}
+.audio-pref-saved { min-width: 38px; font-size: 12px; font-weight: 650; color: var(--good); }
+
 .adapter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; margin-bottom: 24px; }
 .adapter-card {
   display: flex; flex-direction: column; gap: 10px; padding: 14px 16px;

@@ -1,7 +1,53 @@
 import { BROWSER_UA, fetchJson, firstText, pickProviderMatch, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { detectAudioLanguageFromText, formatAudioLanguage, normalizeSourceAudioLanguages } from '../ui/audio.js';
 
 const ORIGIN = 'https://cno.to';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
+const ANIPM_EMBED_RE = /^(\/embed\/ani\/[^/]+\/[^/]+\/)(sub|dub)\/?$/i;
+
+function cnoSourceAudio(source) {
+  const channel = String(source?.channel || '').trim().toLowerCase();
+  const note = String(source?.note || '').trim();
+  const label = String(source?.label || '').trim();
+  if (channel === 'dub') return { audioLanguages: ['en'], audioLabel: 'English Dub' };
+  if (channel === 'sub') return { audioLanguages: ['ja'], audioLabel: 'Japanese' };
+  const detected = detectAudioLanguageFromText(note) || detectAudioLanguageFromText(label);
+  if (!detected) return { audioLanguages: [], audioLabel: '' };
+  const isDub = /\bdub(?:bed)?\b/i.test(note) || /\bdub(?:bed)?\b/i.test(label);
+  return {
+    audioLanguages: [detected],
+    audioLabel: detected === 'en' && isDub ? 'English Dub' : formatAudioLanguage(detected),
+  };
+}
+
+function expandAnipmEmbed(safeUrl, source) {
+  let parsed;
+  try { parsed = new URL(safeUrl); } catch { return null; }
+  if (parsed.hostname.toLowerCase().replace(/^www\./, '') !== 'ani.pm') return null;
+  const match = ANIPM_EMBED_RE.exec(parsed.pathname);
+  if (!match) return null;
+  const baseLabel = source.label || 'Anime Player';
+  const makeVariant = (mode, lang, audioLabel) => {
+    const url = new URL(parsed.href);
+    url.pathname = `${match[1]}${mode}`;
+    return {
+      url: url.href,
+      type: 'embed',
+      host: url.hostname,
+      source: `Cno.to (${baseLabel} · ${audioLabel})`,
+      providerId: 'cno',
+      domain: 'cno.to',
+      tier: 'custom-dedicated',
+      height: 0,
+      qualityLabel: 'Embed',
+      audioLanguages: [lang],
+      audioLabel,
+    };
+  };
+  const dub = makeVariant('dub', 'en', 'English Dub');
+  const sub = makeVariant('sub', 'ja', 'Japanese');
+  return match[2].toLowerCase() === 'dub' ? [dub, sub] : [sub, dub];
+}
 
 function tmdbImage(path, size = 'w500') {
   if (!path || typeof path !== 'string') return '';
@@ -164,10 +210,16 @@ export const cnoAdapter = {
       if (!fullUrl) return null;
       const probe = await probeHlsMaster(fullUrl, { headers: HEADERS, timeoutMs: 5000, signal });
       if (!probe.valid) return null;
+      const hinted = cnoSourceAudio(s);
+      const audioLanguages = normalizeSourceAudioLanguages([...(probe.audioLanguages || []), ...hinted.audioLanguages]);
+      const baseLabel = s.label || 'Dedicated';
+      const sourceLabel = hinted.audioLabel && !baseLabel.toLowerCase().includes(hinted.audioLabel.toLowerCase())
+        ? `Cno.to (${baseLabel} · ${hinted.audioLabel})`
+        : `Cno.to (${baseLabel})`;
       return {
         url: fullUrl,
         type: 'hls',
-        source: `Cno.to (${s.label || 'Dedicated'})`,
+        source: sourceLabel,
         providerId: 'cno',
         domain: 'cno.to',
         tier: 'custom-4k',
@@ -179,7 +231,8 @@ export const cnoAdapter = {
         videoRange: probe.videoRange || '',
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
-        audioLanguages: probe.audioLanguages,
+        audioLanguages,
+        ...(hinted.audioLabel ? { audioLabel: hinted.audioLabel } : {}),
         headers: { ...HEADERS, 'User-Agent': BROWSER_UA },
         subtitles: [],
       };
@@ -188,16 +241,25 @@ export const cnoAdapter = {
     const embeds = embedCandidates.flatMap(s => {
       const safe = publicHttpsUrl(s.url);
       if (!safe) return [];
+      const anipmVariants = expandAnipmEmbed(safe, s);
+      if (anipmVariants) return anipmVariants;
+      const hinted = cnoSourceAudio(s);
+      const baseLabel = s.label || 'Player';
+      const sourceLabel = hinted.audioLabel && !baseLabel.toLowerCase().includes(hinted.audioLabel.toLowerCase())
+        ? `Cno.to (${baseLabel} · ${hinted.audioLabel})`
+        : `Cno.to (${baseLabel})`;
       return [{
         url: safe,
         type: 'embed',
         host: new URL(safe).hostname,
-        source: `Cno.to (${s.label || 'Player'})`,
+        source: sourceLabel,
         providerId: 'cno',
         domain: 'cno.to',
         tier: 'custom-dedicated',
         height: 0,
         qualityLabel: 'Embed',
+        ...(hinted.audioLanguages.length ? { audioLanguages: hinted.audioLanguages } : {}),
+        ...(hinted.audioLabel ? { audioLabel: hinted.audioLabel } : {}),
       }];
     });
 

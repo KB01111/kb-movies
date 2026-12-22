@@ -32,6 +32,7 @@ const staticFiles = new Map([
   ['/ui.css', ['src/ui/ui.css', 'text/css']],
   ['/ui.js', ['src/ui/ui.js', 'text/javascript']],
   ['/subtitles.js', ['src/ui/subtitles.js', 'text/javascript']],
+  ['/audio.js', ['src/ui/audio.js', 'text/javascript']],
   ['/hls.js', ['app-build/hls.js', 'text/javascript']],
   ['/icon.svg', ['assets/icon.svg', 'image/svg+xml']],
   ['/icon.png', ['assets/icon.png', 'image/png']],
@@ -60,6 +61,7 @@ async function launch() {
   const { titleId, playbackKey, watched } = await import('./episodes.mjs');
   const { FMHY_PAGE } = await import('./fmhy-directory.mjs');
   const { canCheckAdapter, embedSources, rankSources, serializeSource } = await import('./selection.mjs');
+  const { normalizeAudioPreference } = await import('./ui/audio.js');
   const { findProviderByDomain } = await import('./providers/registry.mjs');
   const { EmbedHealth, EMBED_PROVIDERS, BROWSE_SITES, buildEmbedSources } = await import('./providers/embed-registry.mjs');
   const { fetchSafeBytes, publicHttpsUrl } = await import('./providers/http.mjs');
@@ -593,6 +595,14 @@ async function launch() {
     if (!publicHttps(url)) throw new Error('Invalid external URL.');
     return shell.openExternal(url);
   });
+  const getPreferredAudio = () => normalizeAudioPreference(catalog.getSetting('preferredAudio', 'en'));
+  handle('settings:audio', () => getPreferredAudio());
+  handle('settings:set-audio', lang => {
+    if (typeof lang !== 'string' || lang.length > 32) throw new Error('Invalid audio language');
+    const normalized = normalizeAudioPreference(lang);
+    catalog.setSetting('preferredAudio', normalized);
+    return normalized;
+  });
 
   // Rebuild registry candidates after a bench so the next domain for the same
   // provider becomes selectable without starting a new source search.
@@ -643,6 +653,7 @@ async function launch() {
       }
     }
     const earlySources = [];
+    const preferredAudio = getPreferredAudio();
     const found = await resolver.find(media, directory.items, catalog.probes(), {
       signal: controller.signal,
       onMore: extra => {
@@ -652,7 +663,7 @@ async function launch() {
           return;
         }
         const existingUrls = new Set(active.sources.map(item => item.url));
-        const additions = rankSources(extra.filter(item => item?.url && !existingUrls.has(item.url)));
+        const additions = rankSources(extra.filter(item => item?.url && !existingUrls.has(item.url)), { preferredAudio });
         if (!additions.length) return;
         active.sources.push(...additions);
         if (win && !win.isDestroyed()) {
@@ -677,7 +688,7 @@ async function launch() {
         qualityLabel: 'Provider link',
         url: ref.pageUrl,
       }));
-    const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
+    const sources = rankSources([...direct, ...embeds, ...siteFallbacks], { preferredAudio });
     if (sequence !== requestSequence || controller.signal.aborted) return null;
     const position = catalog.position(id);
     active = { id, sources, media, registryAll, registryShown: registryEmbeds.length };
@@ -749,7 +760,10 @@ async function launch() {
       }
     }
     if (!media || active !== viewing || controller.signal.aborted) return null;
-    const stream = { ...resolver.relayDirectStream({ ...chosen, ...media }), discovered: true };
+    const audioLanguages = Array.isArray(media.audioLanguages) && media.audioLanguages.length
+      ? media.audioLanguages
+      : (Array.isArray(chosen.audioLanguages) ? chosen.audioLanguages : []);
+    const stream = { ...resolver.relayDirectStream({ ...chosen, ...media, audioLanguages }), discovered: true };
     viewing.sources[index] = stream;
     useSubtitleReferences(viewing, stream);
     return stream;

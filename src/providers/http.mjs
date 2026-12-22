@@ -432,7 +432,9 @@ export function parseHlsMaster(manifest) {
       if (better) best = candidate;
       maxHeight = Math.max(maxHeight, height);
     } else if (line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line)) {
-      const lang = /LANGUAGE="([^"]+)"/i.exec(line)?.[1] || /NAME="([^"]+)"/i.exec(line)?.[1];
+      const rawLang = /LANGUAGE="([^"]+)"/i.exec(line)?.[1]?.trim() || '';
+      const rawName = /NAME="([^"]+)"/i.exec(line)?.[1]?.trim() || '';
+      const lang = (rawLang && !/^(?:und|unk|unknown|mul|zxx)$/i.test(rawLang)) ? rawLang : rawName;
       if (lang) audioLanguages.add(lang);
     }
   }

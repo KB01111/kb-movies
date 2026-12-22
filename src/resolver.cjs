@@ -12,6 +12,7 @@ const { resolveDirectStreams } = require('./providers/registry.mjs');
 const { BROWSER_UA, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
 const { createMediaRelay, probePlaylist, readSubtitle } = require('./media-relay.cjs');
 const { isPlayableSource } = require('./playable.cjs');
+const { normalizeSourceAudioLanguages } = require('./ui/audio.js');
 
 const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
 
@@ -150,7 +151,8 @@ async function createResolver({ blocked = () => false } = {}) {
       width: Number(stream.width) || 0,
       qualityLabel: stream.qualityLabel || qualityLabelFor(height),
       codec: stream.codec || '',
-      audioLanguages: Array.isArray(stream.audioLanguages) ? stream.audioLanguages : [],
+      audioLanguages: normalizeSourceAudioLanguages(stream.audioLanguages, stream.audioLabel || ''),
+      ...(stream.audioLabel ? { audioLabel: stream.audioLabel } : {}),
       subtitles,
     };
   }
@@ -239,7 +241,11 @@ async function createResolver({ blocked = () => false } = {}) {
             frameRate: probe?.frameRate || 0,
             videoRange: probe?.videoRange || '',
             codec: probe?.codec || '',
-            audioLanguages: probe?.audioLanguages || [],
+            audioLanguages: normalizeSourceAudioLanguages([
+              ...(Array.isArray(probe?.audioLanguages) ? probe.audioLanguages : []),
+              ...(Array.isArray(stream.audioLanguages) ? stream.audioLanguages : []),
+              ...(stream.language ? [stream.language] : []),
+            ]),
             qualityLabel: probe?.qualityLabel,
             headers: stream.headers,
             subtitles: (stream.subtitles ?? []).map(t => ({

@@ -7,7 +7,7 @@ const agent = new https.Agent({ keepAlive: true, maxSockets: 8, maxTotalSockets:
 const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
 const PLAYLIST_MIME = 'application/vnd.apple.mpegurl';
 const MEDIA_MIME = /^(?:video\/|audio\/|text\/(?:vtt|plain)(?:;|$)|application\/(?:ogg|octet-stream)(?:;|$))/i;
-const SEGMENT_MIME = { aac: 'audio/aac', fmp4: 'video/mp4', mpegts: 'video/mp2t', vtt: 'text/vtt' };
+const SEGMENT_MIME = { aac: 'audio/aac', fmp4: 'video/mp4', m4a: 'audio/mp4', mpegts: 'video/mp2t', vtt: 'text/vtt' };
 const PLAYLIST_TAGS = new Set([
   '#EXT-X-MEDIA', '#EXT-X-I-FRAME-STREAM-INF', '#EXT-X-IMAGE-STREAM-INF', '#EXT-X-RENDITION-REPORT',
 ]);
@@ -73,8 +73,8 @@ function rewritePlaylist(text, parent, relayUrl, format) {
     const url = new URL(uri, parent);
     if (!publicHttpsUrl(url.href)) throw new Error('Playlist contains a non-public media URL');
     if (kind === 'segment') {
-      const ext = /\.(aac|vtt|mp4|m4s)$/i.exec(url.pathname)?.[1]?.toLowerCase();
-      childFormat ??= ext === 'aac' || ext === 'vtt' ? ext : ext ? 'fmp4' : 'mpegts';
+      const ext = /\.(aac|vtt|mp4|m4s|m4a)$/i.exec(url.pathname)?.[1]?.toLowerCase();
+      childFormat ??= ext === 'aac' || ext === 'vtt' || ext === 'm4a' ? ext : ext ? 'fmp4' : 'mpegts';
     }
     return relayUrl(url, childFormat ? { kind, format: childFormat } : { kind });
   };

@@ -1,4 +1,14 @@
 import { estimateSubtitleDelay } from './subtitles.js';
+import {
+  AUDIO_PREFERENCE_OPTIONS,
+  audioSourceTier,
+  formatAudioLanguage,
+  formatAudioTrackLabel,
+  normalizeAudioPreference,
+  normalizeSourceAudioLanguages,
+  preferredAudioTrackIndex,
+  trackAudioLanguage,
+} from './audio.js';
 
 const $ = id => document.getElementById(id);
 const api = window.movies;
@@ -68,6 +78,9 @@ let audioSyncTask;
 let subtitleAudioPersistent;
 const audioSyncAttempted = new WeakSet();
 let qualityPinned = false;
+let audioUserChoice = false;
+let audioPreferenceDirty = false;
+let preferredAudioLang = loadPreferredAudioLang();
 let blockedSourceDomains = loadBlockedSourceDomains();
 let siteState = { open: false, url: '', title: '', loading: false, canGoBack: false, canGoForward: false, blocked: 0, fullscreen: false };
 let playerSeries;
@@ -491,7 +504,38 @@ function showDirectory(directory) {
   const date = new Date(directory.checked || directory.refreshed).toLocaleString();
   const toolbar = element('div', '', 'source-toolbar');
   toolbar.append(filter, element('p', directory.stale ? 'Cached directory' : `Checked ${date}`, 'notice'));
-  content.replaceChildren(heading('Streaming sources', controls, 'h1'), stats, adapterSection, toolbar, chipBar, list);
+
+  const audioCard = element('section', '', 'audio-pref-card');
+  const audioCopy = element('div', '', 'audio-pref-copy');
+  audioCopy.append(
+    element('strong', 'Preferred audio track'),
+    element('p', 'Automatically selects matching audio tracks and dubbed or original sources when available.'),
+  );
+  const audioControl = element('div', '', 'audio-pref-control');
+  const audioPrefSelect = element('select');
+  audioPrefSelect.id = 'preferred-audio-select';
+  audioPrefSelect.setAttribute('aria-label', 'Preferred audio track');
+  const audioOptions = [...AUDIO_PREFERENCE_OPTIONS];
+  if (preferredAudioLang && !audioOptions.some(opt => opt.value === preferredAudioLang)) {
+    audioOptions.push({ value: preferredAudioLang, label: formatAudioLanguage(preferredAudioLang) });
+  }
+  for (const opt of audioOptions) {
+    audioPrefSelect.add(new Option(opt.label, opt.value, false, preferredAudioLang === opt.value));
+  }
+  const audioSaved = element('span', '', 'audio-pref-saved');
+  audioSaved.setAttribute('role', 'status');
+  audioSaved.setAttribute('aria-live', 'polite');
+  let audioSavedTimer;
+  audioPrefSelect.addEventListener('change', async () => {
+    await setPreferredAudioLang(audioPrefSelect.value);
+    audioSaved.textContent = 'Saved';
+    clearTimeout(audioSavedTimer);
+    audioSavedTimer = setTimeout(() => { audioSaved.textContent = ''; }, 1800);
+  });
+  audioControl.append(audioPrefSelect, audioSaved);
+  audioCard.append(audioCopy, audioControl);
+
+  content.replaceChildren(heading('Streaming sources', controls, 'h1'), stats, audioCard, adapterSection, toolbar, chipBar, list);
 
   function filterRows() {
     sourceQuery = filter.value;
@@ -1704,6 +1748,139 @@ function loadOpenSubtitles(state, attempt, fps = 0, reference = '') {
   }).catch(() => {});
 }
 
+function loadPreferredAudioLang() {
+  try {
+    const saved = localStorage.getItem('audio-lang');
+    return normalizeAudioPreference(saved);
+  } catch { return 'en'; }
+}
+
+async function setPreferredAudioLang(lang) {
+  audioPreferenceDirty = true;
+  const normalized = normalizeAudioPreference(lang);
+  preferredAudioLang = normalized;
+  try { localStorage.setItem('audio-lang', normalized); } catch { /* storage unavailable */ }
+  const select = $('preferred-audio-select');
+  if (select && select.value !== normalized) {
+    if (normalized && ![...select.options].some(opt => opt.value === normalized)) {
+      select.add(new Option(formatAudioLanguage(normalized), normalized));
+    }
+    select.value = normalized;
+  }
+  if (typeof api.setAudioPreference === 'function') {
+    try {
+      const stored = await api.setAudioPreference(normalized);
+      if (typeof stored === 'string') preferredAudioLang = normalizeAudioPreference(stored);
+    } catch { /* keep local preference if IPC write fails */ }
+  }
+  return preferredAudioLang;
+}
+
+function autoSelectPreferredAudio(engine) {
+  if (audioUserChoice || !preferredAudioLang) return;
+  if (engine && Array.isArray(engine.audioTracks) && engine.audioTracks.length >= 2) {
+    const match = preferredAudioTrackIndex(engine.audioTracks, preferredAudioLang);
+    if (match >= 0 && match !== engine.audioTrack) engine.audioTrack = match;
+    return;
+  }
+  const nativeTracks = video.audioTracks;
+  if (!engine && nativeTracks && nativeTracks.length >= 2) {
+    const list = Array.from(nativeTracks);
+    const match = preferredAudioTrackIndex(list, preferredAudioLang);
+    if (match >= 0 && !list[match].enabled) {
+      list.forEach((track, i) => { track.enabled = i === match; });
+    }
+  }
+}
+
+function sourceAudioShortLabel(source, lang) {
+  const label = source?.audioLabel || formatAudioLanguage(lang) || 'Audio';
+  const rawName = String(source?.source || '').trim();
+  if (!rawName) return label;
+  const baseName = rawName.replace(/\s*\([^)]*\)\s*$/, '').trim() || rawName;
+  if (rawName.toLowerCase().includes(label.toLowerCase())) return `${label} · ${baseName}`;
+  return `${label} · ${rawName}`;
+}
+
+function syncAudioOptions() {
+  const state = playback;
+  if (!state || state.exhausted || video.hidden) {
+    audioSelect.replaceChildren();
+    audioSelect.disabled = true;
+    audioLabel.hidden = true;
+    return;
+  }
+  const currentSource = state.candidates[state.index];
+  const options = [];
+  const embeddedLangs = new Set();
+  let selectedValue = '';
+
+  if (hls && Array.isArray(hls.audioTracks) && hls.audioTracks.length > 0) {
+    const activeTrack = Math.max(0, hls.audioTrack);
+    hls.audioTracks.forEach((track, idx) => {
+      const value = `hls:${idx}`;
+      options.push(new Option(formatAudioTrackLabel(track, idx), value));
+      const lang = trackAudioLanguage(track);
+      if (lang) embeddedLangs.add(lang);
+      if (idx === activeTrack) selectedValue = value;
+    });
+  } else if (video.audioTracks && video.audioTracks.length > 0) {
+    const list = Array.from(video.audioTracks);
+    let activeTrack = list.findIndex(track => track.enabled);
+    if (activeTrack < 0) activeTrack = 0;
+    list.forEach((track, idx) => {
+      const value = `native:${idx}`;
+      options.push(new Option(formatAudioTrackLabel(track, idx), value));
+      const lang = trackAudioLanguage(track);
+      if (lang) embeddedLangs.add(lang);
+      if (idx === activeTrack) selectedValue = value;
+    });
+  }
+
+  const currentLangs = normalizeSourceAudioLanguages(currentSource?.audioLanguages, currentSource?.audioLabel || '');
+  if (!options.length && currentLangs.length) {
+    const label = currentSource?.audioLabel || currentLangs.map(formatAudioLanguage).join(' / ');
+    options.push(new Option(label, 'current'));
+    selectedValue = 'current';
+    for (const lang of currentLangs) embeddedLangs.add(lang);
+  }
+
+  // Expose other unblocked, non-failed sources that offer a distinct audio language
+  // (e.g., English Dub vs Japanese Sub on anime embeds/servers).
+  const altByLang = new Map();
+  state.candidates.forEach((candidate, idx) => {
+    if (idx === state.index || state.failed.has(idx) || isBlockedSource(candidate)) return;
+    const langs = normalizeSourceAudioLanguages(candidate.audioLanguages, candidate.audioLabel || '');
+    for (const lang of langs) {
+      if (embeddedLangs.has(lang)) continue;
+      const existing = altByLang.get(lang);
+      if (!existing || isBetterSource(candidate, state.candidates[existing])) {
+        altByLang.set(lang, idx);
+      }
+    }
+  });
+
+  if (altByLang.size > 0) {
+    if (!options.length) {
+      options.push(new Option('Default', 'current'));
+      selectedValue = 'current';
+    }
+    const sortedAlts = [...altByLang.entries()].sort((a, b) => {
+      const aPref = a[0] === preferredAudioLang ? 0 : 1;
+      const bPref = b[0] === preferredAudioLang ? 0 : 1;
+      return aPref - bPref || formatAudioLanguage(a[0]).localeCompare(formatAudioLanguage(b[0]));
+    });
+    for (const [lang, idx] of sortedAlts) {
+      options.push(new Option(sourceAudioShortLabel(state.candidates[idx], lang), `source:${idx}`));
+    }
+  }
+
+  audioSelect.replaceChildren(...options);
+  if (selectedValue) audioSelect.value = selectedValue;
+  audioSelect.disabled = options.length < 2;
+  audioLabel.hidden = options.length === 0;
+}
+
 // Blocked sources stay listed but are skipped by automatic selection. The list
 // is per domain so a bad host does not have to be re-blocked for every title.
 function loadBlockedSourceDomains() {
@@ -1755,17 +1932,20 @@ function syncSourceOptions(selectedIndex) {
 function formatSourceOption(source) {
   const quality = source.height ? formatQuality(source.height) : (source.qualityLabel || source.domain || 'Adaptive');
   const bitrate = Number(source.bitrate) || 0;
-  return `${source.source} · ${quality}${bitrate >= 1_000_000 ? ` · ${(bitrate / 1_000_000).toFixed(1)} Mbps` : ''}`;
+  const langs = normalizeSourceAudioLanguages(source.audioLanguages, source.audioLabel || '');
+  const primaryLabel = source.audioLabel || (langs[0] ? formatAudioLanguage(langs[0]) : '');
+  const alreadyNamed = primaryLabel && String(source.source || '').toLowerCase().includes(primaryLabel.toLowerCase());
+  const audioTag = langs.length && !alreadyNamed ? ` · ${langs.map(code => code.toUpperCase()).join('/')}` : '';
+  return `${source.source} · ${quality}${bitrate >= 1_000_000 ? ` · ${(bitrate / 1_000_000).toFixed(1)} Mbps` : ''}${audioTag}`;
 }
 
-// Mirrors the resolver's ordering — direct before embed before provider page,
-// then measured resolution, then tier — so a source that arrives mid-connect can
-// be compared with the one the player is already trying.
-const SOURCE_KIND_RANK = { hls: 0, file: 0, embed: 1, site: 2 };
+// Mirrors the resolver's ordering — preferred audio & direct before embed
+// before provider page, then measured resolution, then tier — so a source that
+// arrives mid-connect can be compared with the one the player is already trying.
 const SOURCE_TIER_RANK = { 'custom-4k': 0, 'custom-dedicated': 1, custom: 2 };
 function sourceRank(source) {
   return [
-    SOURCE_KIND_RANK[source?.type] ?? 0,
+    audioSourceTier(source, preferredAudioLang),
     -(Number(source?.height) || 0),
     -(Number(source?.bitrate) || 0),
     SOURCE_TIER_RANK[source?.tier] ?? 3,
@@ -1804,7 +1984,9 @@ function resetVideo() {
   qualityPinned = false;
   sourceBlock.disabled = true;
   audioSelect.replaceChildren();
+  audioSelect.disabled = true;
   audioLabel.hidden = true;
+  audioUserChoice = false;
   speedSelect.value = '1';
   speedLabel.hidden = true;
 }
@@ -1915,6 +2097,7 @@ async function selectSource(state, index, { upgrade = false, fallback = false } 
     video.hidden = false;
     speedLabel.hidden = false;
     setupSubtitles(candidateSubtitleTracks(state, index));
+    syncAudioOptions();
     if (candidate.type === 'hls') {
       if (!window.Hls.isSupported()) throw new Error('HLS is unsupported.');
       const engine = new window.Hls({
@@ -1927,15 +2110,8 @@ async function selectSource(state, index, { upgrade = false, fallback = false } 
       let mediaRecoveries = 0;
       const syncAudioTracks = () => {
         if (!current() || engine !== hls) return;
-        if (engine.audioTracks.length < 2) {
-          audioLabel.hidden = true;
-          return;
-        }
-        audioSelect.replaceChildren(...engine.audioTracks.map((t, i) =>
-          new Option(t.name || t.lang || `Track ${i + 1}`, String(i))
-        ));
-        audioSelect.value = String(Math.max(0, engine.audioTrack));
-        audioLabel.hidden = false;
+        autoSelectPreferredAudio(engine);
+        syncAudioOptions();
       };
       engine.on(window.Hls.Events.MANIFEST_PARSED, (_event, data) => {
         if (!current() || engine !== hls) return;
@@ -1965,6 +2141,10 @@ async function selectSource(state, index, { upgrade = false, fallback = false } 
         void video.play().catch(() => {});
       });
       engine.on(window.Hls.Events.AUDIO_TRACKS_UPDATED, syncAudioTracks);
+      engine.on(window.Hls.Events.AUDIO_TRACK_SWITCHED, () => {
+        if (!current() || engine !== hls) return;
+        syncAudioOptions();
+      });
       engine.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
         // Hls.js applies its default and creates the text tracks after this event.
         queueMicrotask(() => {
@@ -2441,7 +2621,42 @@ subtitleSelect.addEventListener('change', () => {
   }
 });
 audioSelect.addEventListener('change', () => {
-  if (hls) hls.audioTrack = Number(audioSelect.value);
+  const value = audioSelect.value;
+  if (value.startsWith('hls:')) {
+    const idx = Number(value.slice(4));
+    if (hls && Number.isInteger(idx) && idx >= 0 && idx < hls.audioTracks.length) {
+      audioUserChoice = true;
+      hls.audioTrack = idx;
+      const track = hls.audioTracks[idx];
+      const label = formatAudioTrackLabel(track, idx);
+      const lang = trackAudioLanguage(track);
+      if (lang) void setPreferredAudioLang(lang);
+      showOsd(`Audio: ${label}`);
+    }
+  } else if (value.startsWith('native:')) {
+    const idx = Number(value.slice(7));
+    const tracks = video.audioTracks;
+    if (tracks && Number.isInteger(idx) && idx >= 0 && idx < tracks.length) {
+      audioUserChoice = true;
+      for (let i = 0; i < tracks.length; i += 1) tracks[i].enabled = i === idx;
+      const track = tracks[idx];
+      const label = formatAudioTrackLabel(track, idx);
+      const lang = trackAudioLanguage(track);
+      if (lang) void setPreferredAudioLang(lang);
+      showOsd(`Audio: ${label}`);
+    }
+  } else if (value.startsWith('source:')) {
+    const idx = Number(value.slice(7));
+    const state = playback;
+    const candidate = state?.candidates[idx];
+    if (state && candidate && idx !== state.index) {
+      const langs = normalizeSourceAudioLanguages(candidate.audioLanguages, candidate.audioLabel || '');
+      if (langs.length === 1) void setPreferredAudioLang(langs[0]);
+      state.manualSelection = true;
+      showOsd(`Audio: ${candidate.audioLabel || formatAudioLanguage(langs[0]) || candidate.source}`);
+      void selectSource(state, idx, { upgrade: state.started });
+    }
+  }
 });
 subtitleDelayLabel.querySelectorAll('[data-delay]').forEach(node => {
   node.addEventListener('click', () => adjustSubtitleDelay(Number(node.dataset.delay)));
@@ -2463,6 +2678,7 @@ sourceBlock.addEventListener('click', () => {
   else blockedSourceDomains.add(domain);
   saveBlockedSourceDomains();
   syncSourceOptions(index);
+  syncAudioOptions();
   const blocked = blockedSourceDomains.has(domain);
   showOsd(blocked ? `Blocked ${domain}` : `Unblocked ${domain}`);
   if (blocked) {
@@ -2528,7 +2744,11 @@ video.addEventListener('loadedmetadata', () => {
   } else if (seconds > 10 && seconds < video.duration - 30) {
     video.currentTime = seconds;
   }
-  if (playback && candidate && candidate.type !== 'hls') loadOpenSubtitles(playback, playback.attempt, 0);
+  if (playback && candidate && candidate.type !== 'hls') {
+    autoSelectPreferredAudio(null);
+    syncAudioOptions();
+    loadOpenSubtitles(playback, playback.attempt, 0);
+  }
 });
 for (const event of ['addtrack', 'removetrack', 'change']) {
   video.textTracks.addEventListener(event, () => {
@@ -2637,6 +2857,7 @@ api.onSources?.(payload => {
   syncSourceBlockButton();
   if (!video.hidden) {
     appendSubtitleTracks(candidateSubtitleTracks(playback, playback.index), { autoSelect: false });
+    syncAudioOptions();
   }
   const appendedBest = bestRemainingIndex(playback, startIndex);
   if (needsSource(playback)) {
@@ -2671,10 +2892,17 @@ function maybeUpgradeSource(state) {
     : (Number(video.videoHeight) || Number(current.height) || 0);
   const candidateHeight = Number(candidate.height) || 0;
   const candidateBitrate = Number(candidate.bitrate) || 0;
-  const better = candidateHeight > currentCeiling
+  const currentAudioTier = audioSourceTier(current, preferredAudioLang);
+  const candidateAudioTier = audioSourceTier(candidate, preferredAudioLang);
+  const betterAudio = candidateAudioTier < currentAudioTier;
+  const worseAudio = candidateAudioTier > currentAudioTier;
+  const better = !worseAudio && (
+    betterAudio
+    || candidateHeight > currentCeiling
     || (candidateHeight === currentCeiling && currentCeiling > 0
       && candidateBitrate > (Number(current.bitrate) || 0))
-    || (!state.started && isBetterSource(candidate, current));
+    || (!state.started && isBetterSource(candidate, current))
+  );
   if (better || isBlockedSource(current)) void selectSource(state, index, { upgrade: state.started });
 }
 
@@ -2731,6 +2959,21 @@ if (typeof api.appInfo === 'function') {
   void api.appInfo().then(info => {
     if (info?.version) $('app-version').textContent = `v${info.version}`;
     if (info?.update && info.update.status !== 'idle') renderUpdateState(info.update);
+  }).catch(() => {});
+}
+
+if (typeof api.audioPreference === 'function') {
+  void api.audioPreference().then(saved => {
+    if (audioPreferenceDirty || typeof saved !== 'string') return;
+    preferredAudioLang = normalizeAudioPreference(saved);
+    try { localStorage.setItem('audio-lang', preferredAudioLang); } catch { /* storage unavailable */ }
+    const select = $('preferred-audio-select');
+    if (select) {
+      if (preferredAudioLang && ![...select.options].some(opt => opt.value === preferredAudioLang)) {
+        select.add(new Option(formatAudioLanguage(preferredAudioLang), preferredAudioLang));
+      }
+      select.value = preferredAudioLang;
+    }
   }).catch(() => {});
 }
 
