@@ -93,6 +93,17 @@ for (const [code, aliases] of Object.entries(AUDIO_LANGUAGE_ALIASES)) {
   for (const alias of aliases) ALIAS_TO_CODE.set(alias, code);
 }
 
+const LANGUAGE_WORD = `(?<![\\p{L}])(?:${[...ALIAS_TO_CODE.keys()].join('|')})(?![\\p{L}])`;
+const SUBTITLE_MARKER = '\\b(?:burned[- ]in\\s+)?(?:subtitles?|subs|(?:closed\\s+)?captions?)\\b';
+const LANGUAGE_SEPARATOR = '(?:\\s*[,/&+]\\s*|\\s+and\\s+)';
+const LANGUAGES_BEFORE_SUBTITLES = new RegExp(
+  `${LANGUAGE_WORD}(?:${LANGUAGE_SEPARATOR}${LANGUAGE_WORD})*\\s+${SUBTITLE_MARKER}`, 'giu',
+);
+const SUBTITLE_LANGUAGE = `${LANGUAGE_WORD}(?!\\s+(?:audio|dub(?:bed)?)\\b)`;
+const LANGUAGES_AFTER_SUBTITLES = new RegExp(
+  `${SUBTITLE_MARKER}(?:\\s*:\\s*|\\s+in\\s+)${SUBTITLE_LANGUAGE}(?:${LANGUAGE_SEPARATOR}${SUBTITLE_LANGUAGE})*`, 'giu',
+);
+
 const NAME_MATCHERS = Object.entries(AUDIO_LANGUAGE_ALIASES).map(([code, aliases]) => ({
   code,
   patterns: aliases
@@ -121,7 +132,9 @@ export function normalizeAudioPreference(value) {
 }
 
 export function detectAudioLanguageFromText(text) {
-  const raw = String(text ?? '').trim();
+  const raw = String(text ?? '').trim()
+    .replace(LANGUAGES_BEFORE_SUBTITLES, ' ')
+    .replace(LANGUAGES_AFTER_SUBTITLES, ' ');
   if (!raw) return '';
   for (const { code, patterns } of NAME_MATCHERS) {
     if (patterns.some(pattern => pattern.test(raw))) return code;
@@ -131,7 +144,7 @@ export function detectAudioLanguageFromText(text) {
   if (/\bjpn\b/.test(lower)) return 'ja';
   // Only infer English/Japanese from standalone "dub"/"sub" tokens when not
   // talking about subtitles or burned-in captions.
-  const withoutSubtitles = lower.replace(/\b(?:burned[- ]in\s+)?subtitles?\b/g, ' ');
+  const withoutSubtitles = lower.replace(new RegExp(SUBTITLE_MARKER, 'g'), ' ');
   if (/\bdub(?:bed)?\b/.test(withoutSubtitles) && !/\bsub(?:bed)?\b/.test(withoutSubtitles)) return 'en';
   if (/\bsub(?:bed)?\b/.test(withoutSubtitles) && !/\bdub(?:bed)?\b/.test(withoutSubtitles)) return 'ja';
   return '';

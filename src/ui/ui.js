@@ -1794,7 +1794,8 @@ function autoSelectPreferredAudio(engine) {
 }
 
 function sourceAudioShortLabel(source, lang) {
-  const label = source?.audioLabel || formatAudioLanguage(lang) || 'Audio';
+  const langs = normalizeSourceAudioLanguages(source.audioLanguages, source.audioLabel || '');
+  const label = (langs.length === 1 && source.audioLabel) || formatAudioLanguage(lang) || 'Audio';
   const rawName = String(source?.source || '').trim();
   if (!rawName) return label;
   const baseName = rawName.replace(/\s*\([^)]*\)\s*$/, '').trim() || rawName;
@@ -1854,7 +1855,7 @@ function syncAudioOptions() {
     for (const lang of langs) {
       if (embeddedLangs.has(lang)) continue;
       const existing = altByLang.get(lang);
-      if (!existing || isBetterSource(candidate, state.candidates[existing])) {
+      if (existing === undefined || isBetterSource(candidate, state.candidates[existing])) {
         altByLang.set(lang, idx);
       }
     }
@@ -1871,7 +1872,7 @@ function syncAudioOptions() {
       return aPref - bPref || formatAudioLanguage(a[0]).localeCompare(formatAudioLanguage(b[0]));
     });
     for (const [lang, idx] of sortedAlts) {
-      options.push(new Option(sourceAudioShortLabel(state.candidates[idx], lang), `source:${idx}`));
+      options.push(new Option(sourceAudioShortLabel(state.candidates[idx], lang), `source:${idx}:${lang}`));
     }
   }
 
@@ -2646,14 +2647,17 @@ audioSelect.addEventListener('change', () => {
       showOsd(`Audio: ${label}`);
     }
   } else if (value.startsWith('source:')) {
-    const idx = Number(value.slice(7));
+    const [, index, lang] = value.split(':');
+    const idx = Number(index);
     const state = playback;
     const candidate = state?.candidates[idx];
     if (state && candidate && idx !== state.index) {
       const langs = normalizeSourceAudioLanguages(candidate.audioLanguages, candidate.audioLabel || '');
-      if (langs.length === 1) void setPreferredAudioLang(langs[0]);
+      if (!langs.includes(lang)) return;
+      void setPreferredAudioLang(lang);
       state.manualSelection = true;
-      showOsd(`Audio: ${candidate.audioLabel || formatAudioLanguage(langs[0]) || candidate.source}`);
+      const label = (langs.length === 1 && candidate.audioLabel) || formatAudioLanguage(lang);
+      showOsd(`Audio: ${label}`);
       void selectSource(state, idx, { upgrade: state.started });
     }
   }

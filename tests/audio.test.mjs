@@ -51,6 +51,10 @@ test('detectAudioLanguageFromText extracts dub/sub and language hints without fa
   assert.equal(detectAudioLanguageFromText('Japanese audio'), 'ja');
   assert.equal(detectAudioLanguageFromText('Japanese audio, subtitles burned in'), 'ja');
   assert.equal(detectAudioLanguageFromText('English dub, subtitles burned in'), 'en');
+  assert.equal(detectAudioLanguageFromText('Japanese audio with English subtitles'), 'ja');
+  assert.equal(detectAudioLanguageFromText('English subtitles only'), '');
+  assert.equal(detectAudioLanguageFromText('ENG / Spanish burned-in subtitles'), '');
+  assert.equal(detectAudioLanguageFromText('Subtitles: Japanese, English dub'), 'en');
   assert.equal(detectAudioLanguageFromText('Sub, dub and burned-in subtitles'), '');
   assert.equal(detectAudioLanguageFromText('Burned-in subtitles only'), '');
   assert.equal(detectAudioLanguageFromText('Dub'), 'en');
@@ -76,6 +80,12 @@ test('preferredAudioTrackIndex picks the matching non-descriptive track and resp
   assert.equal(formatAudioTrackLabel({ lang: 'en', name: 'English' }, 2), 'English');
   assert.equal(formatAudioTrackLabel({ lang: 'und', name: 'Japanese (Original)' }, 0), 'Japanese (Original)');
   assert.equal(trackAudioLanguage({ lang: 'und', name: 'Japanese (Original)' }), 'ja');
+  const unlabeledTracks = [
+    { lang: 'und', name: 'English subtitles only' },
+    { lang: 'und', name: 'Japanese audio with English subtitles' },
+  ];
+  assert.equal(preferredAudioTrackIndex(unlabeledTracks, 'en'), -1);
+  assert.equal(preferredAudioTrackIndex(unlabeledTracks, 'ja'), 1);
 });
 
 test('rankSources prefers matching audio language without pushing foreign direct streams behind unknown embeds', () => {
@@ -138,8 +148,7 @@ test('cnoAdapter expands ani.pm anime embeds into English Dub and Japanese varia
             kind: 'hls',
             label: 'Server 18',
             url: '/api/s/18/tv/289324/1/1',
-            note: 'Japanese audio',
-            channel: 'sub',
+            note: 'Japanese audio with English subtitles',
           },
           {
             kind: 'hls',
