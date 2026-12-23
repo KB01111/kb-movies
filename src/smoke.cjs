@@ -4,6 +4,13 @@ async function smokeTest({ contents, catalog, resolver, live, series, matchesFil
   const evaluate = script => contents.executeJavaScript(script);
   assert.equal(await evaluate('typeof window.movies?.browse'), 'function');
   assert.equal(await evaluate('typeof window.movies?.subtitles'), 'function');
+  assert.equal(await evaluate('typeof window.movies?.audioPreference'), 'function');
+  assert.equal(await evaluate('typeof window.movies?.setAudioPreference'), 'function');
+  assert.equal(await evaluate('window.movies.audioPreference()'), 'en');
+  assert.equal(await evaluate("window.movies.setAudioPreference('ja')"), 'ja');
+  assert.equal(await evaluate('window.movies.audioPreference()'), 'ja');
+  assert.equal(await evaluate("window.movies.setAudioPreference('')"), '');
+  assert.equal(await evaluate("window.movies.setAudioPreference('en')"), 'en');
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof Hls'), 'function');
   assert.equal(matchesFilter({

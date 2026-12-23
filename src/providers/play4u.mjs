@@ -1,4 +1,5 @@
 import { BROWSER_UA, fetchJson, fetchText, firstText, pickProviderMatch, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { formatAudioLanguage, normalizeSourceAudioLanguages } from '../ui/audio.js';
 
 const ORIGIN = 'https://play4u.org';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -216,6 +217,11 @@ export const play4uAdapter = {
     const streams = await Promise.all(hlsCandidates.map(async ({ stream, hlsUrl }) => {
       const probe = await probeHlsMaster(hlsUrl, { headers: HEADERS, timeoutMs: 5500, signal });
       if (!probe.valid) return null;
+      const audioLanguages = normalizeSourceAudioLanguages(
+        [...(probe.audioLanguages || []), stream.lang, stream.language, stream.audio].filter(Boolean),
+        stream.label || '',
+      );
+      const audioLabel = audioLanguages.length === 1 ? formatAudioLanguage(audioLanguages[0]) : '';
       return {
         url: hlsUrl,
         type: 'hls',
@@ -231,7 +237,8 @@ export const play4uAdapter = {
         videoRange: probe.videoRange || '',
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
-        audioLanguages: probe.audioLanguages,
+        audioLanguages,
+        ...(audioLabel ? { audioLabel } : {}),
         headers: { ...HEADERS, 'User-Agent': BROWSER_UA },
         subtitles,
       };
