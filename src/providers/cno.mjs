@@ -232,7 +232,7 @@ export const cnoAdapter = {
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
         audioLanguages,
-        ...(hinted.audioLabel ? { audioLabel: hinted.audioLabel } : {}),
+...(hinted.audioLabel && audioLanguages.length === 1 ? { audioLabel: hinted.audioLabel } : {}),
         headers: { ...HEADERS, 'User-Agent': BROWSER_UA },
         subtitles: [],
       };
