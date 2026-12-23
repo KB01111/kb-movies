@@ -90,6 +90,7 @@ export function embedSources(directory, tmdbId, episode, extraEmbeds = [], healt
       height: 0,
       source: extra.source || extra.host,
       url: extra.url,
+      ...(extra.referer ? { referer: extra.referer } : {}),
       ...(Array.isArray(extra.audioLanguages) && extra.audioLanguages.length ? { audioLanguages: extra.audioLanguages } : {}),
       ...(extra.audioLabel ? { audioLabel: extra.audioLabel } : {}),
     });

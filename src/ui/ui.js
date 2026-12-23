@@ -1838,22 +1838,28 @@ function syncAudioOptions() {
     });
   }
 
+  const hasContainerTracks = options.length > 0;
   const currentLangs = normalizeSourceAudioLanguages(currentSource?.audioLanguages, currentSource?.audioLabel || '');
   if (!options.length && currentLangs.length) {
     const label = currentSource?.audioLabel || currentLangs.map(formatAudioLanguage).join(' / ');
     options.push(new Option(label, 'current'));
     selectedValue = 'current';
-    for (const lang of currentLangs) embeddedLangs.add(lang);
+    if (currentSource?.audioLabel) {
+      for (const lang of currentLangs) embeddedLangs.add(lang);
+    }
   }
 
   // Expose other unblocked, non-failed sources that offer a distinct audio language
-  // (e.g., English Dub vs Japanese Sub on anime embeds/servers).
+  // (e.g., English Dub vs Japanese Sub on anime embeds/servers) — and when the
+  // active stream has no real container audio tracks, still expose explicit dubbed
+  // or labeled alternatives so the viewer can switch away from a mislabeled track.
   const altByLang = new Map();
   state.candidates.forEach((candidate, idx) => {
     if (idx === state.index || state.failed.has(idx) || isBlockedSource(candidate)) return;
     const langs = normalizeSourceAudioLanguages(candidate.audioLanguages, candidate.audioLabel || '');
     for (const lang of langs) {
       if (embeddedLangs.has(lang)) continue;
+      if (!hasContainerTracks && currentLangs.includes(lang) && !candidate.audioLabel) continue;
       const existing = altByLang.get(lang);
       if (existing === undefined || isBetterSource(candidate, state.candidates[existing])) {
         altByLang.set(lang, idx);
@@ -2010,9 +2016,21 @@ function exhaustPlayback(state) {
   resetVideo();
   const blockedRemaining = state.candidates.some((source, position) =>
     !state.failed.has(position) && isBlockedSource(source));
+  const actions = element('div', '', 'actions');
+  actions.style.marginTop = '4px';
+  actions.append(button('Retry sources', () => {
+    if (playback !== state) return;
+    void play(state.movie, state.episode);
+  }, 'control', 'refresh'));
+  const siteRef = (state.movie?.providers || []).find(p => p?.pageUrl);
+  if (siteRef?.pageUrl) {
+    actions.append(button(`Open on ${siteRef.name || siteRef.id}`, () => {
+      void openInAppSite(siteRef.pageUrl, siteRef.name || state.movie.title);
+    }, 'primary', 'globe'));
+  }
   playerStatus('No playable stream', blockedRemaining
     ? 'Every remaining source is blocked. Unblock a source to try it again.'
-    : 'All sources checked so far did not provide a stream the player could open.', false);
+    : 'All sources checked so far did not provide a stream the player could open.', false, actions);
 }
 
 function advance(state, index) {
@@ -2521,6 +2539,11 @@ window.addEventListener('keydown', event => {
       applySubtitleSelection(nextIndex);
       showOsd(nextIndex >= 0 ? `Subtitles: ${video.textTracks[nextIndex].label || 'On'}` : 'Subtitles: Off');
     }
+  } else if (key === 'a' && !audioLabel.hidden && !audioSelect.disabled && audioSelect.options.length > 1) {
+    event.preventDefault();
+    const nextIdx = (audioSelect.selectedIndex + 1) % audioSelect.options.length;
+    audioSelect.selectedIndex = nextIdx;
+    audioSelect.dispatchEvent(new Event('change'));
   } else if ((key === '[' || key === ']') && !subtitleDelayLabel.hidden) {
     event.preventDefault();
     adjustSubtitleDelay(key === '[' ? -0.1 : 0.1);
@@ -2686,9 +2709,13 @@ sourceBlock.addEventListener('click', () => {
   const blocked = blockedSourceDomains.has(domain);
   showOsd(blocked ? `Blocked ${domain}` : `Unblocked ${domain}`);
   if (blocked) {
-    const next = state.candidates.findIndex((item, position) =>
-      position !== index && !isBlockedSource(item) && !state.failed.has(position));
-    if (next >= 0) void selectSource(state, next);
+    const next = bestRemainingIndex(state);
+    if (next >= 0) {
+      state.manualSelection = false;
+      void selectSource(state, next, { fallback: true });
+    } else {
+      requestMoreSources(state);
+    }
   }
 });
 speedSelect.addEventListener('change', () => {

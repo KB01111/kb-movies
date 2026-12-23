@@ -763,7 +763,11 @@ async function launch() {
     const audioLanguages = Array.isArray(media.audioLanguages) && media.audioLanguages.length
       ? media.audioLanguages
       : (Array.isArray(chosen.audioLanguages) ? chosen.audioLanguages : []);
-    const stream = { ...resolver.relayDirectStream({ ...chosen, ...media, audioLanguages }), discovered: true };
+    const audioLabel = chosen.audioLabel && audioLanguages.length <= 1 ? chosen.audioLabel : '';
+    const stream = {
+      ...resolver.relayDirectStream({ ...chosen, ...media, audioLanguages, ...(audioLabel ? { audioLabel } : {}) }),
+      discovered: true,
+    };
     viewing.sources[index] = stream;
     useSubtitleReferences(viewing, stream);
     return stream;

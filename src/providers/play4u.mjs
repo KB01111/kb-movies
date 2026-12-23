@@ -208,17 +208,37 @@ export const play4uAdapter = {
       }
     }
 
+    const declaredLanguages = (stream) => (Array.isArray(stream?.languages) ? stream.languages : [])
+      .map(entry => (typeof entry === 'string' ? entry : (entry?.code || entry?.name || '')))
+      .filter(Boolean);
+
     const hlsCandidates = playData.streams
       .slice(0, 4)
       .map(stream => ({ stream, hlsUrl: unsealPlay4u(stream?.m3u8_url, sealKey) }))
       .filter(entry => Boolean(entry.hlsUrl));
-    if (!hlsCandidates.length) return [];
+
+    if (!hlsCandidates.length) {
+      const embedUrl = publicHttpsUrl(playData.embed_url);
+      if (!embedUrl) return [];
+      return [{
+        url: embedUrl,
+        type: 'embed',
+        host: new URL(embedUrl).hostname,
+        source: 'Play4u (Player)',
+        providerId: 'play4u',
+        domain: 'play4u.org',
+        referer: `${ORIGIN}/`,
+        tier: 'custom-dedicated',
+        height: 0,
+        qualityLabel: 'Embed',
+      }];
+    }
 
     const streams = await Promise.all(hlsCandidates.map(async ({ stream, hlsUrl }) => {
       const probe = await probeHlsMaster(hlsUrl, { headers: HEADERS, timeoutMs: 5500, signal });
       if (!probe.valid) return null;
       const audioLanguages = normalizeSourceAudioLanguages(
-        [...(probe.audioLanguages || []), stream.lang, stream.language, stream.audio].filter(Boolean),
+        [...(probe.audioLanguages || []), ...declaredLanguages(stream), stream.lang, stream.language, stream.audio].filter(Boolean),
         stream.label || '',
       );
       const audioLabel = audioLanguages.length === 1 ? formatAudioLanguage(audioLanguages[0]) : '';
