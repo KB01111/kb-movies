@@ -723,3 +723,37 @@ test('bingebangAdapter.search uses JSON search API and play4uAdapter.details rea
     season: 1, episode: 1, title: 'Pilot', overview: '', thumbnail: '', released: '2024-04-25',
   });
 });
+
+test('play4uAdapter.resolve falls back to embed_url when direct m3u8_url is absent and parses stream.languages', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href === 'https://play4u.org/watch/tt1375666') {
+      return new Response(`<script>window.__PA_PLAY__ = ${JSON.stringify({
+        ok: true,
+        embed_url: 'https://play4u.org/tt1375666',
+        streams: [{ id: 1, m3u8_url: '', languages: [{ code: 'en', name: 'English' }, { code: 'hi', name: 'Hindi' }] }],
+      })};</script>`, { status: 200 });
+    }
+    if (href === 'https://play4u.org/watch/tt0133093') {
+      return new Response(`<script>window.__PA_PLAY__ = ${JSON.stringify({
+        ok: true,
+        streams: [{ id: 2, label: 'Multi', m3u8_url: 'https://cdn.example.com/matrix.m3u8', languages: [{ code: 'en' }, { code: 'es' }] }],
+      })};</script>`, { status: 200 });
+    }
+    if (href === 'https://cdn.example.com/matrix.m3u8') {
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n/1080.m3u8', { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const embedFallback = await play4uAdapter.resolve({ title: { id: 'tt1375666', title: 'Inception' } });
+  assert.equal(embedFallback.length, 1);
+  assert.equal(embedFallback[0].type, 'embed');
+  assert.equal(embedFallback[0].url, 'https://play4u.org/tt1375666');
+  assert.equal(embedFallback[0].referer, 'https://play4u.org/');
+
+  const directMulti = await play4uAdapter.resolve({ title: { id: 'tt0133093', title: 'The Matrix' } });
+  assert.equal(directMulti.length, 1);
+  assert.equal(directMulti[0].type, 'hls');
+  assert.deepEqual(directMulti[0].audioLanguages, ['en', 'es']);
+});
