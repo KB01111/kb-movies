@@ -1936,7 +1936,7 @@ function formatSourceOption(source) {
   const langs = normalizeSourceAudioLanguages(source.audioLanguages, source.audioLabel || '');
   const primaryLabel = source.audioLabel || (langs[0] ? formatAudioLanguage(langs[0]) : '');
   const alreadyNamed = primaryLabel && String(source.source || '').toLowerCase().includes(primaryLabel.toLowerCase());
-  const audioTag = langs.length && !alreadyNamed ? ` · ${langs.map(code => code.toUpperCase()).join('/')}` : '';
+const audioTag = langs.length && (langs.length > 1 || !alreadyNamed) ? ` · ${langs.map(code => code.toUpperCase()).join('/')}` : '';
   return `${source.source} · ${quality}${bitrate >= 1_000_000 ? ` · ${(bitrate / 1_000_000).toFixed(1)} Mbps` : ''}${audioTag}`;
 }
 
