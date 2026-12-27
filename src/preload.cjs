@@ -1,4 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
+const { exposeClerkBridge } = require('@clerk/electron/preload');
+
+exposeClerkBridge();
 
 function subscribe(channel, callback) {
   const listener = (_event, payload) => callback(payload);
@@ -7,6 +10,9 @@ function subscribe(channel, callback) {
 }
 
 contextBridge.exposeInMainWorld('movies', {
+  authConfig: () => ipcRenderer.invoke('auth:config'),
+  setUser: id => ipcRenderer.invoke('auth:set-user', id),
+  reloadApp: () => ipcRenderer.invoke('auth:reload'),
   browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
   browseCatalog: opts => ipcRenderer.invoke('browse:catalog', opts),
   searchLocal: opts => ipcRenderer.invoke('search:local', opts),

@@ -437,6 +437,49 @@ test('flicx search keeps only matching titles and resolves relative posters', as
   }
 });
 
+test('connector searches find The Continental from its full subtitle title or its short title', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async url => {
+      const href = String(url);
+      if (href.includes('fli.cx/search')) {
+        return new Response(`<html>
+          <a href="/tv/the-continental-2023"><img alt="The Continental" src="/images/continental.jpg"></a>
+          <a href="/tv/unrelated-show-2023"><img alt="Unrelated Show" src="/images/other.jpg"></a>
+        </html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (href.includes('bingebang.sx/api/search')) {
+        return Response.json({
+          results: [{ id: 'continental-2023', media_type: 'tv', title: 'The Continental', year: 2023, url: '/tv/watch/the-continental-2023-abc123' }],
+          total_pages: 1,
+        });
+      }
+      return new Response('<html><body></body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    };
+    const fullTitle = 'The Continental: From the World of John Wick';
+    const flicxFull = await flicxAdapter.search({ query: fullTitle, type: 'series', page: 1 });
+    assert.deepEqual(flicxFull.items.map(item => item.title), ['The Continental']);
+    const flicxShort = await flicxAdapter.search({ query: 'The Continental', type: 'series', page: 1 });
+    assert.deepEqual(flicxShort.items.map(item => item.title), ['The Continental']);
+
+    const bingebangFull = await bingebangAdapter.search({ query: fullTitle, type: 'series', page: 1 });
+    assert.deepEqual(bingebangFull.items.map(item => item.title), ['The Continental']);
+    assert.equal(bingebangFull.items[0].year, '2023');
+    assert.equal(bingebangFull.items[0].tmdbId, null);
+
+    assert.equal(pickProviderMatch(
+      [{ title: 'The Continental', year: '2023', externalId: '72710' }],
+      { title: fullTitle, year: '2023' },
+    )?.externalId, '72710');
+    assert.equal(pickProviderMatch(
+      [{ title: 'The Continental', year: '1952', externalId: 'old' }],
+      { title: fullTitle, year: '2023' },
+    ), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('serialized sources keep the fields the renderer ranks and lists subtitles by', () => {
   const source = {
     url: 'http://127.0.0.1/relay/1.m3u8',

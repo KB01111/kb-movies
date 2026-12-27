@@ -1,5 +1,7 @@
 const { app, BrowserWindow, WebContentsView, nativeTheme, protocol, ipcMain, session, shell, screen } = require('electron');
 const { FiltersEngine, Request } = require('@ghostery/adblocker');
+const { createClerkBridge } = require('@clerk/electron');
+const { storage: clerkStorage } = require('@clerk/electron/storage');
 const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
@@ -23,19 +25,56 @@ const MAX_IMG_CONCURRENCY = 8;
 // launch so it never competes with the first catalog request for sockets or disk.
 const STARTUP_MAINTENANCE_DELAY = 6000;
 
-protocol.registerSchemesAsPrivileged([{
-  scheme: 'kb-app', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
-}]);
+// Clerk registers the kb-app scheme and the OAuth deep-link transport itself.
+// It must run before app.whenReady(), and on Windows its single-instance lock is
+// also what routes an OAuth callback from the system browser back to this window.
+const APP_SCHEME = 'kb-app';
+const APP_HOST = 'library';
+const clerkBridge = createClerkBridge({
+  storage: clerkStorage({ name: 'kb-movies-clerk-tokens' }),
+  renderer: { scheme: APP_SCHEME, host: APP_HOST },
+  userAgent: `KB Movies/${app.getVersion()}`,
+});
+const isPrimaryInstance = clerkBridge.isPrimaryInstance;
 
 const staticFiles = new Map([
   ['/', ['src/ui/index.html', 'text/html']],
   ['/ui.css', ['src/ui/ui.css', 'text/css']],
-  ['/ui.js', ['src/ui/ui.js', 'text/javascript']],
-  ['/subtitles.js', ['src/ui/subtitles.js', 'text/javascript']],
+  ['/renderer.js', ['app-build/renderer.js', 'text/javascript']],
   ['/hls.js', ['app-build/hls.js', 'text/javascript']],
   ['/icon.svg', ['assets/icon.svg', 'image/svg+xml']],
   ['/icon.png', ['assets/icon.png', 'image/png']],
 ]);
+
+function decodeBase64Url(value) {
+  const pad = value.length % 4 ? '='.repeat(4 - (value.length % 4)) : '';
+  return Buffer.from(`${value}${pad}`.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+}
+
+function frontendHostFromKey(key) {
+  if (typeof key !== 'string') return '';
+  const match = /^pk_(?:test|live)_([A-Za-z0-9_-]+)/.exec(key.trim());
+  if (!match) return '';
+  try {
+    const decoded = decodeBase64Url(match[1]);
+    const host = decoded.split('$')[0].trim().toLowerCase();
+    return /^[a-z0-9.-]+$/.test(host) && host.includes('.') ? host : '';
+  } catch {
+    return '';
+  }
+}
+
+async function readClerkConfig() {
+  let file = {};
+  try {
+    file = JSON.parse(await readFile(join(__dirname, '../app-build/config.json'), 'utf8'));
+  } catch {
+    // The build config is optional; development can pass keys through the environment.
+  }
+  const publishableKey = (process.env.CLERK_PUBLISHABLE_KEY || file.clerkPublishableKey || '').trim();
+  const fapiHost = (process.env.CLERK_FRONTEND_API_HOST || file.clerkFrontendApiHost || frontendHostFromKey(publishableKey)).trim().toLowerCase();
+  return { publishableKey, fapiHost };
+}
 
 function stripFullscreenPolicy(headers) {
   if (!headers) return headers;
@@ -65,6 +104,7 @@ async function launch() {
   const { fetchSafeBytes, publicHttpsUrl } = await import('./providers/http.mjs');
   const publicHttps = publicHttpsUrl;
   const { createResolver } = require('../app-build/resolver.cjs');
+  const clerkConfig = await readClerkConfig();
   const temporary = isSmoke ? await mkdtemp(join(tmpdir(), 'kb-movies-smoke-')) : null;
   const dataDir = temporary ?? app.getPath('userData');
   await mkdir(dataDir, { recursive: true });
@@ -129,6 +169,11 @@ async function launch() {
   let win;
   let siteView;
   let active;
+  let currentUserId = isSmoke ? 'user_smoke0001' : null;
+  const requireProfile = () => {
+    if (!currentUserId) throw new Error('Sign in required');
+    return currentUserId;
+  };
   let updater = null;
   let requestSequence = 0;
   let findController = null;
@@ -360,7 +405,23 @@ async function launch() {
     }
   }
 
-  const csp = `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://images.metahub.space https://live.metahub.space https://episodes.metahub.space https://image.tmdb.org; connect-src ${resolver.base}; media-src blob: ${resolver.base}; worker-src blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'`;
+  const fapi = clerkConfig.fapiHost;
+  const clerkScript = fapi ? ` https://${fapi} https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
+  const clerkConnect = fapi ? ` https://${fapi} https://*.protect.clerk.com:* https://clerk-telemetry.com https://*.clerk-telemetry.com` : '';
+  const clerkFrames = fapi ? ` https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
+  const csp = [
+    "default-src 'none'",
+    `script-src 'self' 'unsafe-inline'${clerkScript}`,
+    `style-src 'self' 'unsafe-inline'`,
+    `img-src 'self' data: blob: https://images.metahub.space https://live.metahub.space https://episodes.metahub.space https://image.tmdb.org https://img.clerk.com`,
+    `connect-src ${resolver.base}${clerkConnect}`,
+    `media-src blob: ${resolver.base}`,
+    "worker-src blob:",
+    `frame-src 'self'${clerkFrames}`,
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+  ].join('; ');
   // The renderer's own files never change while the app runs, so they are read once
   // instead of from disk on every protocol request.
   const staticBodies = new Map();
@@ -373,8 +434,7 @@ async function launch() {
   }
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
-    if (url.hostname === 'library' && url.pathname === '/img') {
-      const target = url.searchParams.get('u') || '';
+    if (url.hostname === 'library' && url.pathname === '/img') {      const target = url.searchParams.get('u') || '';
       if (!publicHttps(target)) return new Response(null, { status: 400 });
       const cached = imgCache.get(target);
       if (cached) {
@@ -513,26 +573,53 @@ async function launch() {
     return query ? catalog.searchLocal(query, { type, genre, limit }) : [];
   });
   handle('providers:list', () => catalog.providers());
+  handle('auth:config', () => ({
+    publishableKey: clerkConfig.publishableKey,
+    frontendApiHost: clerkConfig.fapiHost,
+    smoke: isSmoke,
+  }));
+  handle('auth:reload', () => {
+    if (win && !win.isDestroyed()) win.webContents.reloadIgnoringCache();
+    return true;
+  });
+  handle('auth:set-user', id => {
+    if (id !== null && (typeof id !== 'string' || !/^user_[A-Za-z0-9]{6,}$/.test(id))) {
+      throw new Error('Invalid user');
+    }
+    if (currentUserId !== id) {
+      requestSequence += 1;
+      findController?.abort();
+      selectionController?.abort();
+      subtitleController?.abort();
+      closeSiteView();
+      active = null;
+    }
+    currentUserId = id;
+    if (id) {
+      try { catalog.claimLegacyProfile(id); } catch { /* a failed migration must not block sign-in */ }
+    }
+    return true;
+  });
   handle('movie:details', id => {
     if (!titleId(id)) throw new Error('Invalid movie');
-    return catalog.movieDetails(id);
+    return catalog.movieDetails(id, requireProfile());
   });
   handle('series:details', id => {
     if (!titleId(id)) throw new Error('Invalid series');
-    return catalog.seriesDetails(id);
+    return catalog.seriesDetails(id, requireProfile());
   });
-  handle('library', () => catalog.library());
+  handle('library', () => catalog.library(requireProfile()));
   handle('library:save', (id, enabled) => {
     if (!titleId(id) || typeof enabled !== 'boolean') throw new Error('Invalid movie');
-    return catalog.save(id, enabled);
+    return catalog.save(id, enabled, requireProfile());
   });
   handle('library:clear-progress', id => {
     if (!titleId(id) && !playbackKey(id)) throw new Error('Invalid title or episode');
-    return catalog.clearPosition(id);
+    return catalog.clearPosition(id, requireProfile());
   });
   handle('library:mark-watched', (key, isWatched) => {
     if (!playbackKey(key) || typeof isWatched !== 'boolean') throw new Error('Invalid title or episode');
-    return catalog.markWatched(key, isWatched);
+    return catalog.markWatched(key, isWatched, requireProfile());
   });
   handle('app:info', () => ({
     version: app.getVersion(),
@@ -620,6 +707,7 @@ async function launch() {
 
   handle('play:find', async id => {
     if (!playbackKey(id)) throw new Error('Invalid title or episode');
+    const userId = requireProfile();
     requestSequence += 1;
     const sequence = requestSequence;
     findController?.abort();
@@ -672,7 +760,7 @@ async function launch() {
       }));
     const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
-    const position = catalog.position(id);
+    const position = catalog.position(id, userId);
     active = { id, sources, media, registryAll, registryShown: registryEmbeds.length };
     return {
       sources: sources.map(serializeSource),
@@ -811,7 +899,7 @@ async function launch() {
     return setFullscreenState('app', next, 'app');
   });
   handle('play:progress', (id, seconds, duration) => {
-    if (active?.id === id) catalog.progress(id, seconds, duration);
+    if (active?.id === id && currentUserId) catalog.progress(id, seconds, duration, currentUserId);
   });
   handle('play:close', () => {
     requestSequence += 1;
@@ -918,7 +1006,7 @@ async function launch() {
     titleBarOverlay: { color: '#00000000', symbolColor: '#e9ebef', height: TITLEBAR_HEIGHT },
     webPreferences: {
       sandbox: true, contextIsolation: true, nodeIntegration: false,
-      preload: join(__dirname, 'preload.cjs'), autoplayPolicy: 'no-user-gesture-required',
+      preload: join(__dirname, '../app-build/preload.cjs'), autoplayPolicy: 'no-user-gesture-required',
       backgroundThrottling: !isSmoke,
     },
   });
@@ -1010,8 +1098,9 @@ async function launch() {
   }
 }
 
-app.whenReady().then(launch).catch(error => {
+app.whenReady().then(() => { if (isPrimaryInstance) return launch(); }).catch(error => {
   console.error(error);
   app.exit(1);
 });
+app.on('before-quit', () => { try { clerkBridge.cleanup(); } catch { /* already torn down */ } });
 app.on('window-all-closed', () => { if (!isSmoke) app.quit(); });

@@ -11,7 +11,7 @@ function tmdbImage(path, size = 'w500') {
 }
 
 function origin(raw) {
-  return firstText(raw?.country, raw?.origin_country);
+  return firstText(raw?.country, raw?.countries, raw?.origin_country);
 }
 
 function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
@@ -25,7 +25,8 @@ function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
   const externalId = sanitizeExternalId(rawId);
   if (!externalId) return null;
   const tmdbId = /^\d+$/.test(rawId) ? Number(rawId) : null;
-  const imdbId = typeof raw.imdbId === 'string' && /^tt\d{7,12}$/.test(raw.imdbId) ? raw.imdbId : null;
+  const rawImdb = raw.imdbId || raw.imdb_id || raw.imdb;
+  const imdbId = typeof rawImdb === 'string' && /^tt\d{7,12}$/.test(rawImdb) ? rawImdb : null;
   return {
     provider: 'cno',
     externalId,
@@ -38,7 +39,7 @@ function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
     rating: Number(raw.rating) || null,
     genres: Array.isArray(raw.genres) ? raw.genres.slice(0, 6) : [],
     country: origin(raw),
-    language: firstText(raw.original_language, raw.language),
+    language: firstText(raw.original_language, raw.originalLanguage, raw.language),
     popularity: Number(raw.popularity) || 0,
     imdbId,
     tmdbId: Number.isSafeInteger(tmdbId) && tmdbId > 0 ? tmdbId : null,
@@ -146,15 +147,29 @@ export const cnoAdapter = {
     }
     if (!targetId) return [];
 
-    const endpoint = episode
-      ? `${ORIGIN}/api/sources/tv/${encodeURIComponent(targetId)}/${episode.season}/${episode.episode}`
-      : `${ORIGIN}/api/sources/movie/${encodeURIComponent(targetId)}`;
-    const res = await fetchJson(endpoint, { headers: HEADERS, timeoutMs: 6000, signal });
-    if (!res.ok || !Array.isArray(res.data)) return [];
+    const endpoints = episode
+      ? [
+        `${ORIGIN}/api/tv/${encodeURIComponent(targetId)}/episode/${episode.season}/${episode.episode}`,
+        `${ORIGIN}/api/sources/tv/${encodeURIComponent(targetId)}/${episode.season}/${episode.episode}`,
+      ]
+      : [
+        `${ORIGIN}/api/movie/${encodeURIComponent(targetId)}`,
+        `${ORIGIN}/api/sources/movie/${encodeURIComponent(targetId)}`,
+      ];
+    let rawSources = [];
+    for (const endpoint of endpoints) {
+      const res = await fetchJson(endpoint, { headers: HEADERS, timeoutMs: 6000, signal }).catch(() => ({ ok: false, data: null }));
+      if (res.blocked) return [];
+      if (!res.ok) continue;
+      rawSources = Array.isArray(res.data)
+        ? res.data
+        : Array.isArray(res.data?.sources) ? res.data.sources : [];
+      if (rawSources.length) break;
+    }
+    if (!rawSources.length) return [];
 
-    const hlsCandidates = res.data.filter(s => s?.kind === 'hls' && typeof s.url === 'string');
-    const embedCandidates = res.data.filter(s => s?.kind === 'embed' && typeof s.url === 'string');
-
+    const hlsCandidates = rawSources.filter(s => s?.kind === 'hls' && typeof s.url === 'string');
+    const embedCandidates = rawSources.filter(s => s?.kind === 'embed' && typeof s.url === 'string');
     const probedHls = await Promise.all(hlsCandidates.map(async s => {
       const fullUrl = s.url.startsWith('http') ? publicHttpsUrl(s.url) : publicHttpsUrl(`${ORIGIN}${s.url.startsWith('/') ? '' : '/'}${s.url}`);
       if (!fullUrl) return null;

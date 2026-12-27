@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" sizes="512x512" href="/icon.png">
   <link rel="stylesheet" href="/ui.css">
   <script defer src="/hls.js"></script>
-  <script type="module" src="/ui.js"></script>
+  <script type="module" src="/renderer.js"></script>
 </head>
 <body>
   <svg class="sprite" aria-hidden="true" focusable="false">
@@ -65,6 +65,7 @@
         <button data-page="sources"><svg class="icon" aria-hidden="true"><use href="#i-sources"/></svg><span>Sources</span></button>
       </nav>
       <div class="sidebar-footer">
+        <div id="account-root"></div>
         <div class="sidebar-shield"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg> Ad blocking enabled</div>
         <div class="sidebar-version">
           <span id="app-version"></span>
@@ -83,6 +84,8 @@
       <div id="content" class="content" aria-busy="true"></div>
     </main>
   </div>
+
+  <div id="auth-root" class="auth-root"></div>
 
   <dialog id="details" aria-labelledby="details-title">
     <article class="detail-card">

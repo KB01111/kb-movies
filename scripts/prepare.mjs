@@ -15,6 +15,11 @@ async function writeAsset(path, contents) {
   }
 }
 
+const clerkConfig = {
+  clerkPublishableKey: (process.env.CLERK_PUBLISHABLE_KEY || '').trim(),
+  clerkFrontendApiHost: (process.env.CLERK_FRONTEND_API_HOST || '').trim(),
+};
+
 await Promise.all([
   build({
     entryPoints: ['src/resolver.cjs'],
@@ -25,6 +30,29 @@ await Promise.all([
     legalComments: 'linked',
     write: false,
   }).then(result => Promise.all(result.outputFiles.map(file => writeAsset(file.path, file.contents)))),
+  build({
+    entryPoints: ['src/ui/renderer.jsx'],
+    outfile: 'app-build/renderer.js',
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: ['chrome130'],
+    jsx: 'automatic',
+    legalComments: 'none',
+  }),
+  // Sandboxed preloads cannot require npm packages, so Clerk's preload bridge is
+  // bundled into the one script Electron loads before context isolation runs.
+  build({
+    entryPoints: ['src/preload.cjs'],
+    outfile: 'app-build/preload.cjs',
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    target: 'node24',
+    external: ['electron'],
+    legalComments: 'none',
+  }),
+  writeAsset('app-build/config.json', JSON.stringify(clerkConfig, null, 2)),
   readFile('node_modules/fmhy-webstream/LICENSE.txt').then(data => writeAsset('app-build/FMHY-WebStream-LICENSE.txt', data)),
   readFile('node_modules/hls.js/dist/hls.min.js').then(data => writeAsset('app-build/hls.js', data)),
   access('app-build/filters.bin').catch(async () => {

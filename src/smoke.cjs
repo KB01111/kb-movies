@@ -6,6 +6,11 @@ async function smokeTest({ contents, catalog, resolver, live, series, matchesFil
   assert.equal(await evaluate('typeof window.movies?.subtitles'), 'function');
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof Hls'), 'function');
+  const ready = Date.now() + 15_000;
+  while (Date.now() < ready && !(await evaluate('Boolean(document.querySelector(\'#content\').childElementCount)'))) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  assert.equal(await evaluate('typeof window.movies?.authConfig'), 'function');
   assert.equal(matchesFilter({
     url: 'https://securepubads.g.doubleclick.net/tag/js/gpt.js',
     referrer: 'https://example.org',
@@ -37,6 +42,7 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
     throw new Error(`${label} timed out${status ? ` (${status})` : ''}`);
   }
 
+  const userId = 'user_smoke0001';
   const rowCount = await evaluate('window.movies.sources().then(directory => directory.items.length)');
   await evaluate(`document.querySelector('[data-page="sources"]').click()`);
   await until(`document.querySelectorAll('.source-row').length === ${rowCount}`, 8_000, 'Sources directory');
@@ -71,7 +77,7 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
   async function open(title, id, resume = false) {
     await openDetails(title, id);
     if (resume) {
-      assert.ok(catalog.position(id)?.seconds >= 120, 'Seek position was not saved');
+      assert.ok(catalog.position(id, userId)?.seconds >= 120, 'Seek position was not saved');
     }
     await evaluate("document.querySelector('#details-play').click()");
   }
@@ -109,14 +115,14 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
       document.querySelector('#details-save').click();
     }`);
     await until("document.querySelector('#details-save').getAttribute('aria-pressed') === 'true'", 12_000, 'Save series');
-    assert.ok(catalog.library().saved.some(item => item.id === id && item.type === 'series'));
+    assert.ok(catalog.library(userId).saved.some(item => item.id === id && item.type === 'series'));
     await evaluate(`document.querySelector('[data-episode="${first}"]').click()`);
     const playback = await playing(6, 'Play Breaking Bad S02E01');
     await evaluate("document.querySelector('#video').currentTime = 120");
     await playing(123, 'Seek in Breaking Bad S02E01', 40_000);
     await close();
-    assert.ok(catalog.position(first)?.seconds >= 120);
-    assert.equal(catalog.position(second), null);
+    assert.ok(catalog.position(first, userId)?.seconds >= 120);
+    assert.equal(catalog.position(second, userId), null);
     await openDetails(title, id, 'series');
     await until(`document.querySelector('[data-episode="${first}"][aria-current]') !== null`, 12_000, 'Show saved episode');
     await evaluate("document.querySelector('#details-play').click()");
@@ -155,11 +161,11 @@ async function livePlayback(evaluate, webRequest, catalog, resolver, series) {
     await evaluate("document.querySelector('#video').currentTime = 120");
     const seek = await playing(123, `Seek in ${title}`, 35_000);
     await close();
-    assert.ok(catalog.position(id)?.seconds >= 120, `Saved position for ${title}`);
+    assert.ok(catalog.position(id, userId)?.seconds >= 120, `Saved position for ${title}`);
     console.log(`${title}: ${playback.height}p, ${playback.source}, candidate ${playback.candidate}. Played through seek to ${seek.seconds.toFixed(1)}s.`);
   }
   const { title, id } = titles[0];
-  const saved = catalog.position(id).seconds;
+  const saved = catalog.position(id, userId).seconds;
   await open(title, id, true);
   const resumed = await playing(Math.floor(saved + 2), `Resume ${title}`, 90_000);
   assert.ok(resumed.seconds < saved + 20, 'Resumed at an unexpected position');

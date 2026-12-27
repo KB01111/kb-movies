@@ -1,7 +1,11 @@
-import { decodeHtmlEntities, fetchText, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { decodeHtmlEntities, fetchText, titleMatchesQuery, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://fli.cx';
 const HEADERS = { Referer: `${ORIGIN}/` };
+
+function filterSearchItems(items, query) {
+  return items.filter(item => titleMatchesQuery(query, item.title));
+}
 
 function posterUrl(raw) {
   const value = String(raw || '');
@@ -86,19 +90,13 @@ export const flicxAdapter = {
     if (!q) return this.browse({ type, page, signal });
     let res = await fetchText(`${ORIGIN}/search?q=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
-    let items = res.ok ? parseCards(res.text, type) : [];
+    let items = res.ok ? filterSearchItems(parseCards(res.text, type), q) : [];
     if (!items.length) {
       // Older deployments accept the query as `query`; try it before reporting nothing.
       const alt = await fetchText(`${ORIGIN}/search?query=${encodeURIComponent(q)}`, { headers: HEADERS, signal });
       if (alt.blocked) return { items: [], hasMore: false, nextPage: null, blocked: alt.blocked };
-      if (alt.ok) items = parseCards(alt.text, type);
+      if (alt.ok) items = filterSearchItems(parseCards(alt.text, type), q);
     }
-    const needle = q.toLowerCase();
-    const tokens = needle.split(/\s+/).filter(Boolean);
-    items = items.filter(item => {
-      const title = item.title.toLowerCase();
-      return title.includes(needle) || tokens.every(token => title.includes(token));
-    });
     return { items, hasMore: false, nextPage: null };
   },
 

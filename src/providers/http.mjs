@@ -302,6 +302,31 @@ export function normalizeMatchTitle(value) {
     .trim();
 }
 
+// A subtitle after a colon or spaced dash belongs to the same work when a
+// metadata provider lists the shortened title instead. Matching keeps the
+// base title only for a connector's own comparison, never as a replacement
+// for the full display title.
+export function titleBase(value) {
+  const raw = String(value ?? '').trim();
+  const cut = raw.search(/\s*[:\u2013\u2014]\s*|\s+-\s+/);
+  return normalizeMatchTitle(cut > 0 ? raw.slice(0, cut) : raw);
+}
+
+// Searches should find a work whether the query or the connector row carries
+// the full subtitle ("The Continental: From the World of John Wick") or only
+// the short title ("The Continental").
+export function titleMatchesQuery(query, title) {
+  const needle = normalizeMatchTitle(query);
+  if (!needle) return true;
+  const candidate = normalizeMatchTitle(title);
+  if (!candidate) return false;
+  if (candidate.includes(needle)) return true;
+  const needleTokens = needle.split(' ').filter(Boolean);
+  const candidateTokens = candidate.split(' ').filter(Boolean);
+  if (candidateTokens.length && candidateTokens.every(token => needleTokens.includes(token))) return true;
+  return needleTokens.every(token => candidateTokens.includes(token));
+}
+
 function stripLeadingArticle(title) {
   return title.replace(/^(?:the|a|an)\s+/, '');
 }
@@ -337,6 +362,13 @@ export function pickProviderMatch(items, { title = '', year = '', tmdbId = null,
       // merely shares a name; a title-only match must not override that.
       if (itemTitle === exact) score = yearMatches ? 500 : yearUnknown ? 400 : 0;
       else if (stripLeadingArticle(itemTitle) === stripped) score = yearMatches ? 450 : yearUnknown ? 350 : 0;
+      else {
+        const wantedBase = titleBase(title);
+        const itemBase = titleBase(item.title);
+        const sameBase = Boolean(wantedBase && itemBase
+          && (wantedBase === itemBase || stripLeadingArticle(wantedBase) === stripLeadingArticle(itemBase)));
+        if (sameBase) score = yearMatches ? 430 : yearUnknown ? 360 : 0;
+      }
     }
     if (score > bestScore) {
       bestScore = score;

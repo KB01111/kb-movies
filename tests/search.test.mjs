@@ -318,3 +318,65 @@ test('an explicit provider page is not supplemented with other sources', async t
   const result = await catalog.browseCatalog({ section: 'popular', source: 'cno', type: 'movie' });
   assert.deepEqual(result.items.map(item => item.title), ['Dune Part Two']);
 });
+
+test('The Continental is added once as a series with its full title and found across connectors', async t => {
+  const fullTitle = 'The Continental: From the World of John Wick';
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('v3-cinemeta')) {
+      return Response.json({ metas: [
+        { type: 'series', id: 'tt6486762', name: 'The Continental', releaseInfo: '2023', poster: 'https://images.metahub.space/poster/small/tt6486762/img' },
+      ] });
+    }
+    if (href.includes('cno.to/api/search')) {
+      return Response.json({
+        results: [{
+          type: 'tv', id: 72710, title: fullTitle, year: 2023,
+          genres: ['Crime', 'Drama'], rating: 7.4, poster: '/2urdwqEL9FRkGMKAkhfvWTALG00.jpg',
+        }],
+        totalPages: 1,
+      });
+    }
+    if (href.includes('play4u.org')) return Response.json({ items: [], pages: 1 });
+    if (href.includes('bingebang.sx')) return Response.json({ results: [], total_pages: 1 });
+    if (href.includes('fli.cx')) return new Response('<html><body></body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    return Response.json({});
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  // The movie TMDB 72710 (The Host) must not capture the series.
+  catalog.store(movie('tt1517260', 'The Host', '2013', ['Sci-Fi'], { tmdbId: 72710 }));
+
+  const result = await catalog.browseCatalog({ section: 'popular', query: fullTitle, type: 'series' });
+  const matches = result.items.filter(item => item.id === 'tt6486762' || item.tmdbId === 72710);
+  assert.equal(matches.length, 1);
+  const series = result.items.find(item => item.id === 'tt6486762');
+  assert.ok(series, 'Cinemeta result should keep the IMDb identity');
+  assert.equal(series.type, 'series');
+  assert.equal(series.tmdbId, 72710);
+  assert.equal(series.title, fullTitle);
+  assert.ok(series.providers.some(provider => provider.id === 'cno'));
+
+  // Cinemeta may settle after the connector and ingest first; the same result applies.
+  const reverse = new Catalog(':memory:');
+  t.after(() => reverse.db.close());
+  const ingested = reverse.ingestProviderItem({
+    provider: 'cno', externalId: '72710', type: 'series', title: fullTitle, year: '2023',
+    tmdbId: 72710, genres: ['Crime'], pageUrl: 'https://cno.to/show/72710',
+  });
+  assert.equal(ingested.id, 'src~cno~72710');
+  const merged = await reverse.browseCatalog({ section: 'popular', query: fullTitle, type: 'series' });
+  const mergedSeries = merged.items.find(item => item.id === 'tt6486762');
+  assert.ok(mergedSeries);
+  assert.equal(mergedSeries.title, fullTitle);
+  assert.equal(mergedSeries.tmdbId, 72710);
+  assert.ok(mergedSeries.providers.some(provider => provider.id === 'cno'));
+
+  // Offline local search finds it from either spelling of the title.
+  t.mock.restoreAll();
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+  assert.equal(catalog.searchLocal(fullTitle, { type: 'series' })[0]?.id, 'tt6486762');
+  assert.equal(catalog.searchLocal('The Continental', { type: 'series' })[0]?.id, 'tt6486762');
+  assert.equal(catalog.searchLocal(fullTitle, { type: 'series' }).filter(item => item.id === 'tt6486762').length, 1);
+});
