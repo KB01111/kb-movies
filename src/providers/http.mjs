@@ -491,14 +491,23 @@ export function titleMatchesQuery(query, title) {
   const candidateTokens = candidate.split(' ').filter(Boolean);
   if (needleTokens.every(token => candidateTokens.includes(token))) return true;
   if (needle.startsWith(`${candidate} `)) return true;
-  const needleBase = titleBase(query);
-  const candidateBase = titleBase(title);
-  if (!needleBase || !candidateBase) return false;
-  return stripLeadingArticle(needleBase) === stripLeadingArticle(candidateBase);
+  return sameTitleBase(query, title);
 }
 
 function stripLeadingArticle(title) {
   return title.replace(/^(?:the|a|an)\s+/, '');
+}
+
+// A shortened title matches its full subtitle title, but two different full
+// subtitles ("A: One" and "A: Two") remain distinct works.
+function sameTitleBase(a, b) {
+  const normA = normalizeMatchTitle(a);
+  const normB = normalizeMatchTitle(b);
+  const baseA = titleBase(a);
+  const baseB = titleBase(b);
+  if (!normA || !normB || !baseA || !baseB) return false;
+  if (baseA !== normA && baseB !== normB) return false;
+  return baseA === baseB || stripLeadingArticle(baseA) === stripLeadingArticle(baseB);
 }
 
 export function pickProviderMatch(items, { title = '', year = '', tmdbId = null, imdbId = null } = {}) {
@@ -532,13 +541,7 @@ export function pickProviderMatch(items, { title = '', year = '', tmdbId = null,
       // merely shares a name; a title-only match must not override that.
       if (itemTitle === exact) score = yearMatches ? 500 : yearUnknown ? 400 : 0;
       else if (stripLeadingArticle(itemTitle) === stripped) score = yearMatches ? 450 : yearUnknown ? 350 : 0;
-      else {
-        const wantedBase = titleBase(title);
-        const itemBase = titleBase(item.title);
-        const sameBase = Boolean(wantedBase && itemBase
-          && (wantedBase === itemBase || stripLeadingArticle(wantedBase) === stripLeadingArticle(itemBase)));
-        if (sameBase) score = yearMatches ? 430 : yearUnknown ? 360 : 0;
-      }
+      else if (sameTitleBase(title, item.title)) score = yearMatches ? 430 : yearUnknown ? 360 : 0;
     }
     if (score > bestScore) {
       bestScore = score;

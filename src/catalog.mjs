@@ -627,16 +627,19 @@ export class Catalog {
   // Finds a stored title whose catalogue spelling differs only by an omitted
   // subtitle (and agrees on type/year). Matching the base title keeps provider
   // rows attached to the IMDb-backed record instead of creating duplicates.
-  findStoredTitleVariant(title, type, year) {
+  findStoredTitleVariant(title, type, year, tmdbId = null) {
     const base = titleBase(title);
     const norm = normTitle(title);
     if (!base || !norm) return null;
+    const wantedTmdb = validTmdbId(tmdbId);
     const rows = this.findTitleVariantCandidates.all(type, year, year, base, `${base} `, `${base} \uffff`, year);
     const wantedYear = String(year || '').slice(0, 4);
     for (const row of rows) {
       let parsed;
       try { parsed = JSON.parse(row.data); } catch { continue; }
       if (!parsed || parsed.excluded || !sameTitleVariant(title, parsed.title)) continue;
+      const candidateTmdb = validTmdbId(parsed.tmdbId);
+      if (wantedTmdb && candidateTmdb && wantedTmdb !== candidateTmdb) continue;
       const candidateYear = String(parsed.year || '').slice(0, 4);
       if (wantedYear && candidateYear) {
         if (wantedYear !== candidateYear) continue;
@@ -680,7 +683,7 @@ export class Catalog {
       }
     }
     if (!canonicalId && norm) {
-      const byVariant = this.findStoredTitleVariant(item.title, type, year);
+      const byVariant = this.findStoredTitleVariant(item.title, type, year, item.tmdbId);
       if (byVariant) {
         canonicalId = byVariant.id;
         matchedByVariant = true;
@@ -993,6 +996,9 @@ export class Catalog {
         if (id === item.id || !merged.has(id)) continue;
         const prev = merged.get(id);
         if (prev.type !== item.type || conflictingImdb(prev, item)) continue;
+        const prevTmdb = validTmdbId(prev.tmdbId);
+        const itemTmdb = validTmdbId(item.tmdbId);
+        if (prevTmdb && itemTmdb && prevTmdb !== itemTmdb) continue;
         if (sameTitleVariant(prev.title, item.title)) return { id, kind: 'variant' };
       }
       return null;
