@@ -133,8 +133,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
           RELEASED: ${{ steps.released.outputs.exists }}
+          CLERK_PUBLISHABLE_KEY: ${{ secrets.CLERK_PUBLISHABLE_KEY || vars.CLERK_PUBLISHABLE_KEY }}
         run: |
-          npm run prepare:app
+          npm run prepare:release
           if [ "$RELEASED" = "true" ]; then
             echo "::notice::v$VERSION is already published; building without publishing."
             npx electron-builder --win nsis --x64 --publish never

@@ -11,7 +11,7 @@ function subscribe(channel, callback) {
 
 contextBridge.exposeInMainWorld('movies', {
   authConfig: () => ipcRenderer.invoke('auth:config'),
-  setUser: id => ipcRenderer.invoke('auth:set-user', id),
+  setUser: (id, token) => ipcRenderer.invoke('auth:set-user', id, token),
   reloadApp: () => ipcRenderer.invoke('auth:reload'),
   browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
   browseCatalog: opts => ipcRenderer.invoke('browse:catalog', opts),
@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('movies', {
   sources: force => ipcRenderer.invoke('sources', force),
   sourceDirectory: () => ipcRenderer.invoke('sources:website'),
   openSource: url => ipcRenderer.invoke('sources:open', url),
+  audioPreference: () => ipcRenderer.invoke('settings:audio'),
+  setAudioPreference: lang => ipcRenderer.invoke('settings:set-audio', lang),
   find: id => ipcRenderer.invoke('play:find', id),
   moreSources: id => ipcRenderer.invoke('play:more', id),
   select: (id, index) => ipcRenderer.invoke('play:select', id, index),

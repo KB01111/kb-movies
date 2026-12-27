@@ -15,10 +15,14 @@ async function writeAsset(path, contents) {
   }
 }
 
+const requireClerkKey = process.argv.includes('--release');
 const clerkConfig = {
   clerkPublishableKey: (process.env.CLERK_PUBLISHABLE_KEY || '').trim(),
   clerkFrontendApiHost: (process.env.CLERK_FRONTEND_API_HOST || '').trim(),
 };
+if (requireClerkKey && !clerkConfig.clerkPublishableKey) {
+  throw new Error('CLERK_PUBLISHABLE_KEY is required to build a release installer.');
+}
 
 await Promise.all([
   build({

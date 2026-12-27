@@ -1,0 +1,31 @@
+name: Update lockfile
+
+on:
+  push:
+    branches: [feat/continental-series-connectors]
+
+permissions:
+  contents: write
+
+jobs:
+  lockfile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Refresh package-lock.json
+        shell: bash
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          if git diff --quiet -- package-lock.json; then
+            echo "package-lock.json is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm .github/workflows/update-lockfile.yml
+          git add package-lock.json .github/workflows/update-lockfile.yml
+          git commit -m "Update package-lock.json for new dependencies"
+          git push

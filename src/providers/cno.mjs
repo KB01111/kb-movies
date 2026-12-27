@@ -1,7 +1,53 @@
 import { BROWSER_UA, fetchJson, firstText, pickProviderMatch, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { detectAudioLanguageFromText, formatAudioLanguage, normalizeSourceAudioLanguages } from '../ui/audio.js';
 
 const ORIGIN = 'https://cno.to';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
+const ANIPM_EMBED_RE = /^(\/embed\/ani\/[^/]+\/[^/]+\/)(sub|dub)\/?$/i;
+
+function cnoSourceAudio(source) {
+  const channel = String(source?.channel || '').trim().toLowerCase();
+  const note = String(source?.note || '').trim();
+  const label = String(source?.label || '').trim();
+  if (channel === 'dub') return { audioLanguages: ['en'], audioLabel: 'English Dub' };
+  if (channel === 'sub') return { audioLanguages: ['ja'], audioLabel: 'Japanese' };
+  const detected = detectAudioLanguageFromText(note) || detectAudioLanguageFromText(label);
+  if (!detected) return { audioLanguages: [], audioLabel: '' };
+  const isDub = /\bdub(?:bed)?\b/i.test(note) || /\bdub(?:bed)?\b/i.test(label);
+  return {
+    audioLanguages: [detected],
+    audioLabel: detected === 'en' && isDub ? 'English Dub' : formatAudioLanguage(detected),
+  };
+}
+
+function expandAnipmEmbed(safeUrl, source) {
+  let parsed;
+  try { parsed = new URL(safeUrl); } catch { return null; }
+  if (parsed.hostname.toLowerCase().replace(/^www\./, '') !== 'ani.pm') return null;
+  const match = ANIPM_EMBED_RE.exec(parsed.pathname);
+  if (!match) return null;
+  const baseLabel = source.label || 'Anime Player';
+  const makeVariant = (mode, lang, audioLabel) => {
+    const url = new URL(parsed.href);
+    url.pathname = `${match[1]}${mode}`;
+    return {
+      url: url.href,
+      type: 'embed',
+      host: url.hostname,
+      source: `Cno.to (${baseLabel} · ${audioLabel})`,
+      providerId: 'cno',
+      domain: 'cno.to',
+      tier: 'custom-dedicated',
+      height: 0,
+      qualityLabel: 'Embed',
+      audioLanguages: [lang],
+      audioLabel,
+    };
+  };
+  const dub = makeVariant('dub', 'en', 'English Dub');
+  const sub = makeVariant('sub', 'ja', 'Japanese');
+  return match[2].toLowerCase() === 'dub' ? [dub, sub] : [sub, dub];
+}
 
 function tmdbImage(path, size = 'w500') {
   if (!path || typeof path !== 'string') return '';
@@ -79,10 +125,11 @@ export const cnoAdapter = {
     const res = await fetchJson(`${ORIGIN}/api/search?q=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
     if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
     if (!res.ok || !Array.isArray(res.data?.results)) return { items: [], hasMore: false, nextPage: null };
+    const rawResults = res.data.results;
     const wantApiType = type === 'series' ? 'tv' : 'movie';
     // Results without a type field are kept: the search endpoint omits it for some
     // rows, and dropping them hid whole titles from search.
-    const items = res.data.results
+    const items = rawResults
       .filter(item => {
         const declared = item?.type || item?.media_type;
         return !declared || declared === wantApiType;
@@ -90,7 +137,7 @@ export const cnoAdapter = {
       .map(item => toCatalogItem(item, type))
       .filter(Boolean);
     const totalPages = Number(res.data.totalPages) || 1;
-    const hasMore = safePage < totalPages && items.length > 0;
+    const hasMore = safePage < totalPages && rawResults.length > 0;
     return { items, hasMore, nextPage: hasMore ? safePage + 1 : null };
   },
 
@@ -147,26 +194,14 @@ export const cnoAdapter = {
     }
     if (!targetId) return [];
 
-    const endpoints = episode
-      ? [
-        `${ORIGIN}/api/tv/${encodeURIComponent(targetId)}/episode/${episode.season}/${episode.episode}`,
-        `${ORIGIN}/api/sources/tv/${encodeURIComponent(targetId)}/${episode.season}/${episode.episode}`,
-      ]
-      : [
-        `${ORIGIN}/api/movie/${encodeURIComponent(targetId)}`,
-        `${ORIGIN}/api/sources/movie/${encodeURIComponent(targetId)}`,
-      ];
-    let rawSources = [];
-    for (const endpoint of endpoints) {
-      const res = await fetchJson(endpoint, { headers: HEADERS, timeoutMs: 6000, signal }).catch(() => ({ ok: false, data: null }));
-      if (res.blocked) return [];
-      if (!res.ok) continue;
-      rawSources = Array.isArray(res.data)
-        ? res.data
-        : Array.isArray(res.data?.sources) ? res.data.sources : [];
-      if (rawSources.length) break;
-    }
-    if (!rawSources.length) return [];
+    const endpoint = episode
+      ? `${ORIGIN}/api/tv/${encodeURIComponent(targetId)}/episode/${episode.season}/${episode.episode}`
+      : `${ORIGIN}/api/movie/${encodeURIComponent(targetId)}`;
+    const res = await fetchJson(endpoint, { headers: HEADERS, timeoutMs: 6000, signal });
+    const rawSources = Array.isArray(res.data)
+      ? res.data
+      : Array.isArray(res.data?.sources) ? res.data.sources : [];
+    if (!res.ok || !rawSources.length) return [];
 
     const hlsCandidates = rawSources.filter(s => s?.kind === 'hls' && typeof s.url === 'string');
     const embedCandidates = rawSources.filter(s => s?.kind === 'embed' && typeof s.url === 'string');
@@ -175,10 +210,16 @@ export const cnoAdapter = {
       if (!fullUrl) return null;
       const probe = await probeHlsMaster(fullUrl, { headers: HEADERS, timeoutMs: 5000, signal });
       if (!probe.valid) return null;
+      const hinted = cnoSourceAudio(s);
+      const audioLanguages = normalizeSourceAudioLanguages([...(probe.audioLanguages || []), ...hinted.audioLanguages]);
+      const baseLabel = s.label || 'Dedicated';
+      const sourceLabel = hinted.audioLabel && !baseLabel.toLowerCase().includes(hinted.audioLabel.toLowerCase())
+        ? `Cno.to (${baseLabel} · ${hinted.audioLabel})`
+        : `Cno.to (${baseLabel})`;
       return {
         url: fullUrl,
         type: 'hls',
-        source: `Cno.to (${s.label || 'Dedicated'})`,
+        source: sourceLabel,
         providerId: 'cno',
         domain: 'cno.to',
         tier: 'custom-4k',
@@ -190,7 +231,8 @@ export const cnoAdapter = {
         videoRange: probe.videoRange || '',
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
-        audioLanguages: probe.audioLanguages,
+        audioLanguages,
+...(hinted.audioLabel && audioLanguages.length === 1 ? { audioLabel: hinted.audioLabel } : {}),
         headers: { ...HEADERS, 'User-Agent': BROWSER_UA },
         subtitles: [],
       };
@@ -199,16 +241,25 @@ export const cnoAdapter = {
     const embeds = embedCandidates.flatMap(s => {
       const safe = publicHttpsUrl(s.url);
       if (!safe) return [];
+      const anipmVariants = expandAnipmEmbed(safe, s);
+      if (anipmVariants) return anipmVariants;
+      const hinted = cnoSourceAudio(s);
+      const baseLabel = s.label || 'Player';
+      const sourceLabel = hinted.audioLabel && !baseLabel.toLowerCase().includes(hinted.audioLabel.toLowerCase())
+        ? `Cno.to (${baseLabel} · ${hinted.audioLabel})`
+        : `Cno.to (${baseLabel})`;
       return [{
         url: safe,
         type: 'embed',
         host: new URL(safe).hostname,
-        source: `Cno.to (${s.label || 'Player'})`,
+        source: sourceLabel,
         providerId: 'cno',
         domain: 'cno.to',
         tier: 'custom-dedicated',
         height: 0,
         qualityLabel: 'Embed',
+        ...(hinted.audioLanguages.length ? { audioLanguages: hinted.audioLanguages } : {}),
+        ...(hinted.audioLabel ? { audioLabel: hinted.audioLabel } : {}),
       }];
     });
 

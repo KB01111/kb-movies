@@ -7,6 +7,14 @@ import { useEffect, useRef, useState } from 'react';
 
 const api = window.movies;
 
+function setBackgroundInert(locked) {
+  for (const element of document.querySelectorAll('body > header, body > .shell')) {
+    element.toggleAttribute('inert', locked);
+    if (locked) element.setAttribute('aria-hidden', 'true');
+    else element.removeAttribute('aria-hidden');
+  }
+}
+
 function initialsFor(user) {
   const source = user?.fullName || user?.firstName || user?.primaryEmailAddress?.emailAddress || 'KB';
   return source.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase();
@@ -17,25 +25,81 @@ function AccountControl() {
   const clerk = useClerk();
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+  const openFocusRef = useRef('first');
   const label = user?.fullName || user?.primaryEmailAddress?.emailAddress || 'Account';
+  const menuItems = () => Array.from(menuRef.current?.querySelectorAll('[role="menuitem"]:not([disabled])') ?? []);
 
   useEffect(() => {
     if (!open) return undefined;
+    const items = menuItems();
+    if (items.length) items[openFocusRef.current === 'last' ? items.length - 1 : 0].focus();
     const close = event => {
       if (!rootRef.current?.contains(event.target)) setOpen(false);
     };
     document.addEventListener('pointerdown', close);
-    return () => document.removeEventListener('pointerdown', close);
+    document.addEventListener('focusin', close);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('focusin', close);
+    };
   }, [open]);
+
+  const closeMenu = restoreFocus => {
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus();
+  };
+
+  const onMenuKeyDown = event => {
+    const items = menuItems();
+    if (!items.length) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeMenu(true);
+      return;
+    }
+    if (event.key === 'Tab') {
+      setOpen(false);
+      return;
+    }
+    let index = items.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown') index = (index + 1) % items.length;
+    else if (event.key === 'ArrowUp') index = (index - 1 + items.length) % items.length;
+    else if (event.key === 'Home') index = 0;
+    else if (event.key === 'End') index = items.length - 1;
+    else return;
+    event.preventDefault();
+    items[index]?.focus();
+  };
+
+  const onTriggerKeyDown = event => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    if (open) {
+      const items = menuItems();
+      if (items.length) items[event.key === 'ArrowUp' ? items.length - 1 : 0].focus();
+      return;
+    }
+    openFocusRef.current = event.key === 'ArrowUp' ? 'last' : 'first';
+    setOpen(true);
+  };
 
   return (
     <div className="account" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className="account-trigger"
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen(value => !value)}
+        aria-controls={open ? 'account-menu' : undefined}
+        aria-label={`Account: ${label}`}
+        onClick={() => {
+          if (!open) openFocusRef.current = 'first';
+          setOpen(value => !value);
+        }}
+        onKeyDown={onTriggerKeyDown}
       >
         {user?.imageUrl
           ? <img className="account-avatar" src={user.imageUrl} alt="" referrerPolicy="no-referrer" />
@@ -44,14 +108,26 @@ function AccountControl() {
         <svg className="icon account-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
       </button>
       {open && (
-        <div className="account-menu" role="menu">
+        <div
+          id="account-menu"
+          className="account-menu"
+          role="menu"
+          aria-label="Account menu"
+          ref={menuRef}
+          onKeyDown={onMenuKeyDown}
+        >
           <p className="account-menu-email">{user?.primaryEmailAddress?.emailAddress}</p>
           {typeof clerk.openUserProfile === 'function' && (
             <button type="button" role="menuitem" onClick={() => { setOpen(false); clerk.openUserProfile(); }}>
               Manage account
             </button>
           )}
-          <button type="button" role="menuitem" className="account-signout" onClick={() => { setOpen(false); void clerk.signOut(); }}>
+          <button
+            type="button"
+            role="menuitem"
+            className="account-signout"
+            onClick={() => { setOpen(false); void clerk.signOut(); }}
+          >
             Sign out
           </button>
         </div>
@@ -61,37 +137,66 @@ function AccountControl() {
 }
 
 function AuthGate() {
-  const { isLoaded, isSignedIn, userId } = useAuth();
+  const { isLoaded, isSignedIn, userId, getToken } = useAuth();
   const started = useRef(false);
   const previousUser = useRef(null);
   const [unlocked, setUnlocked] = useState(false);
 
   useEffect(() => {
-    document.documentElement.classList.toggle('auth-locked', !unlocked);
+    const locked = !unlocked;
+    document.documentElement.classList.toggle('auth-locked', locked);
+    setBackgroundInert(locked);
   }, [unlocked]);
 
   useEffect(() => {
-    if (!isLoaded) return;
+    if (!isLoaded) return undefined;
+    let cancelled = false;
+    const sessionToken = async () => {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const token = await getToken();
+        if (token) return token;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      return null;
+    };
     if (isSignedIn && userId) {
       if (previousUser.current && previousUser.current !== userId) {
         previousUser.current = userId;
-        void api.setUser(userId).then(() => api.reloadApp());
-        return;
+        void (async () => {
+          try {
+            const token = await sessionToken();
+            if (cancelled) return;
+            await api.setUser(userId, token);
+            if (!cancelled) await api.reloadApp();
+          } catch (error) {
+            if (!cancelled) console.error('Account switch failed:', error);
+          }
+        })();
+        return () => { cancelled = true; };
       }
       previousUser.current = userId;
-      void api.setUser(userId).then(() => {
-        if (started.current) return;
-        started.current = true;
-        void import('./ui.js').then(() => setUnlocked(true));
-      });
-      return;
+      void (async () => {
+        try {
+          const token = await sessionToken();
+          if (cancelled) return;
+          await api.setUser(userId, token);
+          if (cancelled || started.current) return;
+          started.current = true;
+          await import('./ui.js');
+          if (!cancelled) setUnlocked(true);
+        } catch (error) {
+          if (!cancelled) console.error('Sign-in could not be verified:', error);
+        }
+      })();
+      return () => { cancelled = true; };
     }
     setUnlocked(false);
     if (previousUser.current) {
       previousUser.current = null;
       void api.setUser(null).then(() => api.reloadApp());
     }
-  }, [isLoaded, isSignedIn, userId]);
+    return undefined;
+  }, [isLoaded, isSignedIn, userId, getToken]);
 
   if (!isLoaded || (isSignedIn && !unlocked)) {
     return (
@@ -120,29 +225,29 @@ function AuthGate() {
           routing="hash"
           appearance={{
             variables: {
-              colorPrimary: '#f5a96b',
+              colorPrimary: 'var(--accent)',
               colorBackground: 'transparent',
-              colorText: '#f3f1ee',
-              colorTextSecondary: '#a3acba',
-              colorInputBackground: '#1f2430',
-              colorInputText: '#f3f1ee',
-              colorNeutral: '#f3f1ee',
+              colorText: 'var(--text)',
+              colorTextSecondary: 'var(--soft)',
+              colorInputBackground: 'var(--raised)',
+              colorInputText: 'var(--text)',
+              colorNeutral: 'var(--text)',
               borderRadius: '10px',
               fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
             },
             elements: {
               card: { background: 'transparent', boxShadow: 'none', border: 'none', padding: 0 },
-              headerTitle: { color: '#f3f1ee', fontSize: '22px', letterSpacing: '-0.03em' },
-              headerSubtitle: { color: '#a3acba' },
+              headerTitle: { color: 'var(--text)', fontSize: '22px', letterSpacing: '-0.03em' },
+              headerSubtitle: { color: 'var(--soft)' },
               socialButtonsBlockButton: {
-                background: '#ffffff12', border: '1px solid #ffffff24', color: '#f3f1ee',
+                background: 'var(--line)', border: '1px solid var(--line-strong)', color: 'var(--text)',
               },
-              dividerLine: { background: '#ffffff20' },
-              dividerText: { color: '#6f7888' },
-              formFieldInput: { background: '#1f2430', border: '1px solid #ffffff24', color: '#f3f1ee' },
+              dividerLine: { background: 'var(--line-strong)' },
+              dividerText: { color: 'var(--soft)' },
+              formFieldInput: { background: 'var(--raised)', border: '1px solid var(--line-strong)', color: 'var(--text)' },
               footer: { background: 'transparent' },
-              footerActionText: { color: '#a3acba' },
-              footerActionLink: { color: '#ffbb85' },
+              footerActionText: { color: 'var(--soft)' },
+              footerActionLink: { color: 'var(--accent-strong)' },
             },
           }}
         />
@@ -174,6 +279,7 @@ function MissingConfig() {
 
 async function bootstrap() {
   document.documentElement.classList.add('auth-locked');
+  setBackgroundInert(true);
   const authRoot = document.getElementById('auth-root');
   const accountRoot = document.getElementById('account-root');
   if (!authRoot) return;
@@ -185,6 +291,7 @@ async function bootstrap() {
   }
   if (config?.smoke) {
     document.documentElement.classList.remove('auth-locked');
+    setBackgroundInert(false);
     void api.setUser('user_smoke0001').then(() => import('./ui.js'));
     return;
   }

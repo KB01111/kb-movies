@@ -3,6 +3,7 @@ const { FiltersEngine, Request } = require('@ghostery/adblocker');
 const { createClerkBridge } = require('@clerk/electron');
 const { storage: clerkStorage } = require('@clerk/electron/storage');
 const { readFile, mkdir, mkdtemp, rm } = require('node:fs/promises');
+const { createPublicKey, verify: verifySignature } = require('node:crypto');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
 const { createMediaDiscovery, DISCOVERY_FAILOVER_TIMEOUT } = require('./media-discovery.cjs');
@@ -41,6 +42,9 @@ const staticFiles = new Map([
   ['/', ['src/ui/index.html', 'text/html']],
   ['/ui.css', ['src/ui/ui.css', 'text/css']],
   ['/renderer.js', ['app-build/renderer.js', 'text/javascript']],
+  ['/ui.js', ['src/ui/ui.js', 'text/javascript']],
+  ['/subtitles.js', ['src/ui/subtitles.js', 'text/javascript']],
+  ['/audio.js', ['src/ui/audio.js', 'text/javascript']],
   ['/hls.js', ['app-build/hls.js', 'text/javascript']],
   ['/icon.svg', ['assets/icon.svg', 'image/svg+xml']],
   ['/icon.png', ['assets/icon.png', 'image/png']],
@@ -76,6 +80,61 @@ async function readClerkConfig() {
   return { publishableKey, fapiHost };
 }
 
+let jwksCache = { url: '', expires: 0, keys: new Map() };
+
+async function clerkPublicKey(issuer, kid) {
+  const url = `${issuer}/.well-known/jwks.json`;
+  if (jwksCache.url !== url || Date.now() >= jwksCache.expires || !jwksCache.keys.has(kid)) {
+    const response = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+    if (!response.ok) throw new Error('Unable to verify sign-in session');
+    const body = await response.json();
+    const keys = new Map();
+    for (const jwk of Array.isArray(body?.keys) ? body.keys : []) {
+      if (!jwk || typeof jwk.kid !== 'string' || jwk.kty !== 'RSA') continue;
+      try {
+        keys.set(jwk.kid, createPublicKey({ key: jwk, format: 'jwk' }));
+      } catch {
+        // Skip malformed keys so a bad entry does not hide the valid one.
+      }
+    }
+    jwksCache = { url, expires: Date.now() + 5 * 60_000, keys };
+  }
+  return jwksCache.keys.get(kid) || null;
+}
+
+async function verifyClerkSession(token, userId, fapiHost) {
+  if (!fapiHost || typeof token !== 'string' || token.length > 8_192) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  let header;
+  let payload;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  } catch {
+    return false;
+  }
+  if (header?.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+  const issuer = `https://${fapiHost}`;
+  const now = Math.floor(Date.now() / 1000);
+  if (payload?.sub !== userId) return false;
+  if (String(payload?.iss || '').replace(/\/$/, '') !== issuer) return false;
+  if (!Number.isFinite(payload?.exp) || payload.exp <= now - 60) return false;
+  if (Number.isFinite(payload?.nbf) && payload.nbf > now + 60) return false;
+  let key;
+  try {
+    key = await clerkPublicKey(issuer, header.kid);
+  } catch {
+    return false;
+  }
+  if (!key) return false;
+  try {
+    return verifySignature('RSA-SHA256', Buffer.from(`${parts[0]}.${parts[1]}`), key, Buffer.from(parts[2], 'base64url'));
+  } catch {
+    return false;
+  }
+}
+
 function stripFullscreenPolicy(headers) {
   if (!headers) return headers;
   const next = { ...headers };
@@ -99,6 +158,7 @@ async function launch() {
   const { titleId, playbackKey, watched } = await import('./episodes.mjs');
   const { FMHY_PAGE } = await import('./fmhy-directory.mjs');
   const { canCheckAdapter, embedSources, rankSources, serializeSource } = await import('./selection.mjs');
+  const { normalizeAudioPreference } = await import('./ui/audio.js');
   const { findProviderByDomain } = await import('./providers/registry.mjs');
   const { EmbedHealth, EMBED_PROVIDERS, BROWSE_SITES, buildEmbedSources } = await import('./providers/embed-registry.mjs');
   const { fetchSafeBytes, publicHttpsUrl } = await import('./providers/http.mjs');
@@ -582,9 +642,12 @@ async function launch() {
     if (win && !win.isDestroyed()) win.webContents.reloadIgnoringCache();
     return true;
   });
-  handle('auth:set-user', id => {
+  handle('auth:set-user', async (id, token) => {
     if (id !== null && (typeof id !== 'string' || !/^user_[A-Za-z0-9]{6,}$/.test(id))) {
       throw new Error('Invalid user');
+    }
+    if (id !== null && !isSmoke && !(await verifyClerkSession(token, id, clerkConfig.fapiHost))) {
+      throw new Error('Sign in could not be verified');
     }
     if (currentUserId !== id) {
       requestSequence += 1;
@@ -680,6 +743,14 @@ async function launch() {
     if (!publicHttps(url)) throw new Error('Invalid external URL.');
     return shell.openExternal(url);
   });
+  const getPreferredAudio = () => normalizeAudioPreference(catalog.getSetting('preferredAudio', 'en'));
+  handle('settings:audio', () => getPreferredAudio());
+  handle('settings:set-audio', lang => {
+    if (typeof lang !== 'string' || lang.length > 32) throw new Error('Invalid audio language');
+    const normalized = normalizeAudioPreference(lang);
+    catalog.setSetting('preferredAudio', normalized);
+    return normalized;
+  });
 
   // Rebuild registry candidates after a bench so the next domain for the same
   // provider becomes selectable without starting a new source search.
@@ -721,9 +792,17 @@ async function launch() {
     // A title opened long after the last sweep gets a fresh source check in the
     // background so newly healthy adapters are pulling by the next play.
     if (Date.now() - lastMaintenance > 30 * 60_000) maintainSources();
-    const [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
+    let [media, directory] = await Promise.all([catalog.playback(id), catalog.sources.read()]);
     if (sequence !== requestSequence || controller.signal.aborted) return null;
+    if (!media.title.tmdbId && typeof catalog.enrichMissingTmdb === 'function') {
+      const enriched = await catalog.enrichMissingTmdb(media.title, { signal: controller.signal }).catch(() => media.title);
+      if (sequence !== requestSequence || controller.signal.aborted) return null;
+      if (enriched && enriched !== media.title) {
+        media = { ...media, title: enriched, providerRefs: enriched.providers || media.providerRefs };
+      }
+    }
     const earlySources = [];
+    const preferredAudio = getPreferredAudio();
     const found = await resolver.find(media, directory.items, catalog.probes(), {
       signal: controller.signal,
       onMore: extra => {
@@ -733,7 +812,7 @@ async function launch() {
           return;
         }
         const existingUrls = new Set(active.sources.map(item => item.url));
-        const additions = rankSources(extra.filter(item => item?.url && !existingUrls.has(item.url)));
+        const additions = rankSources(extra.filter(item => item?.url && !existingUrls.has(item.url)), { preferredAudio });
         if (!additions.length) return;
         active.sources.push(...additions);
         if (win && !win.isDestroyed()) {
@@ -758,7 +837,7 @@ async function launch() {
         qualityLabel: 'Provider link',
         url: ref.pageUrl,
       }));
-    const sources = rankSources([...direct, ...embeds, ...siteFallbacks]);
+    const sources = rankSources([...direct, ...embeds, ...siteFallbacks], { preferredAudio });
     if (sequence !== requestSequence || controller.signal.aborted) return null;
     const position = catalog.position(id, userId);
     active = { id, sources, media, registryAll, registryShown: registryEmbeds.length };
@@ -830,7 +909,10 @@ async function launch() {
       }
     }
     if (!media || active !== viewing || controller.signal.aborted) return null;
-    const stream = { ...resolver.relayDirectStream({ ...chosen, ...media }), discovered: true };
+    const audioLanguages = Array.isArray(media.audioLanguages) && media.audioLanguages.length
+      ? media.audioLanguages
+      : (Array.isArray(chosen.audioLanguages) ? chosen.audioLanguages : []);
+    const stream = { ...resolver.relayDirectStream({ ...chosen, ...media, audioLanguages }), discovered: true };
     viewing.sources[index] = stream;
     useSubtitleReferences(viewing, stream);
     return stream;

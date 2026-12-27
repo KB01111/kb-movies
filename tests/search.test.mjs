@@ -265,6 +265,22 @@ test('non-Latin titles are indexed, searchable and kept distinct by year', async
   assert.ok(result.items.some(item => item.title === 'もののけ姫'));
 });
 
+test('index migration rebuilds stored provider_item norm_title keys', t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store(movie('tt0211915', 'Amélie', '2001', ['Comedy']));
+  catalog.upsertProviderItem.run(
+    'cno', 'movie', '194', 'tt0211915', 'Amélie', 'am lie', '2001', '', '{}', Date.now(),
+  );
+  catalog.db.prepare("INSERT OR REPLACE INTO meta VALUES ('index', '1')").run();
+  catalog.migrateIndex();
+
+  const row = catalog.db.prepare(
+    "SELECT norm_title FROM provider_item WHERE provider = 'cno' AND external_id = '194'",
+  ).get();
+  assert.equal(row.norm_title, 'amélie');
+});
+
 test('browsing fans out to every adapter with catalog capability', async t => {
   const seen = [];
   t.mock.method(globalThis, 'fetch', async url => {
@@ -279,16 +295,18 @@ test('browsing fans out to every adapter with catalog capability', async t => {
   t.after(() => catalog.db.close());
 
   await catalog.browseCatalog({ section: 'popular', type: 'movie', fanoutDeadlineMs: 2_000 });
+  assert.ok(seen.some(url => url.startsWith('https://bikiniflix.xyz/')), 'bikiniflix browse was not requested');
   assert.ok(seen.some(url => url.startsWith('https://cno.to/')), 'cno browse was not requested');
   assert.ok(seen.some(url => url.startsWith('https://play4u.org/')), 'play4u browse was not requested');
   assert.ok(seen.some(url => url.startsWith('https://bingebang.sx/')), 'bingebang browse was not requested');
   assert.ok(seen.some(url => url.startsWith('https://fli.cx/')), 'flicx browse was not requested');
 });
 
-test('a blocked provider search reports the challenge instead of an empty result', async t => {
+test('a blocked provider search preserves challenge status across stale cache and concurrent callers', async t => {
   t.mock.method(globalThis, 'fetch', async url => {
     const href = String(url);
     if (href.includes('cno.to/api/search')) {
+      await new Promise(resolve => setTimeout(resolve, 25));
       return new Response('<title>Just a moment...</title>', {
         status: 403, headers: { 'content-type': 'text/html' },
       });
@@ -298,9 +316,26 @@ test('a blocked provider search reports the challenge instead of an empty result
   const catalog = new Catalog(':memory:');
   t.after(() => catalog.db.close());
 
-  const result = await catalog.browseCatalog({ query: 'the matrix', source: 'cno', type: 'movie' });
-  assert.deepEqual(result.items, []);
-  assert.equal(result.providerStatus.cno, 'challenge');
+  // Concurrent all-source and single-source requests share the in-flight cache task.
+  const [allRes, singleRes] = await Promise.all([
+    catalog.browseCatalog({ query: 'the matrix', source: 'all', type: 'movie' }),
+    catalog.browseCatalog({ query: 'the matrix', source: 'cno', type: 'movie' }),
+  ]);
+  assert.equal(allRes.providerStatus.cno, 'challenge');
+  assert.equal(singleRes.providerStatus.cno, 'challenge');
+
+  // Even when an expired cache entry exists (with empty items), challenge is not overwritten.
+  catalog.writeCache.run(
+    'prov:cno:movie::popular:the matrix:p1',
+    0,
+    JSON.stringify({ items: [], hasMore: false, nextPage: null }),
+  );
+  const staleSingle = await catalog.browseCatalog({ query: 'the matrix', source: 'cno', type: 'movie' });
+  assert.equal(staleSingle.stale, true);
+  assert.equal(staleSingle.providerStatus.cno, 'challenge');
+
+  const staleAll = await catalog.browseCatalog({ query: 'the matrix', source: 'all', type: 'movie' });
+  assert.equal(staleAll.providerStatus.cno, 'challenge');
 });
 
 test('an explicit provider page is not supplemented with other sources', async t => {
@@ -379,4 +414,78 @@ test('The Continental is added once as a series with its full title and found ac
   assert.equal(catalog.searchLocal(fullTitle, { type: 'series' })[0]?.id, 'tt6486762');
   assert.equal(catalog.searchLocal('The Continental', { type: 'series' })[0]?.id, 'tt6486762');
   assert.equal(catalog.searchLocal(fullTitle, { type: 'series' }).filter(item => item.id === 'tt6486762').length, 1);
+});
+
+test('browseCatalog keeps provider links without copying unverified TMDB ids and guards excluded relinks and conflicts', async t => {
+  let providerImdb = null;
+  let cinemetaMetas = [{ type: 'series', id: 'tt10709628', name: 'Astartes', releaseInfo: '2018' }];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      return Response.json({
+        results: [{ id: '345777', title: 'Astartes', year: '2018', type: 'tv', ...(providerImdb ? { imdbId: providerImdb } : {}) }],
+        totalPages: 1,
+      });
+    }
+    if (href.includes('v3-cinemeta')) {
+      await new Promise(resolve => setTimeout(resolve, 40));
+      return Response.json({ metas: cinemetaMetas });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  // Unverified provider match (no imdbId): link provider, keep tmdbId null, do not relink.
+  const unverified = new Catalog(':memory:');
+  t.after(() => unverified.db.close());
+  const r1 = await unverified.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
+  assert.equal(r1.items.length, 1);
+  assert.equal(r1.items[0].id, 'tt10709628');
+  assert.equal(r1.items[0].tmdbId, null);
+  assert.deepEqual(r1.items[0].providers.map(p => p.id), ['cno']);
+  assert.equal(JSON.parse(unverified.readMovie.get('tt10709628').data).tmdbId, null);
+  assert.equal(unverified.db.prepare(
+    "SELECT canonical_id FROM provider_item WHERE provider = 'cno' AND type = 'series' AND external_id = '345777'",
+  ).get().canonical_id, 'src~cno~345777');
+
+  // Direct ingest without matching imdbId also keeps tmdbId null on an IMDb record.
+  unverified.ingestProviderItem({
+    provider: 'cno', externalId: '345777', type: 'series', title: 'Astartes', year: '2018',
+    tmdbId: 345777, imdbId: null, pageUrl: 'https://cno.to/show/345777',
+  });
+  assert.equal(JSON.parse(unverified.readMovie.get('tt10709628').data).tmdbId, null);
+
+  // Explicit matching imdbId: copies tmdbId, persists, and relinks src~ row.
+  providerImdb = 'tt10709628';
+  const verified = new Catalog(':memory:');
+  t.after(() => verified.db.close());
+  const r2 = await verified.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
+  assert.equal(r2.items[0].tmdbId, 345777);
+  assert.equal(JSON.parse(verified.readMovie.get('tt10709628').data).tmdbId, 345777);
+  assert.equal(verified.db.prepare(
+    "SELECT canonical_id FROM provider_item WHERE provider = 'cno' AND type = 'series' AND external_id = '345777'",
+  ).get().canonical_id, 'tt10709628');
+
+  // Excluded canonical record: skips both store and relink.
+  const excludedCat = new Catalog(':memory:');
+  t.after(() => excludedCat.db.close());
+  excludedCat.store({ id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', excluded: true });
+  excludedCat.upsertProviderItem.run(
+    'cno', 'series', '345777', 'src~cno~345777', 'Astartes', 'astartes', '2018',
+    'https://cno.to/show/345777', JSON.stringify({ tmdbId: 345777, imdbId: 'tt10709628' }), Date.now(),
+  );
+  excludedCat.persistCatalogMerges(
+    new Map([['tt10709628', { id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: 345777, providers: [] }]]),
+    [['tt10709628', 'cno', 'series', '345777']],
+  );
+  assert.equal(excludedCat.db.prepare(
+    "SELECT canonical_id FROM provider_item WHERE provider = 'cno' AND type = 'series' AND external_id = '345777'",
+  ).get().canonical_id, 'src~cno~345777');
+
+  // Conflicting explicit imdbIds on the same title+year remain separate.
+  cinemetaMetas = [{ type: 'series', id: 'tt9999999', name: 'Astartes', releaseInfo: '2018' }];
+  const conflictCat = new Catalog(':memory:');
+  t.after(() => conflictCat.db.close());
+  const r3 = await conflictCat.browseCatalog({ section: 'popular', query: 'Astartes', type: 'series' });
+  assert.equal(r3.items.length, 2);
+  assert.equal(r3.items.find(i => i.id === 'tt9999999').tmdbId, null);
 });

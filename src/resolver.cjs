@@ -11,6 +11,8 @@ const { families, adaptersFor, createAdapterChecks } = require('./source-adapter
 const { resolveDirectStreams } = require('./providers/registry.mjs');
 const { BROWSER_UA, publicHttpsUrl, qualityLabelFor, srtToVtt } = require('./providers/http.mjs');
 const { createMediaRelay, probePlaylist, readSubtitle } = require('./media-relay.cjs');
+const { isPlayableSource } = require('./playable.cjs');
+const { normalizeSourceAudioLanguages } = require('./ui/audio.js');
 
 const { MAX_VTT_BYTES } = require('./subtitle-limits.cjs');
 
@@ -149,7 +151,8 @@ async function createResolver({ blocked = () => false } = {}) {
       width: Number(stream.width) || 0,
       qualityLabel: stream.qualityLabel || qualityLabelFor(height),
       codec: stream.codec || '',
-      audioLanguages: Array.isArray(stream.audioLanguages) ? stream.audioLanguages : [],
+      audioLanguages: normalizeSourceAudioLanguages(stream.audioLanguages, stream.audioLabel || ''),
+      ...(stream.audioLabel ? { audioLabel: stream.audioLabel } : {}),
       subtitles,
     };
   }
@@ -193,8 +196,8 @@ async function createResolver({ blocked = () => false } = {}) {
             episodes: (episodes || []).map(({ season, episode, title }) => ({ season, episode, title })),
           }),
         }, {
-          deadlineMs: 18_000,
-          sourceConcurrency: 6,
+          deadlineMs: 12_000,
+          sourceConcurrency: 8,
           ...(signal ? { signal } : {}),
         });
         if (signal?.aborted) return [];
@@ -238,7 +241,11 @@ async function createResolver({ blocked = () => false } = {}) {
             frameRate: probe?.frameRate || 0,
             videoRange: probe?.videoRange || '',
             codec: probe?.codec || '',
-            audioLanguages: probe?.audioLanguages || [],
+            audioLanguages: normalizeSourceAudioLanguages([
+              ...(Array.isArray(probe?.audioLanguages) ? probe.audioLanguages : []),
+              ...(Array.isArray(stream.audioLanguages) ? stream.audioLanguages : []),
+              ...(stream.language ? [stream.language] : []),
+            ]),
             qualityLabel: probe?.qualityLabel,
             headers: stream.headers,
             subtitles: (stream.subtitles ?? []).map(t => ({
@@ -265,7 +272,9 @@ async function createResolver({ blocked = () => false } = {}) {
       // then hand it to onMore instead of making the viewer stare at the
       // "checking sources" screen for the engine's full 18s deadline. Late
       // arrivals still append (and auto-upgrade in the player) when they land.
-      if (customMapped.length && typeof onMore === 'function') {
+      const hasPlayable = customMapped.some(isPlayableSource);
+      const hasMeasuredDirect = customMapped.some(item => (item.type === 'hls' || item.type === 'file') && (Number(item.height) || 0) > 0);
+      if (hasPlayable && typeof onMore === 'function') {
         let settled = false;
         let settledResults = [];
         const tracked = webstreamTask.then(extra => {
@@ -273,7 +282,21 @@ async function createResolver({ blocked = () => false } = {}) {
           settledResults = extra;
           return extra;
         });
-        await Promise.race([tracked, new Promise(resolve => setTimeout(resolve, 2500))]);
+        const graceMs = hasMeasuredDirect ? 1500 : 2500;
+        let graceTimer;
+        await Promise.race([
+          tracked,
+          new Promise(resolve => {
+            if (signal?.aborted) return resolve();
+            graceTimer = setTimeout(resolve, graceMs);
+            graceTimer.unref?.();
+            signal?.addEventListener('abort', () => {
+              clearTimeout(graceTimer);
+              resolve();
+            }, { once: true });
+          }),
+        ]);
+        clearTimeout(graceTimer);
         if (signal?.aborted) return [];
         if (settled) return [...customMapped, ...settledResults];
         void tracked.then(extra => {

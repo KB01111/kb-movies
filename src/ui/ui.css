@@ -308,6 +308,22 @@ main {
 @keyframes shimmer { to { background-position: -300% 0; } }
 
 /* Sources */
+.audio-pref-card {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 20px;
+  padding: 14px 18px; margin-bottom: 22px;
+  border-radius: var(--radius); background: var(--layer-alt); border: 1px solid var(--line);
+}
+.audio-pref-copy { display: grid; gap: 3px; min-width: 0; }
+.audio-pref-copy strong { font-size: 14px; font-weight: 700; }
+.audio-pref-copy p { font-size: 12px; color: var(--soft); line-height: 1.45; }
+.audio-pref-control { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.audio-pref-control select {
+  height: 34px; min-width: 190px; padding: 0 10px;
+  border: 1px solid var(--line-strong); border-radius: 7px;
+  background: #1f2430; color: var(--text); font-size: 12.5px; font-weight: 600;
+}
+.audio-pref-saved { min-width: 38px; font-size: 12px; font-weight: 650; color: var(--good); }
+
 .adapter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; margin-bottom: 24px; }
 .adapter-card {
   display: flex; flex-direction: column; gap: 10px; padding: 14px 16px;
@@ -564,9 +580,8 @@ html.auth-locked body > header, html.auth-locked body > .shell { filter: blur(2p
 .auth-brand strong span { font-weight: 420; color: #cfd4dc; }
 .auth-brand p { margin-top: 2px; font-size: 12.5px; color: var(--soft); }
 .auth-mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; color: var(--accent-ink); background: linear-gradient(145deg, #ffc89b, var(--accent) 55%, #e48a4d); box-shadow: 0 8px 24px var(--accent-glow), inset 0 1px 0 #ffffff70; font-size: 14px; flex: 0 0 auto; }
-.auth-footnote { font-size: 11.5px; line-height: 1.55; color: var(--faint); text-align: center; }
+.auth-footnote { font-size: 11.5px; line-height: 1.55; color: var(--soft); text-align: center; }
 .auth-card code { padding: 1px 5px; border-radius: 5px; background: #ffffff12; color: var(--text); }
-
 
 .account { position: relative; display: grid; width: 100%; }
 .account-trigger { display: grid; grid-template-columns: 26px minmax(0, 1fr) 14px; align-items: center; gap: 8px; width: 100%; padding: 5px 6px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); text-align: left; transition: background .15s, border-color .15s; }
@@ -592,9 +607,12 @@ main { scrollbar-gutter: stable; }
 .hero .eyebrow { filter: drop-shadow(0 2px 10px #0008); }
 .hero .description { color: #dde2e9; }
 .hero-dots { padding: 5px 8px; border-radius: 99px; background: #0b0d12b8; border: 1px solid #ffffff17; backdrop-filter: blur(12px); }
-.hero-dots button { width: 7px; height: 7px; }
-.hero-dots button[aria-current] { width: 22px; }
-.hero-dots button.hero-toggle { width: 22px; height: 22px; margin-left: 2px; background: #ffffff12; }
+.hero-dots button { width: 24px; height: 24px; padding: 0; border: 0; background: transparent; display: grid; place-items: center; }
+.hero-dots button::before { content: ""; width: 7px; height: 7px; border-radius: 99px; background: currentColor; opacity: .45; }
+.hero-dots button[aria-current] { width: 24px; }
+.hero-dots button[aria-current]::before { width: 22px; opacity: 1; background: var(--accent); }
+.hero-dots button.hero-toggle { width: 24px; height: 24px; margin-left: 2px; background: #ffffff12; }
+.hero-dots button.hero-toggle::before { display: none; }
 .hero-dots button.hero-toggle:hover { background: #ffffff24; }
 .provider-bar, .category-bar { padding: 2px 0; }
 .provider-pill { letter-spacing: -.01em; }
@@ -635,9 +653,22 @@ dialog { background: #12151cfc; border-color: #ffffff2b; }
   .account-trigger { grid-template-columns: 1fr; padding: 4px; justify-items: center; }
   .account-menu { left: 8px; }
   .account { margin-bottom: 6px; }
+  .sidebar-footer { display: grid; justify-items: center; }
+  .sidebar-footer > :not(#account-root) { display: none; }
 }
 @media (max-width: 860px) {
   .auth-card { padding: 22px; }
   .hero { height: clamp(300px, 42vh, 440px); }
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}

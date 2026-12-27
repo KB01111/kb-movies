@@ -1,4 +1,5 @@
 import { BROWSER_UA, fetchJson, fetchText, firstText, pickProviderMatch, probeHlsMaster, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { formatAudioLanguage, normalizeSourceAudioLanguages } from '../ui/audio.js';
 
 const ORIGIN = 'https://play4u.org';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
@@ -93,7 +94,7 @@ function extractSealKey(html) {
 export const play4uAdapter = {
   id: 'play4u',
   name: 'Play4u',
-  domains: ['play4u.org'],
+  domains: ['play4u.org', 'hdplay4u.tv', 'vegaplay.im'],
   primaryUrl: `${ORIGIN}/`,
   tier: 'custom-dedicated',
   maxQuality: '1080p',
@@ -136,12 +137,21 @@ export const play4uAdapter = {
     if (!raw) return null;
     const base = toCatalogItem(raw, type);
     if (!base) return null;
-    if (type === 'series' && Array.isArray(seriesData?.seasons)) {
+    const rawSeasons = Array.isArray(seriesData?.seasons)
+      ? seriesData.seasons
+      : seriesData?.seasons && typeof seriesData.seasons === 'object'
+        ? Object.values(seriesData.seasons)
+        : [];
+    if (type === 'series' && rawSeasons.length) {
       const episodes = [];
-      for (const s of seriesData.seasons) {
+      for (const s of rawSeasons) {
+        if (!s || typeof s !== 'object') continue;
         const sNum = Number(s.season_number ?? s.number ?? s.season);
-        for (const ep of Array.isArray(s.episodes) ? s.episodes : []) {
-          const eNum = Number(ep.episode_number ?? ep.number ?? ep.episode);
+        const rawEps = Array.isArray(s.episodes)
+          ? s.episodes
+          : s.episodes && typeof s.episodes === 'object' ? Object.values(s.episodes) : [];
+        for (const ep of rawEps) {
+          const eNum = Number(ep?.episode_number ?? ep?.number ?? ep?.episode);
           if (!Number.isInteger(sNum) || !Number.isInteger(eNum)) continue;
           episodes.push({
             season: sNum,
@@ -198,11 +208,20 @@ export const play4uAdapter = {
       }
     }
 
-    const streams = await Promise.all(playData.streams.slice(0, 4).map(async stream => {
-      const hlsUrl = unsealPlay4u(stream?.m3u8_url, sealKey);
-      if (!hlsUrl) return null;
+    const hlsCandidates = playData.streams
+      .slice(0, 4)
+      .map(stream => ({ stream, hlsUrl: unsealPlay4u(stream?.m3u8_url, sealKey) }))
+      .filter(entry => Boolean(entry.hlsUrl));
+    if (!hlsCandidates.length) return [];
+
+    const streams = await Promise.all(hlsCandidates.map(async ({ stream, hlsUrl }) => {
       const probe = await probeHlsMaster(hlsUrl, { headers: HEADERS, timeoutMs: 5500, signal });
       if (!probe.valid) return null;
+      const audioLanguages = normalizeSourceAudioLanguages(
+        [...(probe.audioLanguages || []), stream.lang, stream.language, stream.audio].filter(Boolean),
+        stream.label || '',
+      );
+      const audioLabel = audioLanguages.length === 1 ? formatAudioLanguage(audioLanguages[0]) : '';
       return {
         url: hlsUrl,
         type: 'hls',
@@ -218,7 +237,8 @@ export const play4uAdapter = {
         videoRange: probe.videoRange || '',
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
-        audioLanguages: probe.audioLanguages,
+        audioLanguages,
+        ...(audioLabel ? { audioLabel } : {}),
         headers: { ...HEADERS, 'User-Agent': BROWSER_UA },
         subtitles,
       };

@@ -1,8 +1,12 @@
 import { isIP } from 'node:net';
+import https from 'node:https';
 import { lookup } from 'node:dns/promises';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 
 export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+const NATIVE_FETCH = globalThis.fetch;
+const safeAgent = new https.Agent({ keepAlive: true, maxSockets: 8, maxTotalSockets: 48 });
 const dnsCache = new Map();
 const DNS_CACHE_TTL_MS = 5 * 60_000;
 
@@ -48,15 +52,137 @@ async function isBlockedByDns(hostname, lookupFn = lookup) {
   }
   try {
     const records = await lookupFn(key, { all: true, verbatim: true });
-    const blocked = Array.isArray(records) && records.some(rec => isPrivateIp(rec.address));
+    const blocked = !Array.isArray(records) || !records.length || records.some(rec => isPrivateIp(rec.address));
     if (lookupFn === lookup) {
       dnsCache.set(key, { blocked, expires: Date.now() + DNS_CACHE_TTL_MS });
       if (dnsCache.size > 512) dnsCache.delete(dnsCache.keys().next().value);
     }
     return blocked;
   } catch {
+    return lookupFn !== lookup;
+  }
+}
+
+export async function lookupPublic(host, options, callback, lookupFn = lookup) {
+  const opts = typeof options === 'number' ? { family: options } : (options || {});
+  try {
+    const addresses = await lookupFn(host, { all: true, family: opts.family || 0, verbatim: true });
+    if (!Array.isArray(addresses) || !addresses.length || addresses.some(({ address }) => isPrivateIp(address))) {
+      const error = new Error('Destination host does not resolve to public addresses');
+      error.code = 'ESSRF';
+      callback(error);
+      return;
+    }
+    if (opts.all) callback(null, addresses);
+    else callback(null, addresses[0].address, addresses[0].family);
+  } catch (error) {
+    callback(error);
+  }
+}
+
+function originAllowed(url, allowedOrigins) {
+  if (!allowedOrigins) return true;
+  const set = allowedOrigins instanceof Set ? allowedOrigins : new Set(allowedOrigins);
+  if (!set.size) return true;
+  try {
+    return set.has(new URL(url).origin);
+  } catch {
     return false;
   }
+}
+
+function nodeHeadersToFetchHeaders(rawHeaders) {
+  const out = new Headers();
+  for (const [key, value] of Object.entries(rawHeaders || {})) {
+    if (Array.isArray(value)) {
+      for (const item of value) out.append(key, String(item));
+    } else if (value !== undefined) {
+      out.set(key, String(value));
+    }
+  }
+  return out;
+}
+
+function httpsFetchHop(url, { method = 'GET', headers, body, signal, maxBytes, lookupFn = lookup }) {
+  return new Promise(resolve => {
+    let settled = false;
+    const done = result => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const reqHeaders = { 'accept-encoding': 'identity', ...headers };
+    let payload = null;
+    if (body !== undefined && body !== null) {
+      payload = typeof body === 'string' || Buffer.isBuffer(body)
+        ? body
+        : body instanceof Uint8Array
+          ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+          : String(body);
+    }
+    const request = https.request(url, {
+      method,
+      headers: reqHeaders,
+      signal,
+      agent: safeAgent,
+      lookup: (host, options, callback) => { void lookupPublic(host, options, callback, lookupFn); },
+    }, response => {
+      const status = Number(response.statusCode) || 0;
+      const responseHeaders = nodeHeadersToFetchHeaders(response.headers);
+      if (status >= 300 && status < 400) {
+        response.destroy();
+        done({ redirect: true, status, headers: responseHeaders });
+        return;
+      }
+      const encoding = String(response.headers['content-encoding'] || '').trim().toLowerCase();
+      let stream = response;
+      if (encoding === 'gzip' || encoding === 'x-gzip') stream = response.pipe(createGunzip());
+      else if (encoding === 'deflate') stream = response.pipe(createInflate());
+      else if (encoding === 'br') stream = response.pipe(createBrotliDecompress());
+
+      const chunks = [];
+      let total = 0;
+      const fail = (statusCode = 0) => {
+        response.destroy();
+        if (stream !== response) stream.destroy();
+        done({ ok: false, status: statusCode, url, contentType: responseHeaders.get('content-type') || '', headers: responseHeaders, bytes: null });
+      };
+      stream.on('data', chunk => {
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          fail(413);
+          return;
+        }
+        chunks.push(chunk);
+      });
+      stream.on('error', () => fail(0));
+      stream.on('end', () => {
+        const merged = Buffer.concat(chunks, total);
+        const bytes = new Uint8Array(merged.buffer, merged.byteOffset, merged.byteLength);
+        done({
+          ok: status >= 200 && status < 300,
+          status,
+          url,
+          contentType: responseHeaders.get('content-type') || '',
+          headers: responseHeaders,
+          bytes,
+        });
+      });
+    });
+    request.on('error', error => {
+      done({
+        ok: false,
+        status: 0,
+        url,
+        contentType: '',
+        headers: null,
+        bytes: null,
+        ...(error?.code === 'ESSRF' ? { blocked: 'ssrf' } : {}),
+      });
+    });
+    if (payload !== null) request.write(payload);
+    request.end();
+  });
 }
 
 export function publicHttpsUrl(raw) {
@@ -139,12 +265,48 @@ function combineSignals(signal, timeoutMs) {
   return controller.signal;
 }
 
-export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024, maxRedirects = 3, extraInit = {}, checkDns = false, lookupFn = lookup } = {}) {
+export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024, maxRedirects = 3, extraInit = {}, checkDns = false, allowedOrigins = null, lookupFn = lookup } = {}) {
   let current = publicHttpsUrl(url);
   if (!current) return { ok: false, status: 0, url: '', contentType: '', headers: null, bytes: null };
+  if (!originAllowed(current, allowedOrigins)) {
+    return { ok: false, status: 0, url: current, contentType: '', headers: null, bytes: null, blocked: 'ssrf' };
+  }
   const combined = combineSignals(signal, timeoutMs);
   const hasUserAgent = Object.keys(headers ?? {}).some(key => key.toLowerCase() === 'user-agent');
+  const mergedHeaders = {
+    ...(!hasUserAgent && { 'User-Agent': BROWSER_UA }),
+    'Accept': 'text/html,application/json,application/vnd.apple.mpegurl,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    ...headers,
+  };
+  const usePinningHttps = checkDns && globalThis.fetch === NATIVE_FETCH;
+
   for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    if (usePinningHttps) {
+      const result = await httpsFetchHop(current, {
+        method: extraInit?.method || 'GET',
+        headers: mergedHeaders,
+        body: extraInit?.body,
+        signal: combined,
+        maxBytes,
+        lookupFn,
+      });
+      if (result.redirect) {
+        const location = result.headers.get('location');
+        if (!location || hop === maxRedirects) {
+          return { ok: false, status: result.status, url: current, contentType: '', headers: result.headers, bytes: null };
+        }
+        let nextUrl = '';
+        try { nextUrl = publicHttpsUrl(new URL(location, current).href); } catch { nextUrl = ''; }
+        if (!nextUrl || !originAllowed(nextUrl, allowedOrigins)) {
+          return { ok: false, status: 0, url: current, contentType: '', headers: result.headers, bytes: null, blocked: 'ssrf' };
+        }
+        current = nextUrl;
+        continue;
+      }
+      return result;
+    }
+
     if (checkDns && await isBlockedByDns(new URL(current).hostname, lookupFn)) {
       return { ok: false, status: 0, url: current, contentType: '', headers: null, bytes: null, blocked: 'ssrf' };
     }
@@ -152,12 +314,7 @@ export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, sign
     try {
       response = await fetch(current, {
         ...extraInit,
-        headers: {
-          ...(!hasUserAgent && { 'User-Agent': BROWSER_UA }),
-          'Accept': 'text/html,application/json,application/vnd.apple.mpegurl,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-          ...headers,
-        },
+        headers: mergedHeaders,
         redirect: 'manual',
         signal: combined,
       });
@@ -172,7 +329,9 @@ export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, sign
       }
       let nextUrl = '';
       try { nextUrl = publicHttpsUrl(new URL(location, current).href); } catch { nextUrl = ''; }
-      if (!nextUrl) return { ok: false, status: 0, url: current, contentType: '', headers: response.headers, bytes: null, blocked: 'ssrf' };
+      if (!nextUrl || !originAllowed(nextUrl, allowedOrigins)) {
+        return { ok: false, status: 0, url: current, contentType: '', headers: response.headers, bytes: null, blocked: 'ssrf' };
+      }
       current = nextUrl;
       continue;
     }
@@ -209,8 +368,11 @@ export async function fetchSafeBytes(url, { headers = {}, timeoutMs = 6500, sign
   return { ok: false, status: 0, url: current, contentType: '', headers: null, bytes: null };
 }
 
-export async function fetchText(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024 } = {}) {
-  const res = await fetchSafeBytes(url, { headers, timeoutMs, signal, maxBytes });
+export async function fetchText(url, { headers = {}, timeoutMs = 6500, signal, maxBytes = 2 * 1024 * 1024, maxRedirects = 3, checkDns = false, allowedOrigins = null, lookupFn } = {}) {
+  const res = await fetchSafeBytes(url, {
+    headers, timeoutMs, signal, maxBytes, maxRedirects, checkDns, allowedOrigins,
+    ...(lookupFn ? { lookupFn } : {}),
+  });
   if (!res.bytes) return { ok: false, status: res.status, url: res.url, contentType: res.contentType, text: '', blocked: res.blocked };
   const text = new TextDecoder().decode(res.bytes);
   if (isChallengeResponse(res.status, res.headers, text)) {
@@ -270,7 +432,9 @@ export function parseHlsMaster(manifest) {
       if (better) best = candidate;
       maxHeight = Math.max(maxHeight, height);
     } else if (line.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(line)) {
-      const lang = /LANGUAGE="([^"]+)"/i.exec(line)?.[1] || /NAME="([^"]+)"/i.exec(line)?.[1];
+      const rawLang = /LANGUAGE="([^"]+)"/i.exec(line)?.[1]?.trim() || '';
+      const rawName = /NAME="([^"]+)"/i.exec(line)?.[1]?.trim() || '';
+      const lang = (rawLang && !/^(?:und|unk|unknown|mul|zxx)$/i.test(rawLang)) ? rawLang : rawName;
       if (lang) audioLanguages.add(lang);
     }
   }
@@ -279,7 +443,7 @@ export function parseHlsMaster(manifest) {
     valid: true,
     height,
     width: best.width,
-    bitrate: best.bitrate || maxBitrate,
+    bitrate: best.bitrate,
     frameRate: best.frameRate,
     videoRange: best.videoRange,
     qualityLabel: qualityLabelFor(height),
@@ -296,6 +460,8 @@ export function normalizeMatchTitle(value) {
   return String(value ?? '')
     .toLowerCase()
     .replace(/&/g, ' and ')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
     .normalize('NFC')
     .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ')
     .replace(/\s+/g, ' ')
@@ -323,8 +489,12 @@ export function titleMatchesQuery(query, title) {
   if (candidate.includes(needle)) return true;
   const needleTokens = needle.split(' ').filter(Boolean);
   const candidateTokens = candidate.split(' ').filter(Boolean);
-  if (candidateTokens.length && candidateTokens.every(token => needleTokens.includes(token))) return true;
-  return needleTokens.every(token => candidateTokens.includes(token));
+  if (needleTokens.every(token => candidateTokens.includes(token))) return true;
+  if (needle.startsWith(`${candidate} `)) return true;
+  const needleBase = titleBase(query);
+  const candidateBase = titleBase(title);
+  if (!needleBase || !candidateBase) return false;
+  return stripLeadingArticle(needleBase) === stripLeadingArticle(candidateBase);
 }
 
 function stripLeadingArticle(title) {
@@ -347,7 +517,7 @@ export function pickProviderMatch(items, { title = '', year = '', tmdbId = null,
       : /^tt\d{7,12}$/.test(item.externalId || '') ? item.externalId : null;
     const itemTmdb = Number.isSafeInteger(Number(item.tmdbId)) && Number(item.tmdbId) > 0
       ? Number(item.tmdbId)
-      : (/^\d+$/.test(String(item.externalId || '')) ? Number(item.externalId) : null);
+      : null;
     if (wantedImdb && itemImdb === wantedImdb) {
       score = 1000;
     } else if (wantedTmdb && itemTmdb === wantedTmdb) {
@@ -378,8 +548,11 @@ export function pickProviderMatch(items, { title = '', year = '', tmdbId = null,
   return bestScore >= 350 ? best : null;
 }
 
-export async function probeHlsMaster(url, { headers = {}, timeoutMs = 5500, signal } = {}) {
-  const res = await fetchText(url, { headers, timeoutMs, signal });
+export async function probeHlsMaster(url, { headers = {}, timeoutMs = 5500, signal, maxRedirects = 3, checkDns = false, allowedOrigins = null, lookupFn } = {}) {
+  const res = await fetchText(url, {
+    headers, timeoutMs, signal, maxRedirects, checkDns, allowedOrigins,
+    ...(lookupFn ? { lookupFn } : {}),
+  });
   if (!res.ok) return { valid: false, blocked: res.blocked };
   return parseHlsMaster(res.text);
 }

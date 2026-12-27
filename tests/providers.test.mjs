@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, BROWSER_UA, exactTitleMatch, pickProviderMatch,
+  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, lookupPublic, BROWSER_UA, exactTitleMatch, pickProviderMatch,
 } from '../src/providers/http.mjs';
-import { unsealPlay4u } from '../src/providers/play4u.mjs';
+import { unsealPlay4u, play4uAdapter } from '../src/providers/play4u.mjs';
+import { bikiniflixAdapter } from '../src/providers/bikiniflix.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
+import { cnoAdapter } from '../src/providers/cno.mjs';
 import { flicxAdapter } from '../src/providers/flicx.mjs';
 import { providerTitleId, titleId, playbackKey, normalizeEpisodes } from '../src/episodes.mjs';
 import { Catalog } from '../src/catalog.mjs';
@@ -50,30 +52,6 @@ test('parseHlsMaster extracts 4K resolution, codecs, and alternate audio languag
   assert.equal(parseHlsMaster('{"error":"not found"}').valid, false);
 });
 
-test('series source matching requires an exact title and compatible year', () => {
-  const items = [
-    { title: 'Rome', year: '2018', externalId: 'film' },
-    { title: 'Rome', year: '2005', externalId: 'series' },
-    { title: 'Rome: The Series', year: '2005', externalId: 'unrelated' },
-  ];
-  assert.equal(exactTitleMatch(items, { title: 'Rome', year: '2005' })?.externalId, 'series');
-  assert.equal(exactTitleMatch(items, { title: 'Rome', year: '1999' }), null);
-  assert.equal(exactTitleMatch(items, { title: 'Rome series', year: '2005' }), null);
-});
-
-test('exact title matching accepts identical non-Latin titles', () => {
-  const item = { title: '千と千尋の神隠し' };
-  assert.equal(exactTitleMatch([item], { title: '千と千尋の神隠し' }), item);
-});
-
-test('exact title matching distinguishes non-Latin titles with the same numeric suffix', () => {
-  assert.equal(exactTitleMatch([{ title: '怪獣 8' }], { title: '銀河 8' }), null);
-});
-
-test('exact title matching distinguishes non-ASCII digits', () => {
-  assert.equal(exactTitleMatch([{ title: 'Series ٢' }], { title: 'Series ٣' }), null);
-});
-
 test('parseHlsMaster picks bitrate of the best variant and reports frame rate and range', () => {
   const parsed = parseHlsMaster(`#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,FRAME-RATE=25.000,VIDEO-RANGE=SDR
@@ -89,6 +67,16 @@ test('parseHlsMaster picks bitrate of the best variant and reports frame rate an
   assert.equal(parsed.codec, 'hvc1.1.6.L150');
 });
 
+test('parseHlsMaster does not borrow bitrate from a lower variant when the highest omits bandwidth', () => {
+  const parsed = parseHlsMaster(`#EXTM3U
+#EXT-X-STREAM-INF:RESOLUTION=3840x2160
+/2160.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080
+/1080.m3u8`);
+  assert.equal(parsed.height, 2160);
+  assert.equal(parsed.bitrate, 0);
+});
+
 test('parseHlsMaster falls back to average bandwidth and ignores quoted text', () => {
   const parsed = parseHlsMaster(`#EXTM3U
 #EXT-X-STREAM-INF:VIDEO="main,BANDWIDTH=9000000,alternate",AVERAGE-BANDWIDTH=2500000
@@ -96,16 +84,18 @@ test('parseHlsMaster falls back to average bandwidth and ignores quoted text', (
   assert.equal(parsed.bitrate, 2_500_000);
 });
 
-test('pickProviderMatch matches Unicode titles without accepting unrelated titles or remakes', () => {
+test('pickProviderMatch matches Unicode and accented titles without accepting unrelated titles or remakes', () => {
   const wanted = { title: '千と千尋の神隠し', year: '2001' };
   const unrelated = { title: 'となりのトトロ', year: '2001' };
   const wrongYear = { ...wanted, year: '2020' };
   const exact = { ...wanted };
   assert.equal(pickProviderMatch([unrelated, wrongYear], wanted), null);
   assert.equal(pickProviderMatch([unrelated, wrongYear, exact], wanted), exact);
+  const amelie = { title: 'Amelie', year: '2001', externalId: 'amelie' };
+  assert.equal(pickProviderMatch([amelie], { title: 'Amélie', year: '2001' }), amelie);
 });
 
-test('pickProviderMatch prefers IDs, then exact title + year, and never falls back to first result', () => {
+test('pickProviderMatch prefers IDs, ignores provider-local numeric externalId for TMDB, and never falls back to first result', () => {
   const items = [
     { externalId: '111', title: 'Matrix', year: '2020', tmdbId: 999, imdbId: 'tt9999999' },
     { externalId: '603', title: 'The Matrix', year: '1999', tmdbId: 603, imdbId: 'tt0133093' },
@@ -114,6 +104,12 @@ test('pickProviderMatch prefers IDs, then exact title + year, and never falls ba
   assert.equal(pickProviderMatch(items, { title: 'Matrix', year: '2020', imdbId: 'tt0133093' }).externalId, '603');
   // TMDB id wins over a conflicting title match.
   assert.equal(pickProviderMatch(items, { title: 'Matrix', year: '2020', tmdbId: 603 }).externalId, '603');
+  // A provider-local numeric externalId without an explicit tmdbId must not collide with TMDB id 603.
+  const collision = [
+    { externalId: '603', title: 'Unrelated Film', year: '2021', tmdbId: null },
+    { externalId: '9001', title: 'The Matrix', year: '1999', tmdbId: null },
+  ];
+  assert.equal(pickProviderMatch(collision, { title: 'The Matrix', year: '1999', tmdbId: 603 }).externalId, '9001');
   // Leading article and punctuation differences still match, with the year.
   assert.equal(pickProviderMatch(items, { title: 'Matrix!', year: '1999' }).externalId, '603');
   // Same name, different year: a remake must not be played for the original.
@@ -215,12 +211,39 @@ test('provider movie enrichment shares misses across lookup paths and retries af
   assert.equal(requests, 3);
 });
 
-test('provider-only series picks up its TMDB id from Cinemeta and keeps provider episodes', async t => {
+test('stored movie with TMDB id but no description does not repeatedly fetch Cinemeta', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 2_000_000 });
+  const id = 'src~bingebang~the-matrix-1999-x2';
+  const imdb = 'tt0133093';
+  let cinemetaCalls = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes(`/meta/movie/${imdb}.json`)) {
+      cinemetaCalls += 1;
+      return Response.json({ meta: { id: imdb, type: 'movie', name: 'The Matrix', moviedb_id: 603 } });
+    }
+    if (String(url).includes('bingebang.sx')) {
+      return new Response(`<title>The Matrix</title><body>${imdb}</body>`);
+    }
+    return new Response('', { status: 404 });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store({ id, title: 'The Matrix', type: 'movie', imdbId: imdb, tmdbId: 603, description: '' });
+
+  await catalog.movie(id);
+  await catalog.movie(id);
+  assert.equal(cinemetaCalls, 1);
+});
+
+test('provider-only series picks up its TMDB id from Cinemeta and enriches fresh cache without losing episodes', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 3_000_000 });
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
+  let cinemetaShouldReturnTmdb = false;
   globalThis.fetch = async url => {
     const target = String(url);
     if (target.includes('cinemeta')) {
+      if (!cinemetaShouldReturnTmdb) throw new DOMException('Timed out', 'TimeoutError');
       return Response.json({
         meta: {
           id: 'tt0903747', type: 'series', moviedb_id: 1396, name: 'Breaking Bad', year: '2008',
@@ -249,9 +272,49 @@ test('provider-only series picks up its TMDB id from Cinemeta and keeps provider
     genres: [], pageUrl: 'https://fli.cx/tv/breaking-bad-2008', maxQuality: '4K', playable: true,
   });
   assert.ok(ingested);
-  const { title, episodes } = await catalog.series(ingested.id);
-  assert.equal(title.tmdbId, 1396);
-  assert.deepEqual(episodes.map(ep => ep.key), [`${ingested.id}:1:1`, `${ingested.id}:1:2`]);
+  // Seed a fresh cache entry without TMDB id but with usable episodes.
+  catalog.writeCache.run(`series:${ingested.id}`, Date.now(), JSON.stringify({
+    title: { ...ingested, imdbId: 'tt0903747', tmdbId: null },
+    episodes: normalizeEpisodes(ingested.id, [{ season: 1, episode: 1, title: 'Pilot' }]),
+  }));
+  // Forced enrichment fails on Cinemeta: cached episodes must survive.
+  const first = await catalog.series(ingested.id);
+  assert.equal(first.title.tmdbId, null);
+  assert.deepEqual(first.episodes.map(ep => ep.key), [`${ingested.id}:1:1`]);
+  // Re-reading within the backoff window must not slide the retry deadline forward.
+  t.mock.timers.tick(30_000);
+  const duringBackoff = await catalog.series(ingested.id);
+  assert.equal(duringBackoff.title.tmdbId, null);
+  // After the remaining 30s of the original 60s backoff, enrichment retries and succeeds.
+  cinemetaShouldReturnTmdb = true;
+  t.mock.timers.tick(30_000);
+  const second = await catalog.series(ingested.id);
+  assert.equal(second.title.tmdbId, 1396);
+  assert.deepEqual(second.episodes.map(ep => ep.key), [`${ingested.id}:1:1`, `${ingested.id}:1:2`]);
+});
+
+test('series source matching requires an exact title and compatible year', () => {
+  const items = [
+    { title: 'Rome', year: '2018', externalId: 'film' },
+    { title: 'Rome', year: '2005', externalId: 'series' },
+    { title: 'Rome: The Series', year: '2005', externalId: 'unrelated' },
+  ];
+  assert.equal(exactTitleMatch(items, { title: 'Rome', year: '2005' })?.externalId, 'series');
+  assert.equal(exactTitleMatch(items, { title: 'Rome', year: '1999' }), null);
+  assert.equal(exactTitleMatch(items, { title: 'Rome series', year: '2005' }), null);
+});
+
+test('exact title matching accepts identical non-Latin titles', () => {
+  const item = { title: '千と千尋の神隠し' };
+  assert.equal(exactTitleMatch([item], { title: '千と千尋の神隠し' }), item);
+});
+
+test('exact title matching distinguishes non-Latin titles with the same numeric suffix', () => {
+  assert.equal(exactTitleMatch([{ title: '怪獣 8' }], { title: '銀河 8' }), null);
+});
+
+test('exact title matching distinguishes non-ASCII digits', () => {
+  assert.equal(exactTitleMatch([{ title: 'Series ٢' }], { title: 'Series ٣' }), null);
 });
 
 test('isChallengeResponse detects Cloudflare, Turnstile, and Anubis without bypassing', () => {
@@ -422,16 +485,27 @@ test('bingebang card year comes from the slug, not a poster path', async () => {
   }
 });
 
-test('flicx search keeps only matching titles and resolves relative posters', async () => {
+test('flicx search keeps only matching titles, normalizes punctuation, resolves relative posters, and falls back to ?query=', async () => {
   const originalFetch = globalThis.fetch;
   try {
-    globalThis.fetch = async () => new Response(`<html>
-      <a href="/movie/the-matrix-1999"><img alt="The Matrix" src="/images/matrix.jpg"></a>
-      <a href="/movie/unrelated-film-2020"><img alt="Unrelated Film" src="https://img.example/unrelated.jpg"></a>
-    </html>`, { status: 200, headers: { 'content-type': 'text/html' } });
-    const res = await flicxAdapter.search({ query: 'matrix', type: 'movie', page: 1 });
-    assert.deepEqual(res.items.map(item => item.title), ['The Matrix']);
-    assert.equal(res.items[0].poster, 'https://fli.cx/images/matrix.jpg');
+    globalThis.fetch = async url => {
+      const href = String(url);
+      if (href.includes('?q=Spider-Man')) {
+        return new Response(`<html>
+          <a href="/movie/unrelated-film-2020"><img alt="Unrelated Film" src="https://img.example/unrelated.jpg"></a>
+        </html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (href.includes('?query=Spider-Man')) {
+        return new Response(`<html>
+          <a href="/movie/spider-man-2002"><img src="/images/spider-man.jpg"></a>
+          <a href="/movie/unrelated-film-2020"><img alt="Unrelated Film" src="https://img.example/unrelated.jpg"></a>
+        </html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('', { status: 404 });
+    };
+    const res = await flicxAdapter.search({ query: 'Spider-Man', type: 'movie', page: 1 });
+    assert.deepEqual(res.items.map(item => item.title), ['Spider Man']);
+    assert.equal(res.items[0].poster, 'https://fli.cx/images/spider-man.jpg');
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -475,6 +549,30 @@ test('connector searches find The Continental from its full subtitle title or it
       [{ title: 'The Continental', year: '1952', externalId: 'old' }],
       { title: fullTitle, year: '2023' },
     ), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('cno search checks upstream emptiness before applying the local type filter', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async url => {
+      const href = String(url);
+      if (href.includes('page=1')) {
+        return Response.json({ results: [{ id: '55', title: 'Series Only', type: 'tv', year: '2024' }], totalPages: 3 });
+      }
+      return Response.json({ results: [], totalPages: 3 });
+    };
+    const page1 = await cnoAdapter.search({ query: 'test', type: 'movie', page: 1 });
+    assert.deepEqual(page1.items, []);
+    assert.equal(page1.hasMore, true);
+    assert.equal(page1.nextPage, 2);
+
+    const page2 = await cnoAdapter.search({ query: 'test', type: 'movie', page: 2 });
+    assert.deepEqual(page2.items, []);
+    assert.equal(page2.hasMore, false);
+    assert.equal(page2.nextPage, null);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -535,4 +633,178 @@ test('a cached provider-only series is re-enriched when it still has no TMDB id'
   const cached = await catalog.series(id);
   assert.equal(cached.title.tmdbId, 1396);
   assert.equal(providerFetches, 1, 'the enriched result is served from cache');
+});
+
+test('bikiniflixAdapter resolves unencoded 4K HLS with captions and rejects encoded variants', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('media.bikiniflix.xyz/source1/movie/603')) {
+      return Response.json({
+        encoded: 'none',
+        url: '/asset/bikini1/master.m3u8',
+        captions: [
+          { label: 'English', language: 'en', url: '/asset/bikini1/en.vtt' },
+          { label: 'Bad Host', language: 'es', url: 'https://evil.example/es.vtt' },
+        ],
+      });
+    }
+    if (href.includes('media.bikiniflix.xyz/source1/movie/999')) {
+      return Response.json({ encoded: 'png-xor-a5', url: '/asset/bikini4/enc' });
+    }
+    if (href === 'https://media.bikiniflix.xyz/asset/bikini1/master.m3u8') {
+      return new Response(`#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",URI="/asset/bikini1/en.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=29128000,RESOLUTION=3840x2160,FRAME-RATE=23.976,VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L153.B0"
+/asset/bikini1/4k.m3u8`, { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const streams = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0133093', tmdbId: 603, title: 'The Matrix', year: '1999' },
+  });
+  assert.equal(streams.length, 1);
+  assert.equal(streams[0].height, 2160);
+  assert.equal(streams[0].bitrate, 29_128_000);
+  assert.equal(streams[0].videoRange, 'PQ');
+  assert.equal(streams[0].subtitles.length, 1);
+  assert.equal(streams[0].subtitles[0].url, 'https://media.bikiniflix.xyz/asset/bikini1/en.vtt');
+
+  const encoded = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0000999', tmdbId: 999, title: 'Encoded Film', year: '2025' },
+  });
+  assert.deepEqual(encoded, []);
+});
+
+test('bikiniflixAdapter blocks cross-origin redirects and enforces public DNS at connect time', async t => {
+  // Real connection-time transport (globalThis.fetch unmocked) rejects private DNS before connecting.
+  const connBlocked = await fetchSafeBytes('https://rebind.example.org/source1/movie/603', {
+    checkDns: true,
+    allowedOrigins: ['https://rebind.example.org'],
+    lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+  });
+  assert.equal(connBlocked.ok, false);
+  assert.equal(connBlocked.blocked, 'ssrf');
+
+  const contacted = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    contacted.push(href);
+    if (href.includes('media.bikiniflix.xyz/source1/movie/603')) {
+      return new Response(null, { status: 302, headers: { location: 'https://internal.example.org/secret' } });
+    }
+    if (href.includes('media.bikiniflix.xyz/source1/movie/604')) {
+      return Response.json({ encoded: 'none', url: '/asset/redir/master.m3u8' });
+    }
+    if (href === 'https://media.bikiniflix.xyz/asset/redir/master.m3u8') {
+      return new Response(null, { status: 302, headers: { location: 'https://internal.example.org/private.m3u8' } });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const apiRedir = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0133093', tmdbId: 603, title: 'The Matrix', year: '1999' },
+  });
+  assert.deepEqual(apiRedir, []);
+  const probeRedir = await bikiniflixAdapter.resolve({
+    title: { id: 'tt0133094', tmdbId: 604, title: 'Redirect Probe', year: '1999' },
+  });
+  assert.deepEqual(probeRedir, []);
+  assert.equal(contacted.some(u => u.includes('internal.example.org')), false, 'must never follow cross-origin redirect');
+
+  // Connection-time DNS lookup rejects private/empty records with ESSRF and passes public records.
+  const privateErr = await new Promise(resolve => {
+    void lookupPublic('rebind.example.org', { family: 0 }, err => resolve(err), async () => [
+      { address: '93.184.216.34', family: 4 },
+      { address: '127.0.0.1', family: 4 },
+    ]);
+  });
+  assert.equal(privateErr?.code, 'ESSRF');
+
+  const publicRes = await new Promise((resolve, reject) => {
+    void lookupPublic('public.example.org', { family: 0 }, (err, addr, family) => {
+      if (err) reject(err);
+      else resolve({ addr, family });
+    }, async () => [{ address: '93.184.216.34', family: 4 }]);
+  });
+  assert.deepEqual(publicRes, { addr: '93.184.216.34', family: 4 });
+});
+
+test('cnoAdapter resolves movie and episode sources from current detail endpoints', async t => {
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    seen.push(href);
+    if (href === 'https://cno.to/api/movie/603') {
+      return Response.json({
+        id: 603,
+        sources: [
+          { kind: 'hls', label: 'Server 21', url: '/api/s/21/movie/603' },
+          { kind: 'embed', label: 'Player 1', url: 'https://cinesrc.st/embed/movie/603' },
+        ],
+      });
+    }
+    if (href === 'https://cno.to/api/s/21/movie/603') {
+      return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080\n/1080.m3u8', { status: 200 });
+    }
+    if (href === 'https://cno.to/api/tv/1396/episode/1/1') {
+      return Response.json({
+        sources: [{ kind: 'embed', label: 'Player 1', url: 'https://cinesrc.st/embed/tv/1396?s=1&e=1' }],
+      });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const movieStreams = await cnoAdapter.resolve({ title: { tmdbId: 603, title: 'The Matrix' } });
+  assert.equal(movieStreams.length, 2);
+  assert.equal(movieStreams[0].type, 'hls');
+  assert.equal(movieStreams[0].height, 1080);
+  assert.equal(movieStreams[1].type, 'embed');
+
+  const tvStreams = await cnoAdapter.resolve({
+    title: { tmdbId: 1396, title: 'Breaking Bad' },
+    episode: { season: 1, episode: 1 },
+  });
+  assert.equal(tvStreams.length, 1);
+  assert.equal(tvStreams[0].url, 'https://cinesrc.st/embed/tv/1396?s=1&e=1');
+  assert.ok(seen.includes('https://cno.to/api/movie/603'));
+  assert.ok(seen.includes('https://cno.to/api/tv/1396/episode/1/1'));
+});
+
+test('bingebangAdapter.search uses JSON search API and play4uAdapter.details reads object-keyed seasons', async t => {
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('bingebang.sx/api/search/movie')) {
+      return Response.json({
+        results: [{
+          id: 1, media_type: 'movie', title: 'The Matrix', year: 1999,
+          poster_path: '/p.jpg', backdrop_path: '/b.jpg', overview: 'Neo',
+          vote_average: 8.3, url: '/movie/watch/the-matrix-1999-yqf335',
+        }],
+        total_pages: 2,
+      });
+    }
+    if (href.includes('play4u.org/series/tt15358446')) {
+      return new Response(`<script>window.__PA_SERIES__ = ${JSON.stringify({
+        imdb_id: 'tt15358446', title: 'Dead Boy Detectives',
+        seasons: {
+          '1': { number: 1, episodes: [{ episode_number: 1, title: 'Pilot', air_date: '2024-04-25' }] },
+        },
+      })};</script>`, { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const bb = await bingebangAdapter.search({ query: 'The Matrix', type: 'movie', page: 1 });
+  assert.equal(bb.items.length, 1);
+  assert.equal(bb.items[0].externalId, 'the-matrix-1999-yqf335');
+  assert.equal(bb.items[0].poster, 'https://image.tmdb.org/t/p/w500/p.jpg');
+  assert.equal(bb.hasMore, true);
+  assert.equal(bb.nextPage, 2);
+
+  const p4 = await play4uAdapter.details({ externalId: 'tt15358446', type: 'series' });
+  assert.equal(p4?.episodes?.length, 1);
+  assert.deepEqual(p4.episodes[0], {
+    season: 1, episode: 1, title: 'Pilot', overview: '', thumbnail: '', released: '2024-04-25',
+  });
 });

@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { FmhyDirectory } from './fmhy-directory.mjs';
 import { imdbId, titleId, parseProviderTitleId, normalizeEpisodes, playbackKey, nextEpisode, nextReleaseAt, released, releaseRefreshDue, watched } from './episodes.mjs';
 import { getProviders, getProvider, browseProvider, searchProviders, getProviderDetails } from './providers/registry.mjs';
+import { pickProviderMatch } from './providers/http.mjs';
 import { canonicalGenres, GENRES } from './genres.mjs';
 import { isIndianOrigin } from './region.mjs';
 
@@ -11,13 +12,13 @@ const QUALITY_RANK = { '4K': 4, '2160p': 4, '1440p': 3, '1080p': 2, '720p': 1 };
 // reindexed once after an upgrade instead of on every launch.
 const INDEX_VERSION = '2';
 const LIBRARY_PAGE = 60;
+const MOVIE_META_RETRY_MS = 60_000;
 // A slow or dead adapter must not hold up a page. Provider rows that miss this
 // window are reported as pending, and the request they belong to keeps running
 // so the next page, keystroke or Load more reads them from the cache.
 const FANOUT_DEADLINE_MS = 3000;
 const FANOUT_PENDING = Symbol('fanout-pending');
 const EMPTY_FANOUT = { items: [], hasMore: false, stale: false, offsetDelta: 0 };
-const MOVIE_META_RETRY_MS = 60_000;
 
 // Resolves every task, substituting FANOUT_PENDING for one that has not
 // settled after `ms`. The task itself is not cancelled.
@@ -46,11 +47,6 @@ function normTitle(value) {
     .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function validTmdbId(value) {
-  const n = Number(value);
-  return Number.isSafeInteger(n) && n > 0 ? n : null;
-}
-
 // Catalogue providers often omit the subtitle that the official title carries
 // ("The Continental" vs "The Continental: From the World of John Wick").
 // Matching on the base title keeps one canonical record for both spellings,
@@ -72,8 +68,13 @@ function sameTitleVariant(a, b) {
   if (left === right) return true;
   const leftBase = titleBase(a);
   const rightBase = titleBase(b);
-  if (leftBase && rightBase && leftBase === rightBase) return true;
-  return Boolean(leftBase && rightBase && stripLeadingArticle(leftBase) === stripLeadingArticle(rightBase));
+  if (!leftBase || !rightBase) return false;
+  // Two different full subtitles ("A: One" and "A: Two") are distinct works;
+  // only a shortened title without a subtitle matches its longer counterpart.
+  const leftHasSubtitle = leftBase !== left;
+  const rightHasSubtitle = rightBase !== right;
+  if (leftHasSubtitle && rightHasSubtitle) return false;
+  return leftBase === rightBase || stripLeadingArticle(leftBase) === stripLeadingArticle(rightBase);
 }
 
 function fullerTitle(existing, incoming) {
@@ -93,28 +94,6 @@ function fullerTitle(existing, incoming) {
     return next;
   }
   return next;
-}
-
-function mergeCatalogItem(base, incoming) {
-  const merged = { ...base };
-  for (const [key, value] of Object.entries(incoming || {})) {
-    if (key === 'id' || key === 'providers' || key === 'maxQuality' || key === 'excluded') continue;
-    if (key === 'title') {
-      merged.title = fullerTitle(merged.title, value);
-      continue;
-    }
-    if (key === 'tmdbId') {
-      if (!validTmdbId(merged.tmdbId) && validTmdbId(value)) merged.tmdbId = validTmdbId(value);
-      continue;
-    }
-    const existing = merged[key];
-    const empty = existing == null || existing === '' || (Array.isArray(existing) && !existing.length);
-    const hasValue = value != null && value !== '' && (!Array.isArray(value) || value.length > 0);
-    if (empty && hasValue) merged[key] = value;
-  }
-  merged.providers = mergeProviders(base.providers, incoming?.providers);
-  merged.maxQuality = pickHigherQuality(base.maxQuality, incoming?.maxQuality);
-  return merged;
 }
 
 function escapeLike(value) {
@@ -163,6 +142,45 @@ export function rankSearchResults(items, query) {
 
 function pickHigherQuality(a = '', b = '') {
   return (QUALITY_RANK[b] || 0) > (QUALITY_RANK[a] || 0) ? b : a;
+}
+
+function validTmdbId(value) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+function conflictingImdb(a, b) {
+  const idA = imdbId(a?.id) ? a.id : (imdbId(a?.imdbId) ? a.imdbId : null);
+  const idB = imdbId(b?.id) ? b.id : (imdbId(b?.imdbId) ? b.imdbId : null);
+  return Boolean(idA && idB && idA !== idB);
+}
+
+function tmdbTransferAllowed(canonical, incoming, sameId = false) {
+  if (imdbId(canonical?.id)) {
+    return sameId
+      ? (!incoming?.imdbId || incoming.imdbId === canonical.id)
+      : incoming?.imdbId === canonical.id;
+  }
+  return !conflictingImdb(canonical, incoming);
+}
+
+function mergeCatalogItem(base, incoming, { allowTmdb = true } = {}) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === 'id' || key === 'providers' || key === 'maxQuality' || key === 'excluded') continue;
+    if (key === 'tmdbId' && !allowTmdb) continue;
+    if (key === 'title') {
+      merged.title = fullerTitle(merged.title, value);
+      continue;
+    }
+    const existing = merged[key];
+    const empty = existing == null || existing === '' || (Array.isArray(existing) && !existing.length);
+    const hasValue = value != null && value !== '' && (!Array.isArray(value) || value.length > 0);
+    if (empty && hasValue) merged[key] = value;
+  }
+  merged.providers = mergeProviders(base.providers, incoming.providers);
+  merged.maxQuality = pickHigherQuality(base.maxQuality, incoming.maxQuality);
+  return merged;
 }
 
 function mergeProviders(existing = [], incoming = []) {
@@ -245,6 +263,11 @@ export class Catalog {
       );
       CREATE INDEX IF NOT EXISTS movie_index_norm ON movie_index (norm_title);
       CREATE INDEX IF NOT EXISTS movie_index_type ON movie_index (type, popularity DESC);
+      CREATE INDEX IF NOT EXISTS movie_index_lookup ON movie_index (type, norm_title, year);
+      CREATE INDEX IF NOT EXISTS movie_tmdb ON movie (
+        coalesce(json_extract(data, '$.type'), 'movie'),
+        CAST(json_extract(data, '$.tmdbId') AS INTEGER)
+      );
       CREATE TABLE IF NOT EXISTS movie_genre (
         id TEXT NOT NULL,
         genre TEXT NOT NULL,
@@ -255,7 +278,7 @@ export class Catalog {
     this.pending = new Map();
     this.movieMetaMisses = new Map();
     this.seriesRetryAt = new Map();
-    this.seriesEnriched = new Set();
+    this.seriesEnrichRetryAt = new Map();
     this.readCache = this.db.prepare('SELECT data, refreshed FROM cache WHERE key = ?');
     this.writeCache = this.db.prepare('INSERT OR REPLACE INTO cache VALUES (?, ?, ?)');
     this.sources = new FmhyDirectory(this.readCache, this.writeCache);
@@ -274,6 +297,12 @@ export class Catalog {
     `);
     this.upsertProviderItem = this.db.prepare('INSERT OR REPLACE INTO provider_item VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
     this.findProviderByKey = this.db.prepare('SELECT canonical_id FROM provider_item WHERE provider = ? AND type = ? AND external_id = ?');
+    this.findProviderItemsByCanonical = this.db.prepare(
+      'SELECT provider, type, external_id, page_url, data FROM provider_item WHERE canonical_id = ?'
+    );
+    this.relinkProviderCanonical = this.db.prepare(
+      "UPDATE provider_item SET canonical_id = ? WHERE provider = ? AND type = ? AND external_id = ? AND canonical_id LIKE 'src~%'"
+    );
     this.findCanonicalByNorm = this.db.prepare(`
       SELECT canonical_id FROM provider_item WHERE norm_title = ? AND type = ? AND (year = ? OR year = '' OR ? = '')
       ORDER BY CASE WHEN canonical_id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 1
@@ -291,13 +320,9 @@ export class Catalog {
     this.findTitleVariantCandidates = this.db.prepare(`
       SELECT m.id, m.data FROM movie m JOIN movie_index i ON i.id = m.id
       WHERE i.type = ? AND (i.year = ? OR i.year = '' OR ? = '')
-        AND (i.norm_title = ? OR i.norm_title LIKE ? ESCAPE '\\')
+        AND (i.norm_title = ? OR (i.norm_title >= ? AND i.norm_title < ?))
       ORDER BY CASE WHEN i.year = ? THEN 0 ELSE 1 END,
         CASE WHEN m.id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 25
-    `);
-    this.relinkProviderCanonical = this.db.prepare(`
-      UPDATE provider_item SET canonical_id = ?
-      WHERE provider = ? AND type = ? AND external_id = ? AND canonical_id LIKE 'src~%'
     `);
     this.deleteMovie = this.db.prepare('DELETE FROM movie WHERE id = ?');
     this.movieHasRefs = this.db.prepare(`
@@ -413,7 +438,12 @@ export class Catalog {
       return { items, refreshed, stale: false };
     }).catch(error => {
       if (!cached) throw error;
-      return { items: JSON.parse(cached.data), refreshed: cached.refreshed, stale: true };
+      return {
+        items: JSON.parse(cached.data),
+        refreshed: cached.refreshed,
+        stale: true,
+        ...(error?.blocked ? { blocked: error.blocked } : {}),
+      };
     }).finally(() => this.pending.delete(key));
     this.pending.set(key, task);
     return task;
@@ -474,6 +504,12 @@ export class Catalog {
     try {
       this.db.exec('DELETE FROM movie_index; DELETE FROM movie_genre;');
       for (const row of this.db.prepare('SELECT data FROM movie').iterate()) this.indexMovie(JSON.parse(row.data));
+      const updateProviderNorm = this.db.prepare(
+        'UPDATE provider_item SET norm_title = ? WHERE provider = ? AND type = ? AND external_id = ?'
+      );
+      for (const row of this.db.prepare('SELECT provider, type, external_id, title FROM provider_item').iterate()) {
+        updateProviderNorm.run(normTitle(row.title), row.provider, row.type, row.external_id);
+      }
       this.db.prepare('INSERT OR REPLACE INTO meta VALUES (?, ?)').run('index', INDEX_VERSION);
       this.db.exec('COMMIT');
     } catch (error) {
@@ -595,7 +631,7 @@ export class Catalog {
     const base = titleBase(title);
     const norm = normTitle(title);
     if (!base || !norm) return null;
-    const rows = this.findTitleVariantCandidates.all(type, year, year, base, `${escapeLike(base)}%`, year);
+    const rows = this.findTitleVariantCandidates.all(type, year, year, base, `${base} `, `${base} \uffff`, year);
     const wantedYear = String(year || '').slice(0, 4);
     for (const row of rows) {
       let parsed;
@@ -620,6 +656,7 @@ export class Catalog {
     const adapter = getProvider(item.provider);
 
     let canonicalId = imdbId(item.imdbId) ? item.imdbId : null;
+    let matchedByVariant = false;
     if (!canonicalId) {
       const existing = this.findProviderByKey.get(item.provider, type, item.externalId);
       if (existing && titleId(existing.canonical_id)) canonicalId = existing.canonical_id;
@@ -644,7 +681,10 @@ export class Catalog {
     }
     if (!canonicalId && norm) {
       const byVariant = this.findStoredTitleVariant(item.title, type, year);
-      if (byVariant) canonicalId = byVariant.id;
+      if (byVariant) {
+        canonicalId = byVariant.id;
+        matchedByVariant = true;
+      }
     }
     if (!canonicalId && norm) {
       const byNorm = this.findCanonicalByNorm.get(norm, type, year, year);
@@ -673,12 +713,13 @@ export class Catalog {
       maxQuality: item.maxQuality || adapter?.maxQuality || '',
     };
 
+    const allowTmdb = matchedByVariant || !imdbId(canonicalId) || item.imdbId === canonicalId;
     const stored = this.store({
       id: canonicalId,
       type,
       title: item.title,
       year,
-      tmdbId: validTmdbId(item.tmdbId),
+      tmdbId: allowTmdb ? validTmdbId(item.tmdbId) : null,
       poster: httpsUrl(item.poster),
       backdrop: httpsUrl(item.backdrop),
       logo: httpsUrl(item.logo),
@@ -801,15 +842,15 @@ export class Catalog {
       const provider = getProvider(source);
       if (!provider) throw new Error('Unknown catalog provider.');
       const cacheKey = `prov:${source}:${type}:${category}:${section}:${trimmed || '_'}:p${safePage}`;
-      let blockedReason = null;
       try {
         const cachedRes = await this.cached(cacheKey, trimmed ? 15 * 60_000 : 2 * 3_600_000, async () => {
           const res = trimmed
             ? await searchProviders(trimmed, { type, source, page: safePage, signal: AbortSignal.timeout(7500) })
             : await browseProvider(source, { type, section, page: safePage, signal: AbortSignal.timeout(7500) });
           if (res.blocked) {
-            blockedReason = res.blocked;
-            throw new Error(`Provider blocked: ${res.blocked}`);
+            const error = new Error(`Provider blocked: ${res.blocked}`);
+            error.blocked = res.blocked;
+            throw error;
           }
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
@@ -827,17 +868,17 @@ export class Catalog {
           nextPage: payload.nextPage ?? null,
           nextOffset: safeOffset + (payload.items?.length || 0),
           providerStatus: {
-            [source]: cachedRes.stale ? 'cached' : (payload.items?.length ? 'ok' : 'empty'),
+            [source]: cachedRes.blocked || (cachedRes.stale ? 'cached' : (payload.items?.length ? 'ok' : 'empty')),
           },
         };
-      } catch {
+      } catch (error) {
         return {
           items: [],
           stale: false,
           hasMore: false,
           nextPage: null,
           nextOffset: safeOffset,
-          providerStatus: { [source]: blockedReason || 'error' },
+          providerStatus: { [source]: error?.blocked || 'error' },
         };
       }
     }
@@ -871,8 +912,9 @@ export class Catalog {
             ? await searchProviders(trimmed, { type, source: pid, page: safePage, signal: AbortSignal.timeout(6000) })
             : await browseProvider(pid, { type, section, page: safePage, signal: AbortSignal.timeout(6000) });
           if (res.blocked) {
-            providerStatus[pid] = res.blocked;
-            throw new Error(`Provider blocked: ${res.blocked}`);
+            const error = new Error(`Provider blocked: ${res.blocked}`);
+            error.blocked = res.blocked;
+            throw error;
           }
           const stored = this.ingestProviderItems(res.items || []);
           if (!trimmed && !stored.length) throw new Error('Provider returned empty catalog');
@@ -882,10 +924,10 @@ export class Catalog {
           };
         }).then(r => {
           const p = r.items;
-          providerStatus[pid] = p.items?.length ? (r.stale ? 'cached' : 'ok') : 'empty';
+          providerStatus[pid] = r.blocked || (r.stale ? 'cached' : (p.items?.length ? 'ok' : 'empty'));
           return { items: p.items || [], hasMore: Boolean(p.hasMore), stale: Boolean(r.stale), offsetDelta: 0 };
-        }).catch(() => {
-          if (!providerStatus[pid]) providerStatus[pid] = 'error';
+        }).catch(error => {
+          providerStatus[pid] = error?.blocked || 'error';
           return { items: [], hasMore: false, stale: false, offsetDelta: 0 };
         })
       );
@@ -903,9 +945,13 @@ export class Catalog {
       return EMPTY_FANOUT;
     })];
     const merged = new Map();
-    const keyIndex = new Map();
+    const byNormKey = new Map();
+    const variantIndex = new Map();
+    const tmdbIndex = new Map();
+    const toPersist = new Map();
+    const relinks = [];
     const absorbedRows = new Map();
-    const exactKey = item => `${normTitle(item.title)}::${String(item.year || '').slice(0, 4)}`;
+    const normKey = item => `${normTitle(item.title)}::${String(item.year || '').slice(0, 4)}`;
     const variantKey = item => {
       const base = titleBase(item.title);
       const year = String(item.year || '').slice(0, 4);
@@ -916,48 +962,98 @@ export class Catalog {
       return id ? `tmdb:${item.type === 'series' ? 'series' : 'movie'}:${id}` : '';
     };
     const registerKeys = (item, id) => {
-      for (const key of [exactKey(item), variantKey(item), tmdbKey(item)]) {
-        if (key) keyIndex.set(key, id);
+      byNormKey.set(normKey(item), id);
+      const vk = variantKey(item);
+      if (vk) {
+        const variants = variantIndex.get(vk) || new Set();
+        variants.add(id);
+        variantIndex.set(vk, variants);
+      }
+      const tk = tmdbKey(item);
+      if (tk) tmdbIndex.set(tk, id);
+    };
+    const moveKeys = (oldId, newId) => {
+      for (const [key, id] of byNormKey) if (id === oldId) byNormKey.set(key, newId);
+      for (const [key, id] of tmdbIndex) if (id === oldId) tmdbIndex.set(key, newId);
+      for (const [key, variants] of variantIndex) {
+        if (!variants.delete(oldId)) continue;
+        variants.add(newId);
+        if (!variants.size) variantIndex.delete(key);
       }
     };
-    const findExistingKey = item => {
-      for (const key of [tmdbKey(item), exactKey(item), variantKey(item)]) {
-        if (!key) continue;
-        const existingId = keyIndex.get(key);
-        if (existingId && merged.has(existingId) && existingId !== item.id) return existingId;
+    const findExistingMatch = (item, nk) => {
+      const exactId = byNormKey.get(nk);
+      if (exactId && merged.has(exactId)) return { id: exactId, kind: 'exact' };
+      const tk = tmdbKey(item);
+      if (tk && tmdbIndex.has(tk) && merged.has(tmdbIndex.get(tk))) {
+        return { id: tmdbIndex.get(tk), kind: 'tmdb' };
+      }
+      const vk = variantKey(item);
+      for (const id of variantIndex.get(vk) || []) {
+        if (id === item.id || !merged.has(id)) continue;
+        const prev = merged.get(id);
+        if (prev.type !== item.type || conflictingImdb(prev, item)) continue;
+        if (sameTitleVariant(prev.title, item.title)) return { id, kind: 'variant' };
       }
       return null;
     };
+    const recordPersist = (canonical, providerRow, sameId) => {
+      if (!imdbId(canonical.id)) return;
+      if (tmdbTransferAllowed(canonical, providerRow, sameId) && providerRow.imdbId === canonical.id) {
+        const itemType = canonical.type === 'series' ? 'series' : 'movie';
+        for (const ref of Array.isArray(providerRow.providers) ? providerRow.providers : []) {
+          if (ref?.id && ref?.externalId) relinks.push([canonical.id, ref.id, itemType, ref.externalId]);
+        }
+      }
+      toPersist.set(canonical.id, canonical);
+    };
     const mergeRow = item => {
+      const nk = normKey(item);
       if (merged.has(item.id)) {
         const prev = merged.get(item.id);
-        const next = mergeCatalogItem(prev, item);
+        const allowTmdb = tmdbTransferAllowed(prev, item, true);
+        const next = mergeCatalogItem(prev, item, { allowTmdb });
         merged.set(item.id, next);
         registerKeys(next, item.id);
+        if (imdbId(item.id) && (
+          (!validTmdbId(prev.tmdbId) && validTmdbId(next.tmdbId))
+          || next.title !== prev.title
+          || next.providers.length > (prev.providers?.length || 0)
+          || next.maxQuality !== prev.maxQuality
+        )) {
+          recordPersist(next, item, true);
+        }
         return;
       }
-      const existingId = findExistingKey(item);
-      if (existingId) {
-        const prev = merged.get(existingId);
-        let canonical = prev;
-        let other = item;
-        if (imdbId(item.id) && !imdbId(prev.id)) {
-          canonical = item;
-          other = prev;
-          merged.delete(prev.id);
-          for (const [key, id] of keyIndex) {
-            if (id === prev.id) keyIndex.set(key, item.id);
-          }
+      const match = findExistingMatch(item, nk);
+      if (match && merged.has(match.id)) {
+        const prev = merged.get(match.id);
+        if (conflictingImdb(prev, item)) {
           merged.set(item.id, item);
+          registerKeys(item, item.id);
+          return;
         }
-        const next = mergeCatalogItem(canonical, other);
-        merged.set(canonical.id, next);
-        registerKeys(next, canonical.id);
-        if (imdbId(canonical.id) && titleId(other.id) && !imdbId(other.id)) {
-          const pending = absorbedRows.get(other.id) || { canonical: next, providerRefs: [] };
-          pending.canonical = next;
-          pending.providerRefs = mergeProviders(pending.providerRefs, other.providers || []);
-          absorbedRows.set(other.id, pending);
+        if (imdbId(item.id) && !imdbId(match.id)) {
+          const allowTmdb = match.kind !== 'exact' || tmdbTransferAllowed(item, prev, false);
+          const next = mergeCatalogItem(item, prev, { allowTmdb });
+          merged.delete(match.id);
+          merged.set(item.id, next);
+          moveKeys(match.id, item.id);
+          registerKeys(next, item.id);
+          recordPersist(next, prev, false);
+          if (!imdbId(prev.id)) absorbedRows.set(prev.id, { canonical: next, providerRefs: prev.providers || [] });
+          return;
+        }
+        const allowTmdb = match.kind !== 'exact' || tmdbTransferAllowed(prev, item, false);
+        const next = mergeCatalogItem(prev, item, { allowTmdb });
+        merged.set(match.id, next);
+        registerKeys(next, match.id);
+        if (imdbId(match.id)) recordPersist(next, item, false);
+        if (imdbId(match.id) && !imdbId(item.id)) {
+          const pending = absorbedRows.get(item.id) || { canonicalId: match.id, providerRefs: [] };
+          pending.canonicalId = match.id;
+          pending.providerRefs = mergeProviders(pending.providerRefs, item.providers || []);
+          absorbedRows.set(item.id, pending);
         }
         return;
       }
@@ -968,27 +1064,24 @@ export class Catalog {
       for (const item of part.items) mergeRow(item);
     }
 
+    this.persistCatalogMerges(toPersist, relinks);
+
     // A provider row ingested before its Cinemeta counterpart settled may have
-    // lived under a src~ id. Attach its links to the IMDb record and retire the
-    // alias so later offline searches only see one series.
+    // lived under a src~ id. Attach its links to the IMDb record and keep the
+    // old record for cached page/series references, but retire it from search.
     for (const [absorbedId, info] of absorbedRows) {
       try {
-        const itemType = info.canonical.type === 'series' ? 'series' : 'movie';
+        const canonicalId = info.canonicalId || info.canonical?.id;
+        if (!canonicalId) continue;
+        const canonical = merged.get(canonicalId) || info.canonical;
+        const itemType = (canonical?.type || info.canonical?.type) === 'series' ? 'series' : 'movie';
         for (const ref of info.providerRefs) {
           if (ref?.id && ref?.externalId) {
-            this.relinkProviderCanonical.run(info.canonical.id, ref.id, itemType, ref.externalId);
+            this.relinkProviderCanonical.run(canonicalId, ref.id, itemType, ref.externalId);
           }
-        }
-        if (imdbId(info.canonical.id)) {
-          const known = this.readMovie.get(info.canonical.id);
-          if (!known || !JSON.parse(known.data).excluded) this.store(info.canonical);
         }
         this.removeIndex.run(absorbedId);
         this.clearGenres.run(absorbedId);
-        const referenced = this.movieHasRefs.get(
-          absorbedId, absorbedId, absorbedId, `${absorbedId}:*`, absorbedId, `${absorbedId}:*`,
-        );
-        if (!referenced) this.deleteMovie.run(absorbedId);
       } catch {
         // A cleanup failure must not fail a search that already has its results.
       }
@@ -1027,8 +1120,11 @@ export class Catalog {
         for (const [imdb, entry] of this.movieMetaMisses) {
           if (entry.retryAt <= refreshed) this.movieMetaMisses.delete(imdb);
         }
-        // A response without TMDB can still supply useful display metadata.
-        if (!meta?.tmdbId) this.movieMetaMisses.set(id, { meta, retryAt: refreshed + MOVIE_META_RETRY_MS });
+        // Cache incomplete or failed lookups briefly so repeated reads do not
+        // hammer Cinemeta when TMDB id or description is absent.
+        if (!meta?.tmdbId || !meta?.description) {
+          this.movieMetaMisses.set(id, { meta, retryAt: refreshed + MOVIE_META_RETRY_MS });
+        }
         return meta;
       }).finally(() => this.pending.delete(key));
     this.pending.set(key, task);
@@ -1052,7 +1148,9 @@ export class Catalog {
         // one, every TMDB-keyed source (embed registry, FMHY engine, Rive)
         // stays locked out, so borrow the TMDB id from Cinemeta when known.
         const metaImdb = imdbId(detail.imdbId) ? detail.imdbId : imdbId(stored?.imdbId) ? stored.imdbId : null;
-        const meta = !detail.tmdbId && metaImdb
+        const needsTmdb = !detail.tmdbId && !stored?.tmdbId;
+        const needsDescription = !detail.overview && !stored?.description;
+        const meta = (needsTmdb || needsDescription) && metaImdb
           ? await this.movieEnrichment(metaImdb)
           : null;
         return this.store({
@@ -1121,7 +1219,7 @@ export class Catalog {
     }
   }
 
-  async providerSeries(id, providerKey) {
+  async providerSeries(id, providerKey, { cachedEpisodes = [] } = {}) {
     const existing = this.readMovie.get(id);
     const stored = existing && JSON.parse(existing.data);
     const ref = stored?.providers?.find(p => p.id === providerKey.provider);
@@ -1136,7 +1234,7 @@ export class Catalog {
     let videos = detail.episodes || [];
     let metaTitle = null;
     const metaImdb = imdbId(detail.imdbId) ? detail.imdbId : imdbId(stored?.imdbId) ? stored.imdbId : null;
-    if (metaImdb && (!videos.length || !detail.tmdbId)) {
+    if (metaImdb && (!videos.length || (!detail.tmdbId && !stored?.tmdbId))) {
       const cm = await fetchResource(`${CINEMETA}/meta/series/${metaImdb}.json`).catch(() => null);
       metaTitle = cm?.meta ? toTitle(cm.meta, 'series') : null;
       if (!videos.length && Array.isArray(cm?.meta?.videos)) {
@@ -1170,7 +1268,8 @@ export class Catalog {
       }]),
       maxQuality: pickHigherQuality(stored?.maxQuality, detail.maxQuality),
     });
-    return { title, episodes: normalizeEpisodes(id, videos) };
+    const episodes = videos.length ? normalizeEpisodes(id, videos) : cachedEpisodes;
+    return { title, episodes };
   }
 
   async cinemetaSeries(id) {
@@ -1180,48 +1279,203 @@ export class Catalog {
     return { title: this.store(title), episodes: normalizeEpisodes(id, meta.videos) };
   }
 
+  persistCatalogMerges(toPersist, relinks) {
+    if (!toPersist.size) return;
+    this.db.exec('BEGIN');
+    try {
+      const persistedIds = new Set();
+      for (const entry of toPersist.values()) {
+        const known = this.readMovie.get(entry.id);
+        if (known && JSON.parse(known.data).excluded) continue;
+        this.store(entry);
+        persistedIds.add(entry.id);
+      }
+      for (const [canonicalId, provider, itemType, externalId] of relinks) {
+        if (persistedIds.has(canonicalId)) {
+          this.relinkProviderCanonical.run(canonicalId, provider, itemType, externalId);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  overlayStoredTitle(title) {
+    if (!title?.id) return title;
+    const storedRow = this.readMovie.get(title.id);
+    if (!storedRow) return title;
+    const stored = JSON.parse(storedRow.data);
+    return mergeCatalogItem(title, {
+      tmdbId: validTmdbId(stored.tmdbId),
+      imdbId: imdbId(stored.imdbId) ? stored.imdbId : null,
+      providers: stored.providers || [],
+      maxQuality: stored.maxQuality || '',
+    }, { allowTmdb: tmdbTransferAllowed(title, stored, true) });
+  }
+
   async series(id) {
     const cacheKey = `series:${id}`;
     const now = Date.now();
     const retryAt = this.seriesRetryAt.get(cacheKey);
-    if (retryAt > now) {
-      const cached = this.readCache.get(cacheKey);
-      if (cached) return { ...JSON.parse(cached.data), stale: true, retryAt };
+    const cachedRow = this.readCache.get(cacheKey);
+    const cachedData = cachedRow ? JSON.parse(cachedRow.data) : null;
+    if (retryAt > now && cachedData) {
+      return { ...cachedData, title: this.overlayStoredTitle(cachedData.title), stale: true, retryAt };
     }
-    const force = this.seriesRefreshDue(cacheKey, now) || this.providerSeriesNeedsEnrichment(cacheKey, id);
+    const providerKey = parseProviderTitleId(id);
+    const enrichRetryAt = this.seriesEnrichRetryAt.get(id) || 0;
+    const needsTmdbEnrich = Boolean(providerKey && cachedData?.title && !cachedData.title.tmdbId && enrichRetryAt <= now);
+    const force = this.seriesRefreshDue(cacheKey, now) || needsTmdbEnrich;
+    let refreshed = false;
     const result = await this.cached(cacheKey, 6 * 3_600_000, () => {
-      const providerKey = parseProviderTitleId(id);
-      return providerKey ? this.providerSeries(id, providerKey) : this.cinemetaSeries(id);
+      refreshed = true;
+      return providerKey
+        ? this.providerSeries(id, providerKey, { cachedEpisodes: cachedData?.episodes || [] })
+        : this.cinemetaSeries(id);
     }, force);
-    const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
-    if (result.stale) {
-      this.seriesRetryAt.set(cacheKey, nextRetryAt);
-      // Let the next retry window try the enrichment again.
-      this.seriesEnriched.delete(id);
-    } else {
-      this.seriesRetryAt.delete(cacheKey);
+    if (providerKey) {
+      if (result.items?.title?.tmdbId) this.seriesEnrichRetryAt.delete(id);
+      else if (refreshed) this.seriesEnrichRetryAt.set(id, Date.now() + MOVIE_META_RETRY_MS);
     }
-    return { ...result.items, stale: result.stale, retryAt: nextRetryAt };
+    const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
+    if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);
+    else this.seriesRetryAt.delete(cacheKey);
+    return { ...result.items, title: this.overlayStoredTitle(result.items?.title), stale: result.stale, retryAt: nextRetryAt };
   }
 
-  // A provider-only series cached before its TMDB id was known would stay
-  // locked out of the embed registry and FMHY engine for the full six-hour
-  // cache. Re-run providerSeries once to enrich it, then write the cache.
-  providerSeriesNeedsEnrichment(cacheKey, id) {
-    if (!parseProviderTitleId(id)) return false;
-    const cached = this.readCache.get(cacheKey);
-    if (!cached) return false;
-    try {
-      if (JSON.parse(cached.data)?.title?.tmdbId) {
-        this.seriesEnriched.delete(id);
-        return false;
-      }
-      if (this.seriesEnriched.has(id)) return false;
-      this.seriesEnriched.add(id);
-      return true;
-    } catch {
-      return false;
+  // Some Cinemeta series records (e.g. tt10709628) omit moviedb_id, leaving
+  // every TMDB-keyed source unused. Check already-ingested provider_item rows
+  // first, then confirm an exact IMDb match via custom adapter details.
+  async enrichMissingTmdb(title, { signal } = {}) {
+    if (!title || validTmdbId(title.tmdbId)) return title;
+    const wantedImdb = imdbId(title.id) ? title.id : imdbId(title.imdbId) ? title.imdbId : null;
+    if (!wantedImdb || !title.title) return title;
+    const mediaType = title.type === 'series' ? 'series' : 'movie';
+
+    const localRows = this.findProviderItemsByCanonical.all(wantedImdb);
+    for (const row of localRows) {
+      let data = null;
+      try { data = JSON.parse(row.data); } catch { continue; }
+      const tmdb = validTmdbId(data?.tmdbId);
+      if (!tmdb || data?.imdbId !== wantedImdb) continue;
+      const adapter = getProvider(row.provider);
+      const stored = this.store({
+        ...title,
+        id: title.id,
+        tmdbId: tmdb,
+        providers: mergeProviders(title.providers, [{
+          id: row.provider,
+          name: adapter?.name || row.provider,
+          domain: adapter?.domains?.[0] || '',
+          externalId: row.external_id,
+          pageUrl: httpsUrl(row.page_url),
+          maxQuality: data?.maxQuality || adapter?.maxQuality || '',
+        }]),
+        maxQuality: pickHigherQuality(title.maxQuality, data?.maxQuality || adapter?.maxQuality || ''),
+      });
+      this.seriesEnrichRetryAt.delete(wantedImdb);
+      return stored;
     }
+
+    const now = Date.now();
+    if ((this.seriesEnrichRetryAt.get(wantedImdb) || 0) > now) return title;
+    const timeout = AbortSignal.timeout(4500);
+    const combined = signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([signal, timeout])
+      : (signal || timeout);
+
+    let searchRes;
+    try {
+      searchRes = await searchProviders(title.title, {
+        type: mediaType, source: 'all', page: 1, signal: combined,
+      });
+    } catch {
+      if (!signal?.aborted) this.seriesEnrichRetryAt.set(wantedImdb, Date.now() + MOVIE_META_RETRY_MS);
+      return title;
+    }
+    if (signal?.aborted) return title;
+
+    const byProvider = new Map();
+    for (const item of searchRes?.items || []) {
+      if (!item?.provider || !item?.externalId) continue;
+      if (imdbId(item.imdbId) && item.imdbId !== wantedImdb) continue;
+      const list = byProvider.get(item.provider) || [];
+      list.push(item);
+      byProvider.set(item.provider, list);
+    }
+    const candidates = [...byProvider.values()]
+      .map(items => pickProviderMatch(items, { title: title.title, year: title.year, imdbId: wantedImdb }))
+      .filter(Boolean)
+      .sort((a, b) => (Number(b.imdbId === wantedImdb) - Number(a.imdbId === wantedImdb))
+        || (Number(Boolean(validTmdbId(b.tmdbId))) - Number(Boolean(validTmdbId(a.tmdbId)))))
+      .slice(0, 4);
+
+    if (!candidates.length) {
+      if (!signal?.aborted) this.seriesEnrichRetryAt.set(wantedImdb, Date.now() + MOVIE_META_RETRY_MS);
+      return title;
+    }
+
+    const detailTimeout = AbortSignal.timeout(3500);
+    const detailSignal = signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([signal, detailTimeout])
+      : (signal || detailTimeout);
+    const settledDetails = await Promise.allSettled(candidates.map(candidate =>
+      getProviderDetails(candidate.provider, {
+        externalId: candidate.externalId,
+        type: mediaType,
+        pageUrl: candidate.pageUrl,
+        signal: detailSignal,
+      }).then(detail => ({ candidate, detail }))
+    ));
+    if (signal?.aborted) return title;
+
+    let tmdbId = null;
+    const matchedProviders = [];
+    let bestDetail = null;
+    for (const res of settledDetails) {
+      if (res.status !== 'fulfilled' || !res.value.detail) continue;
+      const { candidate, detail } = res.value;
+      const candidateTmdb = validTmdbId(detail.tmdbId) || validTmdbId(candidate.tmdbId);
+      if (detail.imdbId !== wantedImdb || !candidateTmdb) continue;
+      if (!tmdbId) {
+        tmdbId = candidateTmdb;
+        bestDetail = detail;
+      }
+      const adapter = getProvider(candidate.provider);
+      matchedProviders.push({
+        id: candidate.provider,
+        name: adapter?.name || candidate.provider,
+        domain: adapter?.domains?.[0] || '',
+        externalId: candidate.externalId,
+        pageUrl: httpsUrl(detail.pageUrl) || httpsUrl(candidate.pageUrl),
+        maxQuality: detail.maxQuality || candidate.maxQuality || adapter?.maxQuality || '',
+      });
+    }
+
+    if (!tmdbId) {
+      if (!signal?.aborted) this.seriesEnrichRetryAt.set(wantedImdb, Date.now() + MOVIE_META_RETRY_MS);
+      return title;
+    }
+
+    const stored = this.store({
+      ...title,
+      id: title.id,
+      tmdbId,
+      year: title.year || bestDetail?.year || '',
+      poster: title.poster || httpsUrl(bestDetail?.poster) || '',
+      backdrop: title.backdrop || httpsUrl(bestDetail?.backdrop) || '',
+      logo: title.logo || httpsUrl(bestDetail?.logo) || '',
+      description: title.description || bestDetail?.overview || '',
+      runtime: title.runtime || bestDetail?.runtime || '',
+      genres: title.genres?.length ? title.genres : (bestDetail?.genres || []),
+      rating: title.rating || bestDetail?.rating || null,
+      providers: mergeProviders(title.providers, matchedProviders),
+      maxQuality: matchedProviders.reduce((acc, entry) => pickHigherQuality(acc, entry.maxQuality), title.maxQuality || ''),
+    });
+    this.seriesEnrichRetryAt.delete(wantedImdb);
+    return stored;
   }
 
   async seriesDetails(id, userId = null) {

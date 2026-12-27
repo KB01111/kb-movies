@@ -24,7 +24,7 @@ On Windows 11 the window uses a translucent Mica title bar and sidebar with nati
 ## Catalog and playback
 
 - Cinemeta supplies title metadata, artwork, and episode listings. SQLite keeps one title record per IMDb ID, caches discovery and search, and stores the watchlist and per-title or per-episode playback positions on this device.
-- Every discovered title is also mirrored into a local search index (normalised title, year, category, rating) that backs search suggestions, category browsing, and the rest of a result row. Normalisation keeps non-Latin letters and numbers, so those titles are indexed and stay distinct. Search asks Cinemeta and every adapter that declares search support at the same time, then fills any remaining slots from the index, so a provider outage leaves results intact and repeat finds never wait on the network. Popular and New releases likewise fan out to every adapter with catalog support, including BingeBang and Flicx, rather than a fixed pair.
+- Every discovered title is also mirrored into a local search index (normalised title, year, category, rating) that backs search suggestions, category browsing, and the rest of a result row. Normalisation keeps non-Latin letters and numbers, so those titles are indexed and stay distinct. Search asks Cinemeta and every adapter that declares search support at the same time, then fills any remaining slots from the index, so a provider outage leaves results intact and repeat finds never wait on the network. Popular and New releases likewise fan out to every adapter with catalog support, including Bikiniflix, BingeBang, and Flicx, rather than a fixed pair.
 - Discover, Series, and New releases carry category chips (Action, Comedy, Horror, and the rest). They map onto Cinemeta genre catalogues and filter adapter and local results the same way, and the same chips narrow search results.
 - Suggestions exclude titles from the Indian film industries. Cinemeta's country metadata and the adapters' original-language metadata are checked when a title is stored and again when search, category browsing, or the grid reads it back.
 - Series has popular and new releases views. Search checks both catalogues. Use the season selector to play episodes, and use Next episode or turn on Autoplay next in the player. The player itself also carries season and episode selectors, so you can jump to any released episode without leaving playback. Continue watching suggests the latest in-progress episode or the next released episode after a completed one.
@@ -62,7 +62,7 @@ The updater reads the release feed anonymously, so the repository holding the re
 
 - [FMHY Streaming Sites](https://fmhy.net/video#streaming-sites)
 - [Cinemeta](https://stremio.github.io/stremio-addon-guide/step4)
-- [FMHY WebStream engine](https://github.com/RisPNG/fmhywebstremio/tree/7d430e58bcd71211ce5a1dd06c9e607f48a454e4)
+- [FMHY WebStream engine](https://github.com/RisPNG/fmhywebstremio/tree/aa25fffedeb8e0bad545aab44819777b79a11cf6)
 - [OpenSubtitles](https://www.opensubtitles.com/)
 - [Rive embed documentation](https://watch.rivestream.app/embed/docs)
 - [Ghostery ad blocker](https://github.com/ghostery/adblocker)

@@ -95,13 +95,19 @@ export function estimateSubtitleDelay(samples, cues, {
   }
   if (bestIndex < 0 || bestScore < minConfidence) return null;
 
-  const meanScore = scores.reduce((sum, score) => sum + score, 0) / scores.length;
-  const scoreStd = Math.sqrt(scores.reduce((sum, score) => {
-    const diff = score - meanScore;
-    return sum + diff * diff;
-  }, 0) / scores.length);
-  const zScore = scoreStd > 1e-9 ? (bestScore - meanScore) / scoreStd : 0;
-  if (zScore < 2) return null;
+  // Treat the best correlation as a point estimate from the full sample and
+  // account for every tested offset: under the null, Fisher's z is roughly
+  // normal with unit variance, so the maximum over m offsets needs a threshold
+  // that grows with the sample count and the number of comparisons.
+  const sampleCount = cleanSamples.length;
+  if (sampleCount < 20 || bestScore <= 0) return null;
+  const fisherZ = bestScore >= 1
+    ? Number.POSITIVE_INFINITY
+    : Math.atanh(bestScore) * Math.sqrt(sampleCount - 3);
+  const alpha = 0.01 / Math.max(1, scores.length);
+  // Two-sided tail bound for the maximum of m standard normal variables.
+  const criticalZ = Math.sqrt(2 * Math.log(2 / alpha));
+  if (fisherZ < criticalZ) return null;
 
   // Repeated dialogue patterns can create near-equal peaks; keep the smallest
   // shift in that case so already-synced subtitles stay put.
@@ -114,7 +120,7 @@ export function estimateSubtitleDelay(samples, cues, {
   }
   return {
     delayMs: delays[chosenIndex],
-    confidence: Math.min(1, Math.max(0, zScore / 4)),
+    confidence: Math.min(1, Math.max(0, fisherZ / (criticalZ * 2))),
     score: bestScore,
   };
 }

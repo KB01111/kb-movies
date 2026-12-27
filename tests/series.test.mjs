@@ -220,3 +220,133 @@ test('a failed refresh serves expired series data with a retry deadline until ba
   assert.equal((await catalog.seriesDetails('tt16358384')).stale, false);
   assert.equal(episodeFetches, 4);
 });
+
+test('enrichMissingTmdb requires confirmed IMDb ids locally, overlays during retry backoff, and inspects detail-only search cards', async t => {
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+
+  // Local provider_item without imdbId must not be adopted without confirmation.
+  catalog.store({ id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [] });
+  catalog.upsertProviderItem.run(
+    'cno', 'series', '345777', 'tt10709628', 'Astartes', 'astartes', '2018',
+    'https://cno.to/show/345777',
+    JSON.stringify({ tmdbId: 345777, maxQuality: '4K' }),
+    Date.now(),
+  );
+  // Seed matching imdbId row on another provider to verify local confirmed hit resolves without network.
+  catalog.upsertProviderItem.run(
+    'bikiniflix', 'series', '345777', 'tt10709628', 'Astartes', 'astartes', '2018',
+    'https://bikiniflix.xyz/watch/tv/345777',
+    JSON.stringify({ tmdbId: 345777, imdbId: 'tt10709628', maxQuality: '4K' }),
+    Date.now(),
+  );
+  const localEnriched = await catalog.enrichMissingTmdb({
+    id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [],
+  });
+  assert.equal(localEnriched.tmdbId, 345777);
+  assert.deepEqual(localEnriched.providers.map(p => p.id), ['bikiniflix']);
+
+  // Cached series entry overlays updated tmdbId and providers from the movie table,
+  // including during the stale retry-backoff window.
+  catalog.writeCache.run('series:tt10709628', Date.now(), JSON.stringify({
+    title: { id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [] },
+    episodes: [{ key: 'tt10709628:2:1', season: 2, episode: 1, title: 'Episode #2.1', aired: null }],
+  }));
+  const pb = await catalog.playback('tt10709628:2:1');
+  assert.equal(pb.title.tmdbId, 345777);
+  assert.deepEqual(pb.providerRefs.map(p => p.id), ['bikiniflix']);
+
+  const retryDeadline = Date.now() + 30_000;
+  catalog.seriesRetryAt.set('series:tt10709628', retryDeadline);
+  const staleSeries = await catalog.series('tt10709628');
+  assert.equal(staleSeries.stale, true);
+  assert.equal(staleSeries.retryAt, retryDeadline);
+  assert.equal(staleSeries.episodes.length, 1);
+  assert.equal(staleSeries.title.tmdbId, 345777);
+  assert.deepEqual(staleSeries.title.providers.map(p => p.id), ['bikiniflix']);
+
+  // Network fallback ignores unverified local row, confirms IMDb id from adapter details,
+  // and rejects mismatched IMDb ids.
+  let detailImdb = 'tt9999999';
+  let detailCalls = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      return Response.json({
+        results: [{ id: '345777', title: 'Astartes', year: '2018', type: 'tv' }],
+        totalPages: 1,
+      });
+    }
+    if (href.includes('cno.to/api/tv/345777') && !href.includes('/season/')) {
+      detailCalls += 1;
+      return Response.json({
+        id: 345777, type: 'tv', title: 'Astartes', year: 2018, imdbId: detailImdb, seasonList: [],
+      });
+    }
+    if (href.includes('fli.cx/search')) {
+      return new Response('<a href="/tv/astartes-2018"><img alt="Astartes" src="https://img.example/a.jpg"></a>', {
+        status: 200, headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (href.includes('fli.cx/tv/astartes-2018')) {
+      return new Response(
+        '<meta property="og:title" content="Astartes · Flicx"><script>window.__DATA={"imdb":"tt10709628","tmdb_id":345777}</script>',
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+    return new Response('', { status: 404 });
+  });
+
+  const mismatchCatalog = new Catalog(':memory:');
+  t.after(() => mismatchCatalog.db.close());
+  const baseTitle = { id: 'tt10709628', type: 'series', title: 'Astartes', year: '2018', tmdbId: null, providers: [] };
+  mismatchCatalog.store(baseTitle);
+  mismatchCatalog.upsertProviderItem.run(
+    'cno', 'series', '345777', 'tt10709628', 'Astartes', 'astartes', '2018',
+    'https://cno.to/show/345777',
+    JSON.stringify({ tmdbId: 345777, maxQuality: '4K' }),
+    Date.now(),
+  );
+  const flicxOnlyCatalog = new Catalog(':memory:');
+  t.after(() => flicxOnlyCatalog.db.close());
+  flicxOnlyCatalog.store(baseTitle);
+
+  // Confirm detail-only search cards (flicx has null imdbId/tmdbId on search) still enrich via details().
+  const flicxEnriched = await flicxOnlyCatalog.enrichMissingTmdb(baseTitle);
+  assert.equal(flicxEnriched.tmdbId, 345777);
+  assert.ok(flicxEnriched.providers.some(p => p.id === 'flicx'));
+
+  // Now isolate cno mismatch rejection by returning empty from fli.cx.
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('cno.to/api/search')) {
+      return Response.json({
+        results: [{ id: '345777', title: 'Astartes', year: '2018', type: 'tv' }],
+        totalPages: 1,
+      });
+    }
+    if (href.includes('cno.to/api/tv/345777') && !href.includes('/season/')) {
+      detailCalls += 1;
+      return Response.json({
+        id: 345777, type: 'tv', title: 'Astartes', year: 2018, imdbId: detailImdb, seasonList: [],
+      });
+    }
+    return new Response('', { status: 404 });
+  });
+  detailCalls = 0;
+  const rejected = await mismatchCatalog.enrichMissingTmdb(baseTitle);
+  assert.equal(rejected.tmdbId, null);
+  assert.equal(detailCalls, 1);
+
+  // Cooldown avoids repeating failed lookups immediately.
+  await mismatchCatalog.enrichMissingTmdb(baseTitle);
+  assert.equal(detailCalls, 1);
+
+  // Once the cooldown expires and details confirm the IMDb id, tmdbId is stored.
+  detailImdb = 'tt10709628';
+  mismatchCatalog.seriesEnrichRetryAt.clear();
+  const confirmed = await mismatchCatalog.enrichMissingTmdb(baseTitle);
+  assert.equal(confirmed.tmdbId, 345777);
+  assert.deepEqual(confirmed.providers.map(p => p.id), ['cno']);
+  assert.equal(JSON.parse(mismatchCatalog.readMovie.get('tt10709628').data).tmdbId, 345777);
+});

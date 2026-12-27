@@ -4,12 +4,21 @@ async function smokeTest({ contents, catalog, resolver, live, series, matchesFil
   const evaluate = script => contents.executeJavaScript(script);
   assert.equal(await evaluate('typeof window.movies?.browse'), 'function');
   assert.equal(await evaluate('typeof window.movies?.subtitles'), 'function');
+  assert.equal(await evaluate('typeof window.movies?.audioPreference'), 'function');
+  assert.equal(await evaluate('typeof window.movies?.setAudioPreference'), 'function');
+  assert.equal(await evaluate('window.movies.audioPreference()'), 'en');
+  assert.equal(await evaluate("window.movies.setAudioPreference('ja')"), 'ja');
+  assert.equal(await evaluate('window.movies.audioPreference()'), 'ja');
+  assert.equal(await evaluate("window.movies.setAudioPreference('')"), '');
+  assert.equal(await evaluate("window.movies.setAudioPreference('en')"), 'en');
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof Hls'), 'function');
   const ready = Date.now() + 15_000;
   while (Date.now() < ready && !(await evaluate('Boolean(document.querySelector(\'#content\').childElementCount)'))) {
     await new Promise(resolve => setTimeout(resolve, 250));
   }
+  assert.ok(await evaluate("Boolean(document.querySelector('#content')?.childElementCount)"),
+    'Renderer did not mount any catalog content');
   assert.equal(await evaluate('typeof window.movies?.authConfig'), 'function');
   assert.equal(matchesFilter({
     url: 'https://securepubads.g.doubleclick.net/tag/js/gpt.js',
