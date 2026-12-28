@@ -1073,19 +1073,13 @@ export class Catalog {
     this.persistCatalogMerges(toPersist, relinks);
 
     // A provider row ingested before its Cinemeta counterpart settled may have
-    // lived under a src~ id. Attach its links to the IMDb record and keep the
-    // old record for cached page/series references, but retire it from search.
+    // lived under a src~ id. Keep the old record for cached page/series
+    // references and retire it from search without relinking provider_item until
+    // an adapter confirms the IMDb id.
     for (const [absorbedId, info] of absorbedRows) {
       try {
         const canonicalId = info.canonicalId || info.canonical?.id;
         if (!canonicalId) continue;
-        const canonical = merged.get(canonicalId) || info.canonical;
-        const itemType = (canonical?.type || info.canonical?.type) === 'series' ? 'series' : 'movie';
-        for (const ref of info.providerRefs) {
-          if (ref?.id && ref?.externalId) {
-            this.relinkProviderCanonical.run(canonicalId, ref.id, itemType, ref.externalId);
-          }
-        }
         this.removeIndex.run(absorbedId);
         this.clearGenres.run(absorbedId);
       } catch {
