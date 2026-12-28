@@ -832,8 +832,12 @@ async function showPage(next = page, filter = '', force = false) {
   }
 }
 
+function isSaved(id) {
+  return library.saved.some(item => item.id === id || item.aliasIds?.includes(id));
+}
+
 function savedButton() {
-  const saved = library.saved.some(item => item.id === selected?.id);
+  const saved = isSaved(selected?.id);
   const node = $('details-save');
   node.replaceChildren(icon(saved ? 'check' : 'plus'), element('span', saved ? 'In watchlist' : 'Watchlist'));
   node.setAttribute('aria-pressed', String(saved));
@@ -2302,8 +2306,14 @@ async function playNext(state) {
   if (playback === state && player.open) await play(state.movie, state.next);
 }
 
+export function stopPlayback() {
+  if (player.open) player.close();
+  finishPlayback();
+}
+
 function finishPlayback() {
   const state = playback;
+  if (!state) return;
   playback = null;
   playerSeries = undefined;
   fullscreenPending = false;
@@ -2541,7 +2551,7 @@ $('season-select').addEventListener('change', event => renderSeason(Number(event
 $('details-save').addEventListener('click', async () => {
   $('details-save').disabled = true;
   try {
-    library = await api.save(selected.id, !library.saved.some(movie => movie.id === selected.id));
+    library = await api.save(selected.id, !isSaved(selected.id));
     savedButton();
     if (page === 'saved') void showPage('saved');
   } catch {
@@ -2696,6 +2706,7 @@ sourceBlock.addEventListener('click', () => {
 });
 speedSelect.addEventListener('change', () => {
   const rate = Number(speedSelect.value) || 1;
+  if (playback?.attempt?.upgradePlaybackRate) playback.attempt.upgradePlaybackRate = rate;
   video.playbackRate = rate;
   showOsd(`Speed ${rate}×`);
 });

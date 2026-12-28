@@ -500,8 +500,7 @@ async function launch() {
   }
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
-    if (url.hostname === 'library' && url.pathname === '/img') {
-      const target = url.searchParams.get('u') || '';
+    if (url.hostname === 'library' && url.pathname === '/img') {      const target = url.searchParams.get('u') || '';
       if (!publicHttps(target)) return new Response(null, { status: 400 });
       const cached = imgCache.get(target);
       if (cached) {

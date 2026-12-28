@@ -50,6 +50,18 @@ jobs:
       - name: Run the test suite
         run: npm test
 
+      # Fail before creating a tag or draft release when the installer would not
+      # carry the Clerk publishable key needed for account sign-in.
+      - name: Check the release configuration
+        shell: bash
+        env:
+          CLERK_PUBLISHABLE_KEY: ${{ secrets.CLERK_PUBLISHABLE_KEY || vars.CLERK_PUBLISHABLE_KEY }}
+        run: |
+          if [ -z "$CLERK_PUBLISHABLE_KEY" ]; then
+            echo "::error::CLERK_PUBLISHABLE_KEY is required to build a release installer."
+            exit 1
+          fi
+
       # A tag already pointing at this commit wins so a re-run cannot publish a
       # second release. Otherwise use the package version if it is higher than
       # every version reserved by a release, draft, or tag.
@@ -82,8 +94,9 @@ jobs:
 
       # Step outputs are passed in through the environment rather than written into
       # the script text, so nothing from the repository is ever executed as code.
-      # Only a published release counts as done: a draft left behind by a failed run
-      # is reused by the next attempt. Counting by tag also ignores duplicates.
+      # Only a published release that carries the updater feed and installer counts
+      # as done, so a rerun can finish a draft or a release published without assets.
+      # Counting by tag also ignores duplicates.
       - name: Look for a published release
         id: released
         shell: bash
@@ -91,9 +104,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-            --jq ".[] | select(.tag_name == \"v$VERSION\" and .draft == false) | .tag_name")
-          if [ -n "$published" ]; then
+          assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"v$VERSION\" and .draft == false) | .assets[].name")
+          if printf '%s\n' "$assets" | grep -qx 'latest.yml' &&
+            printf '%s\n' "$assets" | grep -Eq '\.exe$'; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -120,7 +134,7 @@ jobs:
             exit 1
           fi
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::notice::Draft release v$VERSION already exists; reusing it."
+            echo "::notice::Release v$VERSION already exists; reusing it."
           else
             gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft \
               --title "KB Movies $VERSION" --notes "KB Movies $VERSION"
@@ -135,6 +149,8 @@ jobs:
           RELEASED: ${{ steps.released.outputs.exists }}
           CLERK_PUBLISHABLE_KEY: ${{ secrets.CLERK_PUBLISHABLE_KEY || vars.CLERK_PUBLISHABLE_KEY }}
           CLERK_FRONTEND_API_HOST: ${{ secrets.CLERK_FRONTEND_API_HOST || vars.CLERK_FRONTEND_API_HOST }}
+          # Allow uploading into an existing published release whose assets are missing.
+          EP_GH_IGNORE_TIME: 'true'
         run: |
           npm run prepare:release
           if [ "$RELEASED" = "true" ]; then

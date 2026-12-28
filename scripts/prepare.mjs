@@ -31,6 +31,25 @@ async function writeAsset(path, contents) {
   }
 }
 
+async function fetchFilterText(url, options) {
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const response = await fetch(url, { ...options, signal: AbortSignal.timeout(20_000) });
+      if (!response.ok) throw new Error(`HTTP ${response.status} fetching ${url}`);
+      const text = await response.text();
+      const trimmed = text.trim();
+      if (!trimmed || trimmed.startsWith('<')) throw new Error(`Unexpected response from ${url}`);
+      if (url.endsWith('.json')) JSON.parse(text);
+      return new Response(text, { status: 200 });
+    } catch (error) {
+      lastError = error;
+      if (attempt < 3) await new Promise(resolve => setTimeout(resolve, attempt * 1_000));
+    }
+  }
+  throw lastError;
+}
+
 const requireClerkKey = process.argv.includes('--release');
 const publishableKey = (process.env.CLERK_PUBLISHABLE_KEY || '').trim();
 const clerkConfig = {
@@ -77,8 +96,7 @@ await Promise.all([
   readFile('node_modules/fmhy-webstream/LICENSE.txt').then(data => writeAsset('app-build/FMHY-WebStream-LICENSE.txt', data)),
   readFile('node_modules/hls.js/dist/hls.min.js').then(data => writeAsset('app-build/hls.js', data)),
   access('app-build/filters.bin').catch(async () => {
-    const filters = await FiltersEngine.fromPrebuiltAdsAndTracking((url, options) =>
-      fetch(url, { ...options, signal: AbortSignal.timeout(20_000) }));
+    const filters = await FiltersEngine.fromPrebuiltAdsAndTracking(fetchFilterText);
     await writeAsset('app-build/filters.bin', filters.serialize());
   }),
 ]);
