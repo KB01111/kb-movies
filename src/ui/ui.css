@@ -567,6 +567,102 @@ html.player-fullscreen #site-browser .site-toolbar {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
+
+/* Authentication gate & account */
+.auth-root { display: contents; }
+html.auth-locked body > header, html.auth-locked body > .shell { pointer-events: none; user-select: none; }
+html.auth-locked body > header, html.auth-locked body > .shell { filter: blur(2px) saturate(.85); opacity: .72; transition: filter .35s ease, opacity .35s ease; }
+.auth-screen { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 28px; overflow-y: auto; background: radial-gradient(1200px 600px at 50% -10%, #f5a96b22, transparent 62%), #090b10; }
+.auth-card { width: min(460px, 100%); display: grid; gap: 20px; padding: 28px; border-radius: 18px; background: #14171ef5; border: 1px solid var(--line-strong); box-shadow: 0 32px 120px #000c, inset 0 1px 0 #ffffff0d; }
+.auth-loading { justify-items: center; text-align: center; color: var(--soft); padding: 38px 28px; }
+.auth-error { max-width: 38ch; font-size: 12px; line-height: 1.5; color: var(--soft); }
+.auth-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.auth-brand { display: flex; align-items: center; gap: 14px; }
+.auth-brand strong { font-size: 22px; font-weight: 760; letter-spacing: -.035em; }
+.auth-brand strong span { font-weight: 420; color: #cfd4dc; }
+.auth-brand p { margin-top: 2px; font-size: 12.5px; color: var(--soft); }
+.auth-mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; color: var(--accent-ink); background: linear-gradient(145deg, #ffc89b, var(--accent) 55%, #e48a4d); box-shadow: 0 8px 24px var(--accent-glow), inset 0 1px 0 #ffffff70; font-size: 14px; flex: 0 0 auto; }
+.auth-footnote { font-size: 11.5px; line-height: 1.55; color: var(--soft); text-align: center; }
+.auth-card code { padding: 1px 5px; border-radius: 5px; background: #ffffff12; color: var(--text); }
+
+.account { position: relative; display: grid; width: 100%; }
+.account-trigger { display: grid; grid-template-columns: 26px minmax(0, 1fr) 14px; align-items: center; gap: 8px; width: 100%; padding: 5px 6px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); text-align: left; transition: background .15s, border-color .15s; }
+.account-trigger:hover { background: #ffffff0d; border-color: var(--line); }
+.account-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; background: #2a303c; flex: 0 0 auto; }
+.account-initials { display: grid; place-items: center; font-size: 10.5px; font-weight: 750; color: var(--accent-ink); background: linear-gradient(145deg, #ffc89b, var(--accent)); }
+.account-name { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-chevron { width: 14px; height: 14px; color: var(--faint); }
+.account-menu { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 120; display: grid; gap: 2px; width: 218px; padding: 6px; border: 1px solid var(--line-strong); border-radius: 12px; background: #14171ef7; box-shadow: 0 24px 60px #000c; backdrop-filter: blur(14px); }
+.account-menu-email { padding: 6px 9px 7px; font-size: 11px; color: var(--soft); border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-menu button { height: 32px; padding: 0 9px; border: 0; border-radius: 7px; background: transparent; color: var(--text); text-align: left; font-size: 12.5px; font-weight: 550; transition: background .15s, color .15s; }
+.account-menu button:hover { background: #ffffff14; }
+.account-menu .account-signout { color: #ff9d9d; }
+
+/* Dark cinematic refinements */
+.titlebar { border-bottom: 1px solid transparent; transition: border-color .2s; }
+main { scrollbar-gutter: stable; }
+.content { padding-top: 28px; }
+.section-heading h1 { text-wrap: balance; }
+.section-heading p { font-variant-numeric: tabular-nums; }
+.hero { box-shadow: 0 26px 70px -24px #000c, 0 0 0 1px var(--line); }
+.hero-copy { padding-bottom: 58px; }
+.hero .eyebrow { filter: drop-shadow(0 2px 10px #0008); }
+.hero .description { color: #dde2e9; }
+.hero-dots { padding: 5px 8px; border-radius: 99px; background: #0b0d12b8; border: 1px solid #ffffff17; backdrop-filter: blur(12px); }
+.hero-dots button { width: 24px; height: 24px; padding: 0; border: 0; background: transparent; display: grid; place-items: center; }
+.hero-dots button::before { content: ""; width: 7px; height: 7px; border-radius: 99px; background: currentColor; opacity: .45; }
+.hero-dots button[aria-current] { width: 24px; }
+.hero-dots button[aria-current]::before { width: 22px; opacity: 1; background: var(--accent); }
+.hero-dots button.hero-toggle { width: 24px; height: 24px; margin-left: 2px; background: #ffffff12; }
+.hero-dots button.hero-toggle::before { display: none; }
+.hero-dots button.hero-toggle:hover { background: #ffffff24; }
+.provider-bar, .category-bar { padding: 2px 0; }
+.provider-pill { letter-spacing: -.01em; }
+.poster { box-shadow: 0 0 0 1px var(--line), 0 10px 24px -14px #000c; }
+.badge { box-shadow: 0 2px 10px #0007; }
+.quality-badge { letter-spacing: .07em; }
+.movie-title { font-weight: 640; letter-spacing: -.01em; }
+.movie-meta { font-variant-numeric: tabular-nums; }
+.progress { height: 5px; background: #ffffff2e; }
+.progress span { box-shadow: 0 0 10px var(--accent-glow); }
+.skeleton .poster, .skeleton-line, .skeleton-hero { border: 1px solid var(--line); }
+.watchlist-toolbar select, .source-filter, #season-select, .player-controls select, #player-season-select, #player-episode-select { background: #1a1f2a; border-color: var(--line-strong); transition: border-color .15s, box-shadow .15s; }
+.watchlist-toolbar select:hover, .source-filter:hover, #season-select:hover, .player-controls select:hover { border-color: #ffffff3a; }
+.source-filter:focus, .watchlist-toolbar select:focus, #season-select:focus, .player-controls select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); outline: none; }
+.source-list { box-shadow: 0 12px 32px -22px #000c; }
+.adapter-card, .stat { transition: border-color .15s, transform .2s var(--ease), background .15s; }
+.adapter-card:hover { border-color: var(--line-strong); background: #1a1f2af2; transform: translateY(-1px); }
+.source-row { padding-block: 12px; }
+.empty { border: 1px dashed var(--line-strong); border-radius: 14px; background: #ffffff05; margin-top: 8px; }
+.empty strong { letter-spacing: -.015em; }
+dialog { background: #12151cfc; border-color: #ffffff2b; }
+.detail-hero::after { background: linear-gradient(0deg, #12151c 3%, #12151ccc 32%, transparent 70%); }
+.detail-body { padding-inline: 32px; }
+.detail-heading h2 { letter-spacing: -.045em; }
+.episode { padding: 9px; }
+.episode:not(:disabled):hover { border-color: var(--line); }
+.player-header { border-bottom: 1px solid transparent; background: linear-gradient(#141a24eb, #141a24c7); }
+.player-controls { background: #121620f5; }
+.player-controls select { background: #1a1f2a; }
+.site-toolbar { background: #121620f2; }
+.site-info { background: #ffffff0d; }
+.sidebar-footer { padding-bottom: 2px; }
+.version-action { letter-spacing: .01em; }
+.modal-profile { width: min(920px, calc(100vw - 40px)); max-height: calc(100vh - 40px); }
+
+@media (max-width: 1000px) {
+  .account-name, .account-chevron { display: none; }
+  .account-trigger { grid-template-columns: 1fr; padding: 4px; justify-items: center; }
+  .account-menu { left: 8px; }
+  .account { margin-bottom: 6px; }
+  .sidebar-footer { display: grid; justify-items: center; }
+  .sidebar-footer > :not(#account-root) { display: none; }
+}
+@media (max-width: 860px) {
+  .auth-card { padding: 22px; }
+  .hero { height: clamp(300px, 42vh, 440px); }
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

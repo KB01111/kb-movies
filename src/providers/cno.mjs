@@ -71,7 +71,8 @@ function toCatalogItem(raw, fallbackType = 'movie', fallbackId = null) {
   const externalId = sanitizeExternalId(rawId);
   if (!externalId) return null;
   const tmdbId = /^\d+$/.test(rawId) ? Number(rawId) : null;
-  const imdbId = typeof raw.imdbId === 'string' && /^tt\d{7,12}$/.test(raw.imdbId) ? raw.imdbId : null;
+  const rawImdb = raw.imdbId || raw.imdb_id || raw.imdb;
+  const imdbId = typeof rawImdb === 'string' && /^tt\d{7,12}$/.test(rawImdb) ? rawImdb : null;
   return {
     provider: 'cno',
     externalId,
@@ -204,7 +205,6 @@ export const cnoAdapter = {
 
     const hlsCandidates = rawSources.filter(s => s?.kind === 'hls' && typeof s.url === 'string');
     const embedCandidates = rawSources.filter(s => s?.kind === 'embed' && typeof s.url === 'string');
-
     const probedHls = await Promise.all(hlsCandidates.map(async s => {
       const fullUrl = s.url.startsWith('http') ? publicHttpsUrl(s.url) : publicHttpsUrl(`${ORIGIN}${s.url.startsWith('/') ? '' : '/'}${s.url}`);
       if (!fullUrl) return null;

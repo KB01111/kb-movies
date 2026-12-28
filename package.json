@@ -8,18 +8,23 @@
   "main": "src/main.cjs",
   "scripts": {
     "prepare:app": "node scripts/prepare.mjs",
+    "prepare:release": "node scripts/prepare.mjs --release",
     "start": "npm run prepare:app && node scripts/run-electron.mjs",
     "test": "node --test tests/*.test.mjs",
     "smoke": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test",
     "smoke:live": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test --live",
     "smoke:series": "npm run prepare:app && node scripts/run-electron.mjs --smoke-test --series",
-    "dist": "npm run prepare:app && electron-builder --win nsis --x64 --publish never",
-    "release": "npm run prepare:app && electron-builder --win nsis --x64 --publish always"
+    "dist": "npm run prepare:release && electron-builder --win nsis --x64 --publish never",
+    "release": "npm run prepare:release && electron-builder --win nsis --x64 --publish always"
   },
   "dependencies": {
+    "@clerk/electron": "0.1.31",
     "@ghostery/adblocker": "2.20.3",
+    "electron-store": "8.2.0",
     "electron-updater": "^6.8.11",
-    "hls.js": "1.7.4"
+    "hls.js": "1.7.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "electron": "45.5.0",
@@ -39,6 +44,14 @@
     "directories": {
       "output": "release"
     },
+    "protocols": [
+      {
+        "name": "KB Movies",
+        "schemes": [
+          "kb-app"
+        ]
+      }
+    ],
     "files": [
       "src/**/*",
       "app-build/**/*",

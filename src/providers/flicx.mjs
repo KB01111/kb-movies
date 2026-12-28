@@ -1,23 +1,17 @@
-import { decodeHtmlEntities, fetchText, normalizeMatchTitle, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { decodeHtmlEntities, fetchText, titleMatchesQuery, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
 
 const ORIGIN = 'https://fli.cx';
 const HEADERS = { Referer: `${ORIGIN}/` };
+
+function filterSearchItems(items, query) {
+  return items.filter(item => titleMatchesQuery(query, item.title));
+}
 
 function posterUrl(raw) {
   const value = String(raw || '');
   if (value.startsWith('//')) return publicHttpsUrl(`https:${value}`);
   if (value.startsWith('/')) return publicHttpsUrl(`${ORIGIN}${value}`);
   return publicHttpsUrl(value);
-}
-
-function filterSearchItems(items, query) {
-  const needle = normalizeMatchTitle(query);
-  if (!needle) return items;
-  const tokens = needle.split(' ').filter(Boolean);
-  return items.filter(item => {
-    const title = normalizeMatchTitle(item.title);
-    return title.includes(needle) || tokens.every(token => title.includes(token));
-  });
 }
 
 function parseCards(html, type = 'movie') {

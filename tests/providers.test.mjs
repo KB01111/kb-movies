@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, lookupPublic, BROWSER_UA, exactTitleMatch, pickProviderMatch,
+  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, lookupPublic, BROWSER_UA, exactTitleMatch, pickProviderMatch, titleMatchesQuery,
 } from '../src/providers/http.mjs';
 import { unsealPlay4u, play4uAdapter } from '../src/providers/play4u.mjs';
 import { bikiniflixAdapter } from '../src/providers/bikiniflix.mjs';
@@ -117,6 +117,17 @@ test('pickProviderMatch prefers IDs, ignores provider-local numeric externalId f
   // No plausible match at all: report none instead of the first search row.
   assert.equal(pickProviderMatch(items, { title: 'Completely Different', year: '2001' }), null);
   assert.equal(pickProviderMatch([], { title: 'The Matrix' }), null);
+});
+
+test('connector title matching accepts shortened full titles but rejects other subtitles and sequels', () => {
+  assert.equal(titleMatchesQuery('The Continental: From the World of John Wick', 'The Continental'), true);
+  assert.equal(titleMatchesQuery('Part Dune', 'Dune Part Two'), true);
+  assert.equal(titleMatchesQuery('John Wick 4', 'John Wick'), false);
+  assert.equal(titleMatchesQuery('Batman: The Long Halloween, Part Two', 'Batman: The Long Halloween, Part One'), false);
+  assert.equal(pickProviderMatch(
+    [{ title: 'Batman: The Long Halloween, Part One', year: '2021', externalId: 'one' }],
+    { title: 'Batman: The Long Halloween, Part Two', year: '2021' },
+  ), null);
 });
 
 test('rankSources compares bitrate at equal height and keeps unmeasured streams behind measured ones', () => {
@@ -511,6 +522,49 @@ test('flicx search keeps only matching titles, normalizes punctuation, resolves 
   }
 });
 
+test('connector searches find The Continental from its full subtitle title or its short title', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async url => {
+      const href = String(url);
+      if (href.includes('fli.cx/search')) {
+        return new Response(`<html>
+          <a href="/tv/the-continental-2023"><img alt="The Continental" src="/images/continental.jpg"></a>
+          <a href="/tv/unrelated-show-2023"><img alt="Unrelated Show" src="/images/other.jpg"></a>
+        </html>`, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (href.includes('bingebang.sx/api/search')) {
+        return Response.json({
+          results: [{ id: 'continental-2023', media_type: 'tv', title: 'The Continental', year: 2023, url: '/tv/watch/the-continental-2023-abc123' }],
+          total_pages: 1,
+        });
+      }
+      return new Response('<html><body></body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
+    };
+    const fullTitle = 'The Continental: From the World of John Wick';
+    const flicxFull = await flicxAdapter.search({ query: fullTitle, type: 'series', page: 1 });
+    assert.deepEqual(flicxFull.items.map(item => item.title), ['The Continental']);
+    const flicxShort = await flicxAdapter.search({ query: 'The Continental', type: 'series', page: 1 });
+    assert.deepEqual(flicxShort.items.map(item => item.title), ['The Continental']);
+
+    const bingebangFull = await bingebangAdapter.search({ query: fullTitle, type: 'series', page: 1 });
+    assert.deepEqual(bingebangFull.items.map(item => item.title), ['The Continental']);
+    assert.equal(bingebangFull.items[0].year, '2023');
+    assert.equal(bingebangFull.items[0].tmdbId, null);
+
+    assert.equal(pickProviderMatch(
+      [{ title: 'The Continental', year: '2023', externalId: '72710' }],
+      { title: fullTitle, year: '2023' },
+    )?.externalId, '72710');
+    assert.equal(pickProviderMatch(
+      [{ title: 'The Continental', year: '1952', externalId: 'old' }],
+      { title: fullTitle, year: '2023' },
+    ), null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('cno search checks upstream emptiness before applying the local type filter', async () => {
   const originalFetch = globalThis.fetch;
   try {
@@ -548,6 +602,48 @@ test('serialized sources keep the fields the renderer ranks and lists subtitles 
     subtitles: source.subtitles,
   });
   assert.equal(serializeSource(null), null);
+});
+
+test('a cached provider-only series is re-enriched when it still has no TMDB id', async t => {
+  const id = 'src~flicx~breaking-bad-2008';
+  const imdb = 'tt0903747';
+  let providerFetches = 0;
+  let metaFetches = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const href = String(url);
+    if (href.includes('fli.cx/tv/breaking-bad-2008')) {
+      providerFetches += 1;
+      return new Response(
+        `<meta property="og:title" content="Breaking Bad"><body>${imdb}</body>`,
+        { status: 200, headers: { 'content-type': 'text/html' } },
+      );
+    }
+    if (href.includes(`/meta/series/${imdb}.json`)) {
+      metaFetches += 1;
+      return Response.json({ meta: {
+        id: imdb, type: 'series', moviedb_id: 1396, name: 'Breaking Bad', year: '2008',
+        description: 'A teacher turns to crime.', genres: ['Drama'], imdbRating: '9.5',
+        videos: [{ id: `${imdb}:1:1`, season: 1, episode: 1, title: 'Pilot' }],
+      } });
+    }
+    return new Response('', { status: 503 });
+  });
+  const catalog = new Catalog(':memory:');
+  t.after(() => catalog.db.close());
+  catalog.store({ id, type: 'series', title: 'Breaking Bad', imdbId: imdb, tmdbId: null });
+  catalog.writeCache.run(`series:${id}`, Date.now(), JSON.stringify({
+    title: { id, type: 'series', title: 'Breaking Bad', imdbId: imdb, tmdbId: null },
+    episodes: [{ key: `${id}:1:1`, season: 1, episode: 1, title: 'Pilot' }],
+  }));
+
+  const enriched = await catalog.series(id);
+  assert.equal(enriched.title.tmdbId, 1396);
+  assert.equal(providerFetches, 1);
+  assert.equal(metaFetches, 1);
+
+  const cached = await catalog.series(id);
+  assert.equal(cached.title.tmdbId, 1396);
+  assert.equal(providerFetches, 1, 'the enriched result is served from cache');
 });
 
 test('bikiniflixAdapter resolves unencoded 4K HLS with captions and rejects encoded variants', async t => {

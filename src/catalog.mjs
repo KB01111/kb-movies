@@ -47,6 +47,65 @@ function normTitle(value) {
     .replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 
+// Catalogue providers often omit the subtitle that the official title carries
+// ("The Continental" vs "The Continental: From the World of John Wick").
+// Matching on the base title keeps one canonical record for both spellings,
+// while the year (and type) still gate the match so remakes stay separate.
+function titleBase(value) {
+  const raw = String(value ?? '').trim();
+  const cut = raw.search(/\s*[:\u2013\u2014]\s*|\s+-\s+/);
+  return normTitle(cut > 0 ? raw.slice(0, cut) : raw);
+}
+
+function stripLeadingArticle(title) {
+  return String(title || '').replace(/^(?:the|a|an)\s+/, '');
+}
+
+function variantBase(value) {
+  return stripLeadingArticle(titleBase(value));
+}
+
+function variantSearchBases(value) {
+  const base = variantBase(value);
+  if (!base) return [];
+  return [...new Set([base, `the ${base}`, `a ${base}`, `an ${base}`])].slice(0, 4);
+}
+
+function sameTitleVariant(a, b) {
+  const left = normTitle(a);
+  const right = normTitle(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const leftBase = titleBase(a);
+  const rightBase = titleBase(b);
+  if (!leftBase || !rightBase) return false;
+  // Two different full subtitles ("A: One" and "A: Two") are distinct works;
+  // only a shortened title without a subtitle matches its longer counterpart.
+  const leftHasSubtitle = leftBase !== left;
+  const rightHasSubtitle = rightBase !== right;
+  if (leftHasSubtitle && rightHasSubtitle) return false;
+  return leftBase === rightBase || stripLeadingArticle(leftBase) === stripLeadingArticle(rightBase);
+}
+
+function fullerTitle(existing, incoming) {
+  const prev = String(existing ?? '').trim();
+  const next = String(incoming ?? '').trim();
+  if (!prev) return next;
+  if (!next) return prev;
+  if (sameTitleVariant(prev, next)) {
+    const prevNorm = normTitle(prev);
+    const nextNorm = normTitle(next);
+    const prevSubtitle = titleBase(prev) !== prevNorm;
+    const nextSubtitle = titleBase(next) !== nextNorm;
+    if (nextSubtitle && !prevSubtitle) return next;
+    if (prevSubtitle && !nextSubtitle) return prev;
+    if (next.length > prev.length) return next;
+    if (prev.length > next.length) return prev;
+    return next;
+  }
+  return next;
+}
+
 function escapeLike(value) {
   return String(value).replace(/[\\%_]/g, match => `\\${match}`);
 }
@@ -70,10 +129,12 @@ export function rankSearchResults(items, query) {
   const needle = normTitle(query);
   if (!needle || !Array.isArray(items) || items.length < 2) return items;
   const words = needle.split(' ').filter(Boolean);
+  const baseNeedle = titleBase(query);
   const score = item => {
     const title = normTitle(item.title);
     let pts = 0;
     if (title === needle) pts += 120;
+    else if (baseNeedle && baseNeedle !== needle && title === baseNeedle) pts += 110;
     else if (title.startsWith(`${needle} `) || title.startsWith(needle)) pts += 70;
     else if (title.includes(` ${needle} `) || title.endsWith(` ${needle}`)) pts += 45;
     else if (title.includes(needle)) pts += 25;
@@ -118,6 +179,10 @@ function mergeCatalogItem(base, incoming, { allowTmdb = true } = {}) {
   for (const [key, value] of Object.entries(incoming)) {
     if (key === 'id' || key === 'providers' || key === 'maxQuality' || key === 'excluded') continue;
     if (key === 'tmdbId' && !allowTmdb) continue;
+    if (key === 'title') {
+      merged.title = fullerTitle(merged.title, value);
+      continue;
+    }
     const existing = merged[key];
     const empty = existing == null || existing === '' || (Array.isArray(existing) && !existing.length);
     const hasValue = value != null && value !== '' && (!Array.isArray(value) || value.length > 0);
@@ -174,8 +239,13 @@ export class Catalog {
       CREATE INDEX IF NOT EXISTS movie_title_lower ON movie (lower(title));
       CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, refreshed INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS saved (id TEXT PRIMARY KEY, changed INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS library_alias (id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS library_alias_canonical ON library_alias (canonical_id);
       CREATE TABLE IF NOT EXISTS position (id TEXT PRIMARY KEY, seconds REAL NOT NULL, duration REAL NOT NULL, changed INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS position_changed ON position (changed DESC);
+      CREATE TABLE IF NOT EXISTS user_saved (user_id TEXT NOT NULL, id TEXT NOT NULL, changed INTEGER NOT NULL, PRIMARY KEY (user_id, id));
+      CREATE TABLE IF NOT EXISTS user_position (user_id TEXT NOT NULL, id TEXT NOT NULL, seconds REAL NOT NULL, duration REAL NOT NULL, changed INTEGER NOT NULL, PRIMARY KEY (user_id, id));
+      CREATE INDEX IF NOT EXISTS user_position_changed ON user_position (user_id, changed DESC);
       CREATE TABLE IF NOT EXISTS source_probe (domain TEXT PRIMARY KEY, checked INTEGER NOT NULL, family TEXT, retry INTEGER);
       CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS provider_item (
@@ -205,6 +275,11 @@ export class Catalog {
       );
       CREATE INDEX IF NOT EXISTS movie_index_norm ON movie_index (norm_title);
       CREATE INDEX IF NOT EXISTS movie_index_type ON movie_index (type, popularity DESC);
+      CREATE INDEX IF NOT EXISTS movie_index_lookup ON movie_index (type, norm_title, year);
+      CREATE INDEX IF NOT EXISTS movie_tmdb ON movie (
+        coalesce(json_extract(data, '$.type'), 'movie'),
+        CAST(json_extract(data, '$.tmdbId') AS INTEGER)
+      );
       CREATE TABLE IF NOT EXISTS movie_genre (
         id TEXT NOT NULL,
         genre TEXT NOT NULL,
@@ -228,6 +303,10 @@ export class Catalog {
     this.upsertMovie = this.db.prepare('INSERT OR REPLACE INTO movie VALUES (?, ?, ?)');
     this.readMovie = this.db.prepare('SELECT data FROM movie WHERE id = ?');
     this.seriesPositions = this.db.prepare('SELECT id, seconds, duration FROM position WHERE id GLOB ? ORDER BY changed DESC, rowid DESC');
+    this.seriesUserPositions = this.db.prepare(`
+      SELECT id, seconds, duration FROM user_position
+      WHERE user_id = ? AND id GLOB ? ORDER BY changed DESC, rowid DESC
+    `);
     this.upsertProviderItem = this.db.prepare('INSERT OR REPLACE INTO provider_item VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
     this.findProviderByKey = this.db.prepare('SELECT canonical_id FROM provider_item WHERE provider = ? AND type = ? AND external_id = ?');
     this.findProviderItemsByCanonical = this.db.prepare(
@@ -243,6 +322,33 @@ export class Catalog {
     this.findMovieByTitle = this.db.prepare(`
       SELECT id, data FROM movie WHERE lower(title) = lower(?) AND coalesce(json_extract(data, '$.type'), 'movie') = ?
       ORDER BY CASE WHEN id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 5
+    `);
+    this.findMovieByTmdb = this.db.prepare(`
+      SELECT id, data FROM movie
+      WHERE coalesce(json_extract(data, '$.type'), 'movie') = ?
+        AND CAST(json_extract(data, '$.tmdbId') AS INTEGER) = ?
+      ORDER BY CASE WHEN id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 5
+    `);
+    this.findTitleVariantCandidates = this.db.prepare(`
+      SELECT m.id, m.data FROM movie m JOIN movie_index i ON i.id = m.id
+      WHERE i.type = ? AND (i.year = ? OR i.year = '' OR ? = '')
+        AND (
+          i.norm_title IN (?, ?, ?, ?)
+          OR (i.norm_title >= ? AND i.norm_title < ?)
+          OR (i.norm_title >= ? AND i.norm_title < ?)
+          OR (i.norm_title >= ? AND i.norm_title < ?)
+          OR (i.norm_title >= ? AND i.norm_title < ?)
+        )
+      ORDER BY CASE WHEN i.year = ? THEN 0 ELSE 1 END,
+        CASE WHEN m.id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 25
+    `);
+    this.deleteMovie = this.db.prepare('DELETE FROM movie WHERE id = ?');
+    this.movieHasRefs = this.db.prepare(`
+      SELECT 1 FROM saved WHERE id = ?
+      UNION ALL SELECT 1 FROM user_saved WHERE id = ?
+      UNION ALL SELECT 1 FROM position WHERE id = ? OR id GLOB ?
+      UNION ALL SELECT 1 FROM user_position WHERE id = ? OR id GLOB ?
+      LIMIT 1
     `);
     this.readSettingStmt = this.db.prepare('SELECT value FROM setting WHERE key = ?');
     this.writeSettingStmt = this.db.prepare('INSERT OR REPLACE INTO setting VALUES (?, ?)');
@@ -264,6 +370,48 @@ export class Catalog {
       SELECT movie.data, latest.* FROM latest JOIN movie ON movie.id = latest.title_id
       WHERE visit = 1 ORDER BY changed DESC
     `);
+    // Per-user statements mirror the local ones so signed-in profiles never see
+    // each other's watchlist or playback positions.
+    this.selectUserPosition = this.db.prepare('SELECT seconds, duration FROM user_position WHERE user_id = ? AND id = ?');
+    this.writeUserPosition = this.db.prepare('INSERT OR REPLACE INTO user_position VALUES (?, ?, ?, ?, ?)');
+    this.deleteUserPosition = this.db.prepare('DELETE FROM user_position WHERE user_id = ? AND id = ?');
+    this.deleteUserTitlePositions = this.db.prepare('DELETE FROM user_position WHERE user_id = ? AND (id = ? OR id GLOB ?)');
+    this.clearUserTitle = this.db.prepare('DELETE FROM user_saved WHERE user_id = ? AND id = ?');
+    this.addUserSaved = this.db.prepare('INSERT OR REPLACE INTO user_saved VALUES (?, ?, ?)');
+    this.readUserSaved = this.db.prepare('SELECT movie.data FROM user_saved JOIN movie USING (id) WHERE user_saved.user_id = ? ORDER BY user_saved.changed DESC');
+    this.readUserRecent = this.db.prepare(`
+      WITH latest AS (
+        SELECT id, seconds, duration, changed, substr(id, 1, instr(id || ':', ':') - 1) AS title_id,
+          row_number() OVER (PARTITION BY substr(id, 1, instr(id || ':', ':') - 1) ORDER BY changed DESC, rowid DESC) AS visit
+        FROM user_position WHERE user_id = ? AND seconds >= 10
+      )
+      SELECT movie.data, latest.* FROM latest JOIN movie ON movie.id = latest.title_id
+      WHERE visit = 1 ORDER BY changed DESC
+    `);
+    this.readProfileMigration = this.db.prepare('SELECT value FROM meta WHERE key = ?');
+    this.writeProfileMigration = this.db.prepare('INSERT OR REPLACE INTO meta VALUES (?, ?)');
+    this.copyLegacySaved = this.db.prepare(`
+      INSERT OR IGNORE INTO user_saved (user_id, id, changed)
+      SELECT ?, id, changed FROM saved
+    `);
+    this.copyLegacyPositions = this.db.prepare(`
+      INSERT OR IGNORE INTO user_position (user_id, id, seconds, duration, changed)
+      SELECT ?, id, seconds, duration, changed FROM position
+    `);
+    this.aliasSaved = this.db.prepare('SELECT changed FROM saved WHERE id = ?');
+    this.readLibraryAlias = this.db.prepare('SELECT canonical_id FROM library_alias WHERE id = ?');
+    this.writeLibraryAlias = this.db.prepare('INSERT INTO library_alias VALUES (?, ?) ON CONFLICT(id) DO NOTHING');
+    this.readLibraryAliases = this.db.prepare('SELECT id FROM library_alias WHERE canonical_id = ?');
+    this.aliasUserSaved = this.db.prepare('SELECT user_id, changed FROM user_saved WHERE id = ?');
+    this.aliasUserSavedOne = this.db.prepare('SELECT changed FROM user_saved WHERE user_id = ? AND id = ?');
+    this.aliasPositions = this.db.prepare(
+      'SELECT id, seconds, duration, changed FROM position WHERE id = ? OR (id >= ? AND id < ?)'
+    );
+    this.aliasPositionOne = this.db.prepare('SELECT changed FROM position WHERE id = ?');
+    this.aliasUserPositions = this.db.prepare(
+      'SELECT user_id, id, seconds, duration, changed FROM user_position WHERE id = ? OR (id >= ? AND id < ?)'
+    );
+    this.aliasUserPositionOne = this.db.prepare('SELECT changed FROM user_position WHERE user_id = ? AND id = ?');
     // The local browse statement depends on the filter combination; it is compiled
     // once per shape (genre/type/token count) instead of once per call.
     this.libraryReads = new Map();
@@ -291,9 +439,15 @@ export class Catalog {
       WHERE refreshed < ?
         AND key NOT LIKE 'fmhy-directory-%'
         AND NOT (
-          key LIKE 'series:%' AND EXISTS (
-            SELECT 1 FROM position
-            WHERE substr(position.id, 1, instr(position.id || ':', ':') - 1) = substr(cache.key, 8)
+          key LIKE 'series:%' AND (
+            EXISTS (
+              SELECT 1 FROM position
+              WHERE substr(position.id, 1, instr(position.id || ':', ':') - 1) = substr(cache.key, 8)
+            )
+            OR EXISTS (
+              SELECT 1 FROM user_position
+              WHERE substr(user_position.id, 1, instr(user_position.id || ':', ':') - 1) = substr(cache.key, 8)
+            )
           )
         )
     `).run(cutoff);
@@ -338,6 +492,7 @@ export class Catalog {
         ...Object.fromEntries(Object.entries(movie).map(([key, value]) => [
           key, value == null || value === '' || (Array.isArray(value) && !value.length) ? existing[key] ?? value : value,
         ])),
+        ...(movie.title ? { title: fullerTitle(existing.title, movie.title) } : {}),
         providers: mergedProviders,
         maxQuality: mergedQuality,
       };
@@ -411,15 +566,21 @@ export class Catalog {
       filters.push('i.type = ?');
       params.push(kind);
     }
-    for (const token of tokens) {
-      filters.push("i.norm_title LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLike(token)}%`);
+    if (tokens.length) {
+      // Match every query word, or a stored shorter title that the longer query
+      // begins with ("The Continental" for "The Continental: From the World...").
+      const tokenFilters = tokens.map(() => "i.norm_title LIKE ? ESCAPE '\\'");
+      filters.push(`((${tokenFilters.join(' AND ')}) OR ? LIKE i.norm_title || ' %')`);
+      params.push(...tokens.map(token => `%${escapeLike(token)}%`), normTitle(query));
     }
     const ranking = "CASE WHEN m.id LIKE 'tt%' THEN 0 ELSE 1 END, i.rating DESC, i.popularity DESC, i.norm_title, i.id";
-    const order = tokens.length
-      ? ` ORDER BY CASE WHEN i.norm_title = ? THEN 0 WHEN i.norm_title LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END, ${ranking}`
+    const bases = tokens.length
+      ? [...new Set([normTitle(query), titleBase(query)].filter(Boolean))]
+      : [];
+    const order = bases.length
+      ? ` ORDER BY CASE ${bases.map(() => "WHEN i.norm_title = ? THEN 0 WHEN i.norm_title LIKE ? ESCAPE '\\' THEN 1").join(' ')} ELSE 2 END, ${ranking}`
       : ` ORDER BY ${ranking}`;
-    const relevance = tokens.length ? [normTitle(query), `${escapeLike(normTitle(query))}%`] : [];
+    const relevance = bases.flatMap(base => [base, `${escapeLike(base)}%`]);
     const sql = `
       SELECT m.data FROM movie m JOIN movie_index i ON i.id = m.id
       ${filters.length ? `WHERE ${filters.join(' AND ')}` : ''}${order} LIMIT ? OFFSET ?
@@ -466,12 +627,15 @@ export class Catalog {
     if (!goal || offset > 0 || items.length >= goal) return items;
     const merged = [...items];
     const ids = new Set(items.map(item => item.id));
-    const titles = new Set(items.map(item => `${normTitle(item.title)}::${item.year || ''}`));
+    const sameWork = (a, b) => {
+      if (a.id === b.id) return true;
+      const yearA = String(a.year || '').slice(0, 4);
+      const yearB = String(b.year || '').slice(0, 4);
+      return Boolean(yearA && yearB && yearA === yearB) && sameTitleVariant(a.title, b.title);
+    };
     for (const item of this.browseLibrary({ query, genre, type, limit: goal - items.length })) {
-      const key = `${normTitle(item.title)}::${item.year || ''}`;
-      if (ids.has(item.id) || (key !== '::' && titles.has(key))) continue;
+      if (ids.has(item.id) || merged.some(existing => sameWork(existing, item))) continue;
       ids.add(item.id);
-      titles.add(key);
       merged.push(item);
     }
     return merged;
@@ -492,6 +656,35 @@ export class Catalog {
     });
   }
 
+  // Finds a stored title whose catalogue spelling differs only by an omitted
+  // subtitle (and agrees on type/year). Matching the base title keeps provider
+  // rows attached to the IMDb-backed record instead of creating duplicates.
+  findStoredTitleVariant(title, type, year, tmdbId = null) {
+    const bases = variantSearchBases(title);
+    const norm = normTitle(title);
+    if (!bases.length || !norm) return null;
+    while (bases.length < 4) bases.push(bases[bases.length - 1]);
+    const wantedTmdb = validTmdbId(tmdbId);
+    const ranges = bases.flatMap(base => [`${base} `, `${base} \uffff`]);
+    const rows = this.findTitleVariantCandidates.all(type, year, year, ...bases, ...ranges, year);
+    const wantedYear = String(year || '').slice(0, 4);
+    for (const row of rows) {
+      let parsed;
+      try { parsed = JSON.parse(row.data); } catch { continue; }
+      if (!parsed || parsed.excluded || !sameTitleVariant(title, parsed.title)) continue;
+      const candidateTmdb = validTmdbId(parsed.tmdbId);
+      if (wantedTmdb && candidateTmdb && wantedTmdb !== candidateTmdb) continue;
+      const candidateYear = String(parsed.year || '').slice(0, 4);
+      if (wantedYear && candidateYear) {
+        if (wantedYear !== candidateYear) continue;
+      } else if (norm !== normTitle(parsed.title)) {
+        continue;
+      }
+      return parsed;
+    }
+    return null;
+  }
+
   ingestProviderItem(item) {
     if (!item || !item.provider || !item.externalId || !item.title) return null;
     const type = item.type === 'series' ? 'series' : 'movie';
@@ -500,6 +693,7 @@ export class Catalog {
     const adapter = getProvider(item.provider);
 
     let canonicalId = imdbId(item.imdbId) ? item.imdbId : null;
+    let matchedByVariant = false;
     if (!canonicalId) {
       const existing = this.findProviderByKey.get(item.provider, type, item.externalId);
       if (existing && titleId(existing.canonical_id)) canonicalId = existing.canonical_id;
@@ -512,6 +706,22 @@ export class Catalog {
         return !year || !parsed.year || parsed.year === year;
       });
       if (matched) canonicalId = matched.id;
+    }
+    if (!canonicalId) {
+      const tmdbId = validTmdbId(item.tmdbId);
+      if (tmdbId) {
+        const matched = this.findMovieByTmdb.all(type, tmdbId)
+          .map(row => JSON.parse(row.data))
+          .find(parsed => parsed && !parsed.excluded);
+        if (matched) canonicalId = matched.id;
+      }
+    }
+    if (!canonicalId && norm) {
+      const byVariant = this.findStoredTitleVariant(item.title, type, year, item.tmdbId);
+      if (byVariant) {
+        canonicalId = byVariant.id;
+        matchedByVariant = true;
+      }
     }
     if (!canonicalId && norm) {
       const byNorm = this.findCanonicalByNorm.get(norm, type, year, year);
@@ -540,7 +750,7 @@ export class Catalog {
       maxQuality: item.maxQuality || adapter?.maxQuality || '',
     };
 
-    const allowTmdb = !imdbId(canonicalId) || item.imdbId === canonicalId;
+    const allowTmdb = matchedByVariant || !imdbId(canonicalId) || item.imdbId === canonicalId;
     const stored = this.store({
       id: canonicalId,
       type,
@@ -773,8 +983,62 @@ export class Catalog {
     })];
     const merged = new Map();
     const byNormKey = new Map();
+    const variantIndex = new Map();
+    const tmdbIndex = new Map();
     const toPersist = new Map();
     const relinks = [];
+    const absorbedRows = new Map();
+    const normKey = item => `${item.type === 'series' ? 'series' : 'movie'}::${normTitle(item.title)}::${String(item.year || '').slice(0, 4)}`;
+    const variantKey = item => {
+      const base = variantBase(item.title);
+      const year = String(item.year || '').slice(0, 4);
+      return base && year ? `variant:${base}::${year}` : '';
+    };
+    const tmdbKey = item => {
+      const id = validTmdbId(item.tmdbId);
+      return id ? `tmdb:${item.type === 'series' ? 'series' : 'movie'}:${id}` : '';
+    };
+    const registerKeys = (item, id) => {
+      byNormKey.set(normKey(item), id);
+      const vk = variantKey(item);
+      if (vk) {
+        const variants = variantIndex.get(vk) || new Set();
+        variants.add(id);
+        variantIndex.set(vk, variants);
+      }
+      const tk = tmdbKey(item);
+      if (tk) tmdbIndex.set(tk, id);
+    };
+    const moveKeys = (oldId, newId) => {
+      for (const [key, id] of byNormKey) if (id === oldId) byNormKey.set(key, newId);
+      for (const [key, id] of tmdbIndex) if (id === oldId) tmdbIndex.set(key, newId);
+      for (const [key, variants] of variantIndex) {
+        if (!variants.delete(oldId)) continue;
+        variants.add(newId);
+        if (!variants.size) variantIndex.delete(key);
+      }
+    };
+    const findExistingMatch = (item, nk) => {
+      const exactId = byNormKey.get(nk);
+      if (exactId && merged.has(exactId) && merged.get(exactId).type === item.type) {
+        return { id: exactId, kind: 'exact' };
+      }
+      const tk = tmdbKey(item);
+      if (tk && tmdbIndex.has(tk) && merged.has(tmdbIndex.get(tk))) {
+        return { id: tmdbIndex.get(tk), kind: 'tmdb' };
+      }
+      const vk = variantKey(item);
+      for (const id of variantIndex.get(vk) || []) {
+        if (id === item.id || !merged.has(id)) continue;
+        const prev = merged.get(id);
+        if (prev.type !== item.type || conflictingImdb(prev, item)) continue;
+        const prevTmdb = validTmdbId(prev.tmdbId);
+        const itemTmdb = validTmdbId(item.tmdbId);
+        if (prevTmdb && itemTmdb && prevTmdb !== itemTmdb) continue;
+        if (sameTitleVariant(prev.title, item.title)) return { id, kind: 'variant' };
+      }
+      return null;
+    };
     const recordPersist = (canonical, providerRow, sameId) => {
       if (!imdbId(canonical.id)) return;
       if (tmdbTransferAllowed(canonical, providerRow, sameId) && providerRow.imdbId === canonical.id) {
@@ -785,15 +1049,17 @@ export class Catalog {
       }
       toPersist.set(canonical.id, canonical);
     };
-    const mergeRow = (item) => {
-      const nk = `${normTitle(item.title)}::${item.year || ''}`;
+    const mergeRow = item => {
+      const nk = normKey(item);
       if (merged.has(item.id)) {
         const prev = merged.get(item.id);
         const allowTmdb = tmdbTransferAllowed(prev, item, true);
         const next = mergeCatalogItem(prev, item, { allowTmdb });
         merged.set(item.id, next);
+        registerKeys(next, item.id);
         if (imdbId(item.id) && (
           (!validTmdbId(prev.tmdbId) && validTmdbId(next.tmdbId))
+          || next.title !== prev.title
           || next.providers.length > (prev.providers?.length || 0)
           || next.maxQuality !== prev.maxQuality
         )) {
@@ -801,37 +1067,62 @@ export class Catalog {
         }
         return;
       }
-      // Prefer IMDb-backed record over src~ duplicate for same title+year
-      const existingId = byNormKey.get(nk);
-      if (existingId && merged.has(existingId)) {
-        const prev = merged.get(existingId);
+      const match = findExistingMatch(item, nk);
+      if (match && merged.has(match.id)) {
+        const prev = merged.get(match.id);
         if (conflictingImdb(prev, item)) {
           merged.set(item.id, item);
+          registerKeys(item, item.id);
           return;
         }
-        if (imdbId(item.id) && !imdbId(existingId)) {
-          const allowTmdb = tmdbTransferAllowed(item, prev, false);
+        if (imdbId(item.id) && !imdbId(match.id)) {
+          const allowTmdb = match.kind !== 'exact' || tmdbTransferAllowed(item, prev, false);
           const next = mergeCatalogItem(item, prev, { allowTmdb });
-          merged.delete(existingId);
+          merged.delete(match.id);
           merged.set(item.id, next);
-          byNormKey.set(nk, item.id);
+          moveKeys(match.id, item.id);
+          registerKeys(next, item.id);
           recordPersist(next, prev, false);
+          if (!imdbId(prev.id)) absorbedRows.set(prev.id, { canonical: next, providerRefs: prev.providers || [] });
           return;
         }
-        const allowTmdb = tmdbTransferAllowed(prev, item, false);
+        const allowTmdb = match.kind !== 'exact' || tmdbTransferAllowed(prev, item, false);
         const next = mergeCatalogItem(prev, item, { allowTmdb });
-        merged.set(existingId, next);
-        if (imdbId(existingId)) recordPersist(next, item, false);
+        merged.set(match.id, next);
+        registerKeys(next, match.id);
+        if (imdbId(match.id)) recordPersist(next, item, false);
+        if (imdbId(match.id) && !imdbId(item.id)) {
+          const pending = absorbedRows.get(item.id) || { canonicalId: match.id, providerRefs: [] };
+          pending.canonicalId = match.id;
+          pending.providerRefs = mergeProviders(pending.providerRefs, item.providers || []);
+          absorbedRows.set(item.id, pending);
+        }
         return;
       }
       merged.set(item.id, item);
-      if (normTitle(item.title)) byNormKey.set(nk, item.id);
+      if (normTitle(item.title)) registerKeys(item, item.id);
     };
     for (const part of settled) {
       for (const item of part.items) mergeRow(item);
     }
 
     this.persistCatalogMerges(toPersist, relinks);
+
+    // A provider row ingested before its Cinemeta counterpart settled may have
+    // lived under a src~ id. Keep the old record for cached page/series
+    // references and retire it from search without relinking provider_item until
+    // an adapter confirms the IMDb id.
+    for (const [absorbedId, info] of absorbedRows) {
+      try {
+        const canonicalId = info.canonicalId || info.canonical?.id;
+        if (!canonicalId) continue;
+        this.moveAliasReferences(absorbedId, canonicalId);
+        this.removeIndex.run(absorbedId);
+        this.clearGenres.run(absorbedId);
+      } catch {
+        // A cleanup failure must not fail a search that already has its results.
+      }
+    }
 
     let items = [...merged.values()];
     items = this.supplementLibrary(items, { query: trimmed, genre: category, type, offset: safeOffset });
@@ -1048,6 +1339,74 @@ export class Catalog {
     }
   }
 
+  // An alias record retired from search may still own watchlist and progress
+  // rows from before it merged into its IMDb-backed canonical record.
+  moveAliasReferences(fromId, toId) {
+    if (!parseProviderTitleId(fromId) || !imdbId(toId)) return;
+    // Keep library identity stable if a later search suggests a different match.
+    toId = this.readLibraryAlias.get(fromId)?.canonical_id ?? toId;
+    const prefixStart = `${fromId}:`;
+    const prefixEnd = `${fromId}:\uffff`;
+    this.db.exec('BEGIN');
+    try {
+      this.writeLibraryAlias.run(fromId, toId);
+      this.copyAliasEpisodes(fromId, toId);
+      const saved = this.aliasSaved.get(fromId);
+      if (saved) {
+        const existing = this.aliasSaved.get(toId);
+        if (!existing || saved.changed > existing.changed) this.addSaved.run(toId, saved.changed);
+        this.clearTitle.run(fromId);
+      }
+      for (const row of this.aliasUserSaved.all(fromId)) {
+        const existing = this.aliasUserSavedOne.get(row.user_id, toId);
+        if (!existing || row.changed > existing.changed) this.addUserSaved.run(row.user_id, toId, row.changed);
+        this.clearUserTitle.run(row.user_id, fromId);
+      }
+      for (const row of this.aliasPositions.all(fromId, prefixStart, prefixEnd)) {
+        const nextId = row.id === fromId ? toId : `${toId}${row.id.slice(fromId.length)}`;
+        const existing = this.aliasPositionOne.get(nextId);
+        if (!existing || row.changed > existing.changed) this.writePosition.run(nextId, row.seconds, row.duration, row.changed);
+        this.deletePosition.run(row.id);
+      }
+      for (const row of this.aliasUserPositions.all(fromId, prefixStart, prefixEnd)) {
+        const nextId = row.id === fromId ? toId : `${toId}${row.id.slice(fromId.length)}`;
+        const existing = this.aliasUserPositionOne.get(row.user_id, nextId);
+        if (!existing || row.changed > existing.changed) {
+          this.writeUserPosition.run(row.user_id, nextId, row.seconds, row.duration, row.changed);
+        }
+        this.deleteUserPosition.run(row.user_id, row.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  // Library identity is separate from provider routing, which still uses the
+  // original title and episode IDs until the provider verifies a match.
+  libraryKey(key) {
+    const id = playbackKey(key)?.id;
+    if (!id || !parseProviderTitleId(id)) return key;
+    const alias = this.readLibraryAlias.get(id);
+    return alias ? `${alias.canonical_id}${key.slice(id.length)}` : key;
+  }
+
+  copyAliasEpisodes(fromId, toId) {
+    const alias = this.readCache.get(`series:${fromId}`);
+    const canonical = this.readMovie.get(toId);
+    if (!alias || !canonical) return;
+    const key = `series:${toId}`;
+    const existing = this.readCache.get(key);
+    if (existing && JSON.parse(existing.data).episodes?.length) return;
+    const { episodes } = JSON.parse(alias.data);
+    if (!Array.isArray(episodes) || !episodes.length) return;
+    this.writeCache.run(key, alias.refreshed, JSON.stringify({
+      title: JSON.parse(canonical.data),
+      episodes: episodes.map(episode => ({ ...episode, key: `${toId}${episode.key.slice(fromId.length)}` })),
+    }));
+  }
+
   overlayStoredTitle(title) {
     if (!title?.id) return title;
     const storedRow = this.readMovie.get(title.id);
@@ -1088,6 +1447,8 @@ export class Catalog {
     const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
     if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);
     else this.seriesRetryAt.delete(cacheKey);
+    const libraryId = this.libraryKey(id);
+    if (libraryId !== id) this.copyAliasEpisodes(id, libraryId);
     return { ...result.items, title: this.overlayStoredTitle(result.items?.title), stale: result.stale, retryAt: nextRetryAt };
   }
 
@@ -1224,10 +1585,14 @@ export class Catalog {
     return stored;
   }
 
-  async seriesDetails(id) {
+  async seriesDetails(id, userId = null) {
     const { title, episodes, stale, retryAt } = await this.series(id);
     const now = Date.now();
-    const positions = this.seriesPositions.all(`${id}:*`);
+    const libraryId = this.libraryKey(id);
+    const positions = (userId
+      ? this.seriesUserPositions.all(userId, `${libraryId}:*`)
+      : this.seriesPositions.all(`${libraryId}:*`))
+      .map(position => libraryId === id ? position : { ...position, id: `${id}${position.id.slice(libraryId.length)}` });
     const byId = new Map(positions.map(position => [position.id, position]));
     const latest = positions.find(position => episodes.some(episode => episode.key === position.id && released(episode, now)));
     const last = latest && episodes.find(episode => episode.key === latest.id);
@@ -1266,12 +1631,31 @@ export class Catalog {
     return new Map(this.sourceProbes.all().map(entry => [entry.domain, entry]));
   }
 
-  library() {
-    const saved = this.readSaved.all();
+  // Before sign-in this device stored one unscoped watchlist and progress set.
+  // The first account to sign in on an upgraded database inherits that data once,
+  // so no existing viewer loses their library, and later accounts start empty.
+  claimLegacyProfile(userId) {
+    if (!userId) return false;
+    if (this.readProfileMigration.get('legacyProfileClaimed')) return false;
+    this.db.exec('BEGIN');
+    try {
+      this.copyLegacySaved.run(userId);
+      this.copyLegacyPositions.run(userId);
+      this.writeProfileMigration.run('legacyProfileClaimed', new Date().toISOString());
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    return true;
+  }
+
+  library(userId = null) {
+    const saved = userId ? this.readUserSaved.all(userId) : this.readSaved.all();
     // Read in full rather than through an iterator: the statement is prepared once
     // for the life of the catalog, and an iterator left half-consumed would keep it
     // busy for the next call.
-    const recent = this.readRecent.all();
+    const recent = userId ? this.readUserRecent.all(userId) : this.readRecent.all();
     const entries = [];
     for (const row of recent) {
       const media = JSON.parse(row.data);
@@ -1293,53 +1677,70 @@ export class Catalog {
       if (entries.length >= 24) break;
     }
     return {
-      saved: saved.map(row => JSON.parse(row.data)),
+      saved: saved.map(row => {
+        const title = JSON.parse(row.data);
+        const aliasIds = this.readLibraryAliases.all(title.id).map(alias => alias.id);
+        return aliasIds.length ? { ...title, aliasIds } : title;
+      }),
       recent: entries,
     };
   }
 
-  save(id, enabled) {
+  save(id, enabled, userId = null) {
+    id = this.libraryKey(id);
     if (!this.readMovie.get(id)) throw new Error('Movie is missing from the local catalog.');
-    if (enabled) this.addSaved.run(id, Date.now());
+    if (userId) {
+      if (enabled) this.addUserSaved.run(userId, id, Date.now());
+      else this.clearUserTitle.run(userId, id);
+    } else if (enabled) this.addSaved.run(id, Date.now());
     else this.clearTitle.run(id);
-    return this.library();
+    return this.library(userId);
   }
 
-  async movieDetails(id) {
+  async movieDetails(id, userId = null) {
     const title = await this.movie(id);
-    const position = this.position(id);
+    const position = this.position(id, userId);
     return { title, position, watched: watched(position) };
   }
 
-  position(id) {
-    return this.selectPosition.get(id) ?? null;
+  position(id, userId = null) {
+    id = this.libraryKey(id);
+    return (userId ? this.selectUserPosition.get(userId, id) : this.selectPosition.get(id)) ?? null;
   }
 
-  progress(id, seconds, duration) {
+  progress(id, seconds, duration, userId = null) {
     if (Number.isFinite(duration) && duration > 0 && Number.isFinite(seconds) && seconds >= 0 && seconds <= duration) {
-      this.writePosition.run(id, seconds, duration, Date.now());
+      id = this.libraryKey(id);
+      if (userId) this.writeUserPosition.run(userId, id, seconds, duration, Date.now());
+      else this.writePosition.run(id, seconds, duration, Date.now());
     }
   }
 
-  clearPosition(id) {
+  clearPosition(id, userId = null) {
+    id = this.libraryKey(id);
     if (titleId(id)) {
-      this.deleteTitlePositions.run(id, `${id}:*`);
+      if (userId) this.deleteUserTitlePositions.run(userId, id, `${id}:*`);
+      else this.deleteTitlePositions.run(id, `${id}:*`);
     } else if (playbackKey(id)) {
-      this.deletePosition.run(id);
+      if (userId) this.deleteUserPosition.run(userId, id);
+      else this.deletePosition.run(id);
     }
-    return this.library();
+    return this.library(userId);
   }
 
-  markWatched(key, isWatched = true) {
+  markWatched(key, isWatched = true, userId = null) {
+    key = this.libraryKey(key);
     const parsed = playbackKey(key);
     if (!parsed) throw new Error('Invalid title or episode.');
     if (!isWatched) {
-      this.deletePosition.run(key);
+      if (userId) this.deleteUserPosition.run(userId, key);
+      else this.deletePosition.run(key);
     } else {
-      const existing = this.position(key);
+      const existing = this.position(key, userId);
       const duration = existing?.duration > 0 ? existing.duration : (parsed.type === 'series' ? 2700 : 3600);
-      this.writePosition.run(key, duration, duration, Date.now());
+      if (userId) this.writeUserPosition.run(userId, key, duration, duration, Date.now());
+      else this.writePosition.run(key, duration, duration, Date.now());
     }
-    return this.library();
+    return this.library(userId);
   }
 }

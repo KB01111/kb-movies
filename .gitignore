@@ -2,3 +2,7 @@ node_modules/
 app-build/
 release/
 *.log
+.env
+.env.*
+!.env.example
+

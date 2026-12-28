@@ -832,8 +832,12 @@ async function showPage(next = page, filter = '', force = false) {
   }
 }
 
+function isSaved(id) {
+  return library.saved.some(item => item.id === id || item.aliasIds?.includes(id));
+}
+
 function savedButton() {
-  const saved = library.saved.some(item => item.id === selected?.id);
+  const saved = isSaved(selected?.id);
   const node = $('details-save');
   node.replaceChildren(icon(saved ? 'check' : 'plus'), element('span', saved ? 'In watchlist' : 'Watchlist'));
   node.setAttribute('aria-pressed', String(saved));
@@ -1936,7 +1940,7 @@ function formatSourceOption(source) {
   const langs = normalizeSourceAudioLanguages(source.audioLanguages, source.audioLabel || '');
   const primaryLabel = source.audioLabel || (langs[0] ? formatAudioLanguage(langs[0]) : '');
   const alreadyNamed = primaryLabel && String(source.source || '').toLowerCase().includes(primaryLabel.toLowerCase());
-const audioTag = langs.length && (langs.length > 1 || !alreadyNamed) ? ` · ${langs.map(code => code.toUpperCase()).join('/')}` : '';
+  const audioTag = langs.length && (langs.length > 1 || !alreadyNamed) ? ` · ${langs.map(code => code.toUpperCase()).join('/')}` : '';
   return `${source.source} · ${quality}${bitrate >= 1_000_000 ? ` · ${(bitrate / 1_000_000).toFixed(1)} Mbps` : ''}${audioTag}`;
 }
 
@@ -2008,6 +2012,7 @@ function bestRemainingIndex(state, fromIndex = 0) {
 function exhaustPlayback(state) {
   state.exhausted = true;
   resetVideo();
+  syncSourceBlockButton();
   const blockedRemaining = state.candidates.some((source, position) =>
     !state.failed.has(position) && isBlockedSource(source));
   playerStatus('No playable stream', blockedRemaining
@@ -2066,12 +2071,14 @@ function requestMoreSources(state) {
 async function selectSource(state, index, { upgrade = false, fallback = false } = {}) {
   const attempt = {};
   state.attempt = attempt;
-  const current = () => playback === state && state.attempt === attempt && !state.exhausted;
   if (upgrade && state.started && !video.hidden && !video.seeking) {
     state.continuityPosition = video.currentTime;
+    const speed = Number(speedSelect.value) || video.playbackRate || 1;
+    attempt.upgradePlaybackRate = Number.isFinite(speed) && speed !== 1 ? speed : null;
   } else if (!upgrade && !fallback) {
     delete state.continuityPosition;
   }
+  const current = () => playback === state && state.attempt === attempt && !state.exhausted;
   if (state.started && !video.hidden && !video.seeking && (upgrade || video.currentTime > 0)) {
     state.resume = { seconds: video.currentTime, duration: video.duration };
     void saveVideoPosition(state);
@@ -2299,8 +2306,14 @@ async function playNext(state) {
   if (playback === state && player.open) await play(state.movie, state.next);
 }
 
+export function stopPlayback() {
+  if (player.open) player.close();
+  finishPlayback();
+}
+
 function finishPlayback() {
   const state = playback;
+  if (!state) return;
   playback = null;
   playerSeries = undefined;
   fullscreenPending = false;
@@ -2538,7 +2551,7 @@ $('season-select').addEventListener('change', event => renderSeason(Number(event
 $('details-save').addEventListener('click', async () => {
   $('details-save').disabled = true;
   try {
-    library = await api.save(selected.id, !library.saved.some(movie => movie.id === selected.id));
+    library = await api.save(selected.id, !isSaved(selected.id));
     savedButton();
     if (page === 'saved') void showPage('saved');
   } catch {
@@ -2693,6 +2706,7 @@ sourceBlock.addEventListener('click', () => {
 });
 speedSelect.addEventListener('change', () => {
   const rate = Number(speedSelect.value) || 1;
+  if (playback?.attempt?.upgradePlaybackRate) playback.attempt.upgradePlaybackRate = rate;
   video.playbackRate = rate;
   showOsd(`Speed ${rate}×`);
 });
@@ -2747,6 +2761,11 @@ video.addEventListener('loadedmetadata', () => {
     if (continuity > 0 && continuity < video.duration) video.currentTime = continuity;
   } else if (seconds > 10 && seconds < video.duration - 30) {
     video.currentTime = seconds;
+  }
+  const upgradeRate = playback?.attempt?.upgradePlaybackRate;
+  if (upgradeRate) {
+    if (video.playbackRate !== upgradeRate) video.playbackRate = upgradeRate;
+    if (speedSelect.value !== String(upgradeRate)) speedSelect.value = String(upgradeRate);
   }
   if (playback && candidate && candidate.type !== 'hls') {
     autoSelectPreferredAudio(null);

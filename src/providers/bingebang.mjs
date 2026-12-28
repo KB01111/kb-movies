@@ -1,4 +1,4 @@
-import { decodeHtmlEntities, fetchJson, fetchText, firstText, publicHttpsUrl, sanitizeExternalId } from './http.mjs';
+import { decodeHtmlEntities, fetchJson, fetchText, firstText, publicHttpsUrl, sanitizeExternalId, titleMatchesQuery } from './http.mjs';
 
 const ORIGIN = 'https://bingebang.sx';
 const HEADERS = { Referer: `${ORIGIN}/` };
@@ -19,8 +19,10 @@ function toApiCatalogItem(raw, fallbackType = 'movie') {
   const slugMatch = /\/(?:movie|tv)\/watch\/([^"'?#]+)/i.exec(relUrl);
   const externalId = sanitizeExternalId(slugMatch?.[1] || String(raw.id ?? ''));
   if (!externalId) return null;
-  const imdbId = typeof raw.imdb_id === 'string' && /^tt\d{7,12}$/.test(raw.imdb_id) ? raw.imdb_id : null;
-  const rawTmdb = Number(raw.tmdb_id);
+  const imdbId = typeof raw.imdb_id === 'string' && /^tt\d{7,12}$/.test(raw.imdb_id)
+    ? raw.imdb_id
+    : typeof raw.imdbId === 'string' && /^tt\d{7,12}$/.test(raw.imdbId) ? raw.imdbId : null;
+  const rawTmdb = Number(raw.tmdb_id ?? raw.tmdbId);
   return {
     provider: 'bingebang',
     externalId,
@@ -122,10 +124,13 @@ export const bingebangAdapter = {
     if (!q) return this.browse({ type, page, signal });
     const safePage = Math.max(1, Number(page) || 1);
     const apiType = type === 'series' ? 'tv' : 'movie';
-    const apiRes = await fetchJson(`${ORIGIN}/api/search/${apiType}?query=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal });
+    const apiRes = await fetchJson(`${ORIGIN}/api/search/${apiType}?query=${encodeURIComponent(q)}&page=${safePage}`, { headers: HEADERS, signal })
+      .catch(() => ({ ok: false, data: null }));
     if (apiRes.blocked) return { items: [], hasMore: false, nextPage: null, blocked: apiRes.blocked };
     if (apiRes.ok && Array.isArray(apiRes.data?.results)) {
-      const items = apiRes.data.results.map(item => toApiCatalogItem(item, type)).filter(Boolean);
+      const items = apiRes.data.results
+        .map(item => toApiCatalogItem(item, type))
+        .filter(item => item && item.type === type && titleMatchesQuery(q, item.title));
       const totalPages = Number(apiRes.data.total_pages || apiRes.data.totalPages) || 1;
       const hasMore = safePage < totalPages && apiRes.data.results.length > 0;
       return { items, hasMore, nextPage: hasMore ? safePage + 1 : null };
@@ -139,12 +144,7 @@ export const bingebangAdapter = {
       if (res.blocked) return { items: [], hasMore: false, nextPage: null, blocked: res.blocked };
       if (res.ok) cards = parseCards(res.text, type);
     }
-    const needle = q.toLowerCase();
-    const tokens = needle.split(/\s+/).filter(Boolean);
-    const items = cards.filter(item => {
-      const title = item.title.toLowerCase();
-      return title.includes(needle) || tokens.every(token => title.includes(token));
-    });
+    const items = cards.filter(item => titleMatchesQuery(q, item.title));
     return { items, hasMore: false, nextPage: null };
   },
 
