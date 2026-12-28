@@ -32,6 +32,23 @@ function intervalActiveAt(intervals, time) {
   return false;
 }
 
+function lag1Autocorrelation(values) {
+  const n = values.length;
+  if (n < 3) return 0;
+  let mean = 0;
+  for (const value of values) mean += value;
+  mean /= n;
+  let variance = 0;
+  let covariance = 0;
+  for (let i = 0; i < n; i += 1) {
+    const diff = values[i] - mean;
+    variance += diff * diff;
+    if (i > 0) covariance += diff * (values[i - 1] - mean);
+  }
+  if (!(variance > 1e-12)) return 0;
+  return Math.max(-0.95, Math.min(0.95, covariance / variance));
+}
+
 export function estimateSubtitleDelay(samples, cues, {
   minDelayMs = -15000,
   maxDelayMs = 15000,
@@ -98,12 +115,21 @@ export function estimateSubtitleDelay(samples, cues, {
   // Treat the best correlation as a point estimate from the full sample and
   // account for every tested offset: under the null, Fisher's z is roughly
   // normal with unit variance, so the maximum over m offsets needs a threshold
-  // that grows with the sample count and the number of comparisons.
+  // that grows with the sample count and the number of comparisons. Audio
+  // samples are autocorrelated, so inflate the variance for effective n.
   const sampleCount = cleanSamples.length;
   if (sampleCount < 20 || bestScore <= 0) return null;
+  const activeAtBest = cleanSamples.map(sample =>
+    intervalActiveAt(intervals, sample.time - delays[bestIndex] / 1000) ? 1 : 0);
+  const rhoX = lag1Autocorrelation(cleanSamples.map(sample => sample.energy));
+  const rhoY = lag1Autocorrelation(activeAtBest);
+  const product = Math.max(0, rhoX * rhoY);
+  const autocorrelationFactor = product > 0 ? (1 + product) / (1 - product) : 1;
+  const effectiveSamples = sampleCount / autocorrelationFactor;
+  if (effectiveSamples < 5) return null;
   const fisherZ = bestScore >= 1
     ? Number.POSITIVE_INFINITY
-    : Math.atanh(bestScore) * Math.sqrt(sampleCount - 3);
+    : Math.atanh(bestScore) * Math.sqrt(effectiveSamples - 3);
   const alpha = 0.01 / Math.max(1, scores.length);
   // Two-sided tail bound for the maximum of m standard normal variables.
   const criticalZ = Math.sqrt(2 * Math.log(2 / alpha));

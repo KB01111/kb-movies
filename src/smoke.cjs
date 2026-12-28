@@ -14,11 +14,11 @@ async function smokeTest({ contents, catalog, resolver, live, series, matchesFil
   assert.equal(await evaluate('typeof require'), 'undefined');
   assert.equal(await evaluate('typeof Hls'), 'function');
   const ready = Date.now() + 15_000;
-  while (Date.now() < ready && !(await evaluate('Boolean(document.querySelector(\'#content\').childElementCount)'))) {
+  const loadedMarkup = "(() => { const node = document.querySelector('#content'); return Boolean(node) && node.getAttribute('aria-busy') === 'false' && node.childElementCount > 0 && !node.querySelector('.skeleton'); })()";
+  while (Date.now() < ready && !(await evaluate(loadedMarkup))) {
     await new Promise(resolve => setTimeout(resolve, 250));
   }
-  assert.ok(await evaluate("Boolean(document.querySelector('#content')?.childElementCount)"),
-    'Renderer did not mount any catalog content');
+  assert.ok(await evaluate(loadedMarkup), 'Renderer did not finish loading catalog content');
   assert.equal(await evaluate('typeof window.movies?.authConfig'), 'function');
   assert.equal(matchesFilter({
     url: 'https://securepubads.g.doubleclick.net/tag/js/gpt.js',

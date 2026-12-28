@@ -61,6 +61,16 @@ function stripLeadingArticle(title) {
   return String(title || '').replace(/^(?:the|a|an)\s+/, '');
 }
 
+function variantBase(value) {
+  return stripLeadingArticle(titleBase(value));
+}
+
+function variantSearchBases(value) {
+  const base = variantBase(value);
+  if (!base) return [];
+  return [...new Set([base, `the ${base}`, `a ${base}`, `an ${base}`])].slice(0, 4);
+}
+
 function sameTitleVariant(a, b) {
   const left = normTitle(a);
   const right = normTitle(b);
@@ -320,7 +330,12 @@ export class Catalog {
     this.findTitleVariantCandidates = this.db.prepare(`
       SELECT m.id, m.data FROM movie m JOIN movie_index i ON i.id = m.id
       WHERE i.type = ? AND (i.year = ? OR i.year = '' OR ? = '')
-        AND (i.norm_title = ? OR (i.norm_title >= ? AND i.norm_title < ?))
+        AND (
+          (i.norm_title >= ? AND i.norm_title < ?)
+          OR (i.norm_title >= ? AND i.norm_title < ?)
+          OR (i.norm_title >= ? AND i.norm_title < ?)
+          OR (i.norm_title >= ? AND i.norm_title < ?)
+        )
       ORDER BY CASE WHEN i.year = ? THEN 0 ELSE 1 END,
         CASE WHEN m.id LIKE 'tt%' THEN 0 ELSE 1 END LIMIT 25
     `);
@@ -628,11 +643,13 @@ export class Catalog {
   // subtitle (and agrees on type/year). Matching the base title keeps provider
   // rows attached to the IMDb-backed record instead of creating duplicates.
   findStoredTitleVariant(title, type, year, tmdbId = null) {
-    const base = titleBase(title);
+    const bases = variantSearchBases(title);
     const norm = normTitle(title);
-    if (!base || !norm) return null;
+    if (!bases.length || !norm) return null;
+    while (bases.length < 4) bases.push(bases[bases.length - 1]);
     const wantedTmdb = validTmdbId(tmdbId);
-    const rows = this.findTitleVariantCandidates.all(type, year, year, base, `${base} `, `${base} \uffff`, year);
+    const ranges = bases.flatMap(base => [base, `${base}\uffff`]);
+    const rows = this.findTitleVariantCandidates.all(type, year, year, ...ranges, year);
     const wantedYear = String(year || '').slice(0, 4);
     for (const row of rows) {
       let parsed;
@@ -954,9 +971,9 @@ export class Catalog {
     const toPersist = new Map();
     const relinks = [];
     const absorbedRows = new Map();
-    const normKey = item => `${normTitle(item.title)}::${String(item.year || '').slice(0, 4)}`;
+    const normKey = item => `${item.type === 'series' ? 'series' : 'movie'}::${normTitle(item.title)}::${String(item.year || '').slice(0, 4)}`;
     const variantKey = item => {
-      const base = titleBase(item.title);
+      const base = variantBase(item.title);
       const year = String(item.year || '').slice(0, 4);
       return base && year ? `variant:${base}::${year}` : '';
     };
@@ -986,7 +1003,9 @@ export class Catalog {
     };
     const findExistingMatch = (item, nk) => {
       const exactId = byNormKey.get(nk);
-      if (exactId && merged.has(exactId)) return { id: exactId, kind: 'exact' };
+      if (exactId && merged.has(exactId) && merged.get(exactId).type === item.type) {
+        return { id: exactId, kind: 'exact' };
+      }
       const tk = tmdbKey(item);
       if (tk && tmdbIndex.has(tk) && merged.has(tmdbIndex.get(tk))) {
         return { id: tmdbIndex.get(tk), kind: 'tmdb' };
@@ -1080,6 +1099,7 @@ export class Catalog {
       try {
         const canonicalId = info.canonicalId || info.canonical?.id;
         if (!canonicalId) continue;
+        this.moveAliasReferences(absorbedId, canonicalId);
         this.removeIndex.run(absorbedId);
         this.clearGenres.run(absorbedId);
       } catch {
@@ -1299,6 +1319,46 @@ export class Catalog {
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
+    }
+  }
+
+  // An alias record retired from search may still own watchlist and progress
+  // rows from before it merged into its IMDb-backed canonical record.
+  moveAliasReferences(fromId, toId) {
+    if (!fromId || !toId || fromId === toId) return;
+    const readSaved = this.db.prepare('SELECT changed FROM saved WHERE id = ?');
+    const saved = readSaved.get(fromId);
+    if (saved) {
+      const existing = readSaved.get(toId);
+      if (!existing || saved.changed > existing.changed) this.addSaved.run(toId, saved.changed);
+      this.clearTitle.run(fromId);
+    }
+    const readUserSaved = this.db.prepare('SELECT user_id, changed FROM user_saved WHERE id = ?');
+    const readUserSavedOne = this.db.prepare('SELECT changed FROM user_saved WHERE user_id = ? AND id = ?');
+    for (const row of readUserSaved.all(fromId)) {
+      const existing = readUserSavedOne.get(row.user_id, toId);
+      if (!existing || row.changed > existing.changed) this.addUserSaved.run(row.user_id, toId, row.changed);
+      this.clearUserTitle.run(row.user_id, fromId);
+    }
+    const readPositions = this.db.prepare('SELECT id, seconds, duration, changed FROM position WHERE id = ? OR id GLOB ?');
+    const readPositionOne = this.db.prepare('SELECT changed FROM position WHERE id = ?');
+    for (const row of readPositions.all(fromId, `${fromId}:*`)) {
+      const nextId = row.id === fromId ? toId : `${toId}${row.id.slice(fromId.length)}`;
+      const existing = readPositionOne.get(nextId);
+      if (!existing || row.changed > existing.changed) this.writePosition.run(nextId, row.seconds, row.duration, row.changed);
+      this.deletePosition.run(row.id);
+    }
+    const readUserPositions = this.db.prepare(
+      'SELECT user_id, id, seconds, duration, changed FROM user_position WHERE id = ? OR id GLOB ?'
+    );
+    const readUserPositionOne = this.db.prepare('SELECT changed FROM user_position WHERE user_id = ? AND id = ?');
+    for (const row of readUserPositions.all(fromId, `${fromId}:*`)) {
+      const nextId = row.id === fromId ? toId : `${toId}${row.id.slice(fromId.length)}`;
+      const existing = readUserPositionOne.get(row.user_id, nextId);
+      if (!existing || row.changed > existing.changed) {
+        this.writeUserPosition.run(row.user_id, nextId, row.seconds, row.duration, row.changed);
+      }
+      this.deleteUserPosition.run(row.user_id, row.id);
     }
   }
 

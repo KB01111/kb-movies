@@ -408,12 +408,11 @@ test('The Continental is added once as a series with its full title and found ac
   assert.equal(mergedSeries.tmdbId, 72710);
   assert.ok(mergedSeries.providers.some(provider => provider.id === 'cno'));
 
-  // Offline local search finds it from either spelling of the title.
+  // Offline local search finds it from either spelling of the title, with no duplicate row.
   t.mock.restoreAll();
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
-  assert.equal(catalog.searchLocal(fullTitle, { type: 'series' })[0]?.id, 'tt6486762');
-  assert.equal(catalog.searchLocal('The Continental', { type: 'series' })[0]?.id, 'tt6486762');
-  assert.equal(catalog.searchLocal(fullTitle, { type: 'series' }).filter(item => item.id === 'tt6486762').length, 1);
+  assert.deepEqual(catalog.searchLocal(fullTitle, { type: 'series' }).map(item => item.id), ['tt6486762']);
+  assert.deepEqual(catalog.searchLocal('The Continental', { type: 'series' }).map(item => item.id), ['tt6486762']);
 });
 
 test('browseCatalog keeps provider links without copying unverified TMDB ids and guards excluded relinks and conflicts', async t => {

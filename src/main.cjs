@@ -230,6 +230,7 @@ async function launch() {
   let siteView;
   let active;
   let currentUserId = isSmoke ? 'user_smoke0001' : null;
+  let authSequence = 0;
   const requireProfile = () => {
     if (!currentUserId) throw new Error('Sign in required');
     return currentUserId;
@@ -602,7 +603,8 @@ async function launch() {
 
   function handle(channel, operation) {
     ipcMain.handle(channel, (event, ...args) => {
-      if (event.sender !== win?.webContents || event.senderFrame?.url !== APP_URL) throw new Error('Untrusted request');
+      const frameUrl = String(event.senderFrame?.url || '').split('#')[0];
+      if (event.sender !== win?.webContents || frameUrl !== APP_URL) throw new Error('Untrusted request');
       return operation(...args);
     });
   }
@@ -646,9 +648,13 @@ async function launch() {
     if (id !== null && (typeof id !== 'string' || !/^user_[A-Za-z0-9]{6,}$/.test(id))) {
       throw new Error('Invalid user');
     }
+    const request = ++authSequence;
     if (id !== null && !isSmoke && !(await verifyClerkSession(token, id, clerkConfig.fapiHost))) {
       throw new Error('Sign in could not be verified');
     }
+    // A newer sign-in/sign-out request supersedes this one while verification ran.
+    if (request !== authSequence) return true;
+    if (id) catalog.claimLegacyProfile(id);
     if (currentUserId !== id) {
       requestSequence += 1;
       findController?.abort();
@@ -658,9 +664,6 @@ async function launch() {
       active = null;
     }
     currentUserId = id;
-    if (id) {
-      try { catalog.claimLegacyProfile(id); } catch { /* a failed migration must not block sign-in */ }
-    }
     return true;
   });
   handle('movie:details', id => {

@@ -138,9 +138,13 @@ function AccountControl() {
 
 function AuthGate() {
   const { isLoaded, isSignedIn, userId, getToken } = useAuth();
+  const clerk = useClerk();
   const started = useRef(false);
-  const previousUser = useRef(null);
+  const activeUser = useRef(null);
+  const unlockedRef = useRef(false);
   const [unlocked, setUnlocked] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     const locked = !unlocked;
@@ -160,50 +164,78 @@ function AuthGate() {
       return null;
     };
     if (isSignedIn && userId) {
-      if (previousUser.current && previousUser.current !== userId) {
-        previousUser.current = userId;
-        void (async () => {
-          try {
-            const token = await sessionToken();
-            if (cancelled) return;
-            await api.setUser(userId, token);
-            if (!cancelled) await api.reloadApp();
-          } catch (error) {
-            if (!cancelled) console.error('Account switch failed:', error);
-          }
-        })();
-        return () => { cancelled = true; };
+      if (unlockedRef.current && activeUser.current === userId) return undefined;
+      const switching = Boolean(activeUser.current && activeUser.current !== userId);
+      const needsReload = switching || started.current;
+      if (switching) {
+        // Cover the previous account's library while the new session is verified.
+        unlockedRef.current = false;
+        setUnlocked(false);
       }
-      previousUser.current = userId;
+      setAuthError('');
       void (async () => {
         try {
           const token = await sessionToken();
           if (cancelled) return;
+          if (!token) throw new Error('Missing session token');
           await api.setUser(userId, token);
-          if (cancelled || started.current) return;
-          started.current = true;
-          await import('./ui.js');
-          if (!cancelled) setUnlocked(true);
-        } catch (error) {
-          if (!cancelled) console.error('Sign-in could not be verified:', error);
+          if (cancelled) return;
+          if (needsReload) {
+            activeUser.current = null;
+            await api.reloadApp();
+            return;
+          }
+          if (!started.current) {
+            started.current = true;
+            await import('./ui.js');
+          }
+          if (cancelled) return;
+          activeUser.current = userId;
+          unlockedRef.current = true;
+          setUnlocked(true);
+        } catch {
+          if (cancelled) return;
+          unlockedRef.current = false;
+          setUnlocked(false);
+          setAuthError('Your session could not be verified. Try again or sign out.');
         }
       })();
       return () => { cancelled = true; };
     }
+    setAuthError('');
+    unlockedRef.current = false;
     setUnlocked(false);
-    if (previousUser.current) {
-      previousUser.current = null;
-      void api.setUser(null).then(() => api.reloadApp());
+    if (activeUser.current || started.current) {
+      activeUser.current = null;
+      started.current = false;
+      void api.setUser(null).then(() => api.reloadApp()).catch(() => {});
     }
     return undefined;
-  }, [isLoaded, isSignedIn, userId, getToken]);
+  }, [isLoaded, isSignedIn, userId, getToken, retry]);
 
   if (!isLoaded || (isSignedIn && !unlocked)) {
     return (
-      <div className="auth-screen" role="status">
+      <div className="auth-screen" role={authError ? 'alert' : 'status'}>
         <div className="auth-card auth-loading">
           <span className="auth-mark" aria-hidden="true">▶</span>
-          <p>{isLoaded ? 'Opening your library…' : 'Checking your session…'}</p>
+          <p>
+            {!isLoaded ? 'Checking your session…' : authError ? 'We could not open your library.' : 'Opening your library…'}
+          </p>
+          {isLoaded && authError && (
+            <>
+              <p className="auth-error">{authError}</p>
+              <div className="auth-actions">
+                <button type="button" className="primary" onClick={() => setRetry(value => value + 1)}>Try again</button>
+                <button
+                  type="button"
+                  className="control"
+                  onClick={() => { setAuthError(''); void clerk.signOut(); }}
+                >
+                  Sign out
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     );
@@ -218,7 +250,7 @@ function AuthGate() {
           <span className="auth-mark" aria-hidden="true">▶</span>
           <div>
             <strong>KB<span>Movies</span></strong>
-            <p>Your cinematic library, synced to you.</p>
+            <p>Your cinematic library, private to your profile on this device.</p>
           </div>
         </div>
         <SignIn

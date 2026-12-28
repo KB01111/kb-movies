@@ -575,6 +575,8 @@ html.auth-locked body > header, html.auth-locked body > .shell { filter: blur(2p
 .auth-screen { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 28px; overflow-y: auto; background: radial-gradient(1200px 600px at 50% -10%, #f5a96b22, transparent 62%), #090b10; }
 .auth-card { width: min(460px, 100%); display: grid; gap: 20px; padding: 28px; border-radius: 18px; background: #14171ef5; border: 1px solid var(--line-strong); box-shadow: 0 32px 120px #000c, inset 0 1px 0 #ffffff0d; }
 .auth-loading { justify-items: center; text-align: center; color: var(--soft); padding: 38px 28px; }
+.auth-error { max-width: 38ch; font-size: 12px; line-height: 1.5; color: var(--soft); }
+.auth-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
 .auth-brand { display: flex; align-items: center; gap: 14px; }
 .auth-brand strong { font-size: 22px; font-weight: 760; letter-spacing: -.035em; }
 .auth-brand strong span { font-weight: 420; color: #cfd4dc; }

@@ -490,7 +490,6 @@ export function titleMatchesQuery(query, title) {
   const needleTokens = needle.split(' ').filter(Boolean);
   const candidateTokens = candidate.split(' ').filter(Boolean);
   if (needleTokens.every(token => candidateTokens.includes(token))) return true;
-  if (needle.startsWith(`${candidate} `)) return true;
   return sameTitleBase(query, title);
 }
 

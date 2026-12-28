@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, lookupPublic, BROWSER_UA, exactTitleMatch, pickProviderMatch,
+  publicHttpsUrl, parseHlsMaster, isChallengeResponse, fetchSafeBytes, lookupPublic, BROWSER_UA, exactTitleMatch, pickProviderMatch, titleMatchesQuery,
 } from '../src/providers/http.mjs';
 import { unsealPlay4u, play4uAdapter } from '../src/providers/play4u.mjs';
 import { bikiniflixAdapter } from '../src/providers/bikiniflix.mjs';
@@ -117,6 +117,17 @@ test('pickProviderMatch prefers IDs, ignores provider-local numeric externalId f
   // No plausible match at all: report none instead of the first search row.
   assert.equal(pickProviderMatch(items, { title: 'Completely Different', year: '2001' }), null);
   assert.equal(pickProviderMatch([], { title: 'The Matrix' }), null);
+});
+
+test('connector title matching accepts shortened full titles but rejects other subtitles and sequels', () => {
+  assert.equal(titleMatchesQuery('The Continental: From the World of John Wick', 'The Continental'), true);
+  assert.equal(titleMatchesQuery('Part Dune', 'Dune Part Two'), true);
+  assert.equal(titleMatchesQuery('John Wick 4', 'John Wick'), false);
+  assert.equal(titleMatchesQuery('Batman: The Long Halloween, Part Two', 'Batman: The Long Halloween, Part One'), false);
+  assert.equal(pickProviderMatch(
+    [{ title: 'Batman: The Long Halloween, Part One', year: '2021', externalId: 'one' }],
+    { title: 'Batman: The Long Halloween, Part Two', year: '2021' },
+  ), null);
 });
 
 test('rankSources compares bitrate at equal height and keeps unmeasured streams behind measured ones', () => {
