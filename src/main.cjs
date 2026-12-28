@@ -654,7 +654,14 @@ async function launch() {
     }
     // A newer sign-in/sign-out request supersedes this one while verification ran.
     if (request !== authSequence) return true;
-    if (id) catalog.claimLegacyProfile(id);
+    if (id) {
+      try {
+        catalog.claimLegacyProfile(id);
+      } catch (error) {
+        console.error(error);
+        throw new Error('Could not copy your existing library to this account.');
+      }
+    }
     if (currentUserId !== id) {
       requestSequence += 1;
       findController?.abort();

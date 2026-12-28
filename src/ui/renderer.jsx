@@ -193,11 +193,15 @@ function AuthGate() {
           activeUser.current = userId;
           unlockedRef.current = true;
           setUnlocked(true);
-        } catch {
+        } catch (error) {
           if (cancelled) return;
+          console.error('Sign-in could not be verified:', error);
           unlockedRef.current = false;
           setUnlocked(false);
-          setAuthError('Your session could not be verified. Try again or sign out.');
+          const message = String(error?.message || '');
+          setAuthError(message.includes('Could not copy your existing library')
+            ? 'Your existing library could not be copied to this account. Try again.'
+            : 'Your session could not be verified. Try again or sign out.');
         }
       })();
       return () => { cancelled = true; };
@@ -229,7 +233,10 @@ function AuthGate() {
                 <button
                   type="button"
                   className="control"
-                  onClick={() => { setAuthError(''); void clerk.signOut(); }}
+                  onClick={() => {
+                    setAuthError('');
+                    void clerk.signOut().catch(() => setAuthError('Could not sign out. Try again.'));
+                  }}
                 >
                   Sign out
                 </button>
