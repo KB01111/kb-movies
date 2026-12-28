@@ -35,6 +35,9 @@ const clerkBridge = createClerkBridge({
   storage: clerkStorage({ name: 'kb-movies-clerk-tokens' }),
   renderer: { scheme: APP_SCHEME, host: APP_HOST },
   userAgent: `KB Movies/${app.getVersion()}`,
+  // Smoke runs are throwaway processes and must not collide with an installed
+  // copy that already owns the Windows deep-link single-instance lock.
+  ...(isSmoke ? { manageSingleInstanceLock: false } : {}),
 });
 const isPrimaryInstance = clerkBridge.isPrimaryInstance;
 
@@ -468,16 +471,18 @@ async function launch() {
 
   const fapi = clerkConfig.fapiHost;
   const clerkScript = fapi ? ` https://${fapi} https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
-  const clerkConnect = fapi ? ` https://${fapi} https://*.protect.clerk.com:* https://clerk-telemetry.com https://*.clerk-telemetry.com` : '';
+  const clerkConnect = fapi ? ` https://${fapi} https://img.clerk.com https://*.protect.clerk.com:* https://clerk-telemetry.com https://*.clerk-telemetry.com` : '';
   const clerkFrames = fapi ? ` https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
+  const clerkFonts = fapi ? `'self' https://${fapi} data:` : "'self' data:";
   const csp = [
     "default-src 'none'",
     `script-src 'self' 'unsafe-inline'${clerkScript}`,
     `style-src 'self' 'unsafe-inline'`,
+    `font-src ${clerkFonts}`,
     `img-src 'self' data: blob: https://images.metahub.space https://live.metahub.space https://episodes.metahub.space https://image.tmdb.org https://img.clerk.com`,
-    `connect-src ${resolver.base}${clerkConnect}`,
+    `connect-src 'self' ${resolver.base}${clerkConnect}`,
     `media-src blob: ${resolver.base}`,
-    "worker-src blob:",
+    "worker-src 'self' blob:",
     `frame-src 'self'${clerkFrames}`,
     "base-uri 'none'",
     "frame-ancestors 'none'",
@@ -495,7 +500,8 @@ async function launch() {
   }
   protocol.handle('kb-app', async request => {
     const url = new URL(request.url);
-    if (url.hostname === 'library' && url.pathname === '/img') {      const target = url.searchParams.get('u') || '';
+    if (url.hostname === 'library' && url.pathname === '/img') {
+      const target = url.searchParams.get('u') || '';
       if (!publicHttps(target)) return new Response(null, { status: 400 });
       const cached = imgCache.get(target);
       if (cached) {
@@ -546,7 +552,8 @@ async function launch() {
     if (!item) return new Response(null, { status: 404 });
     let body = await readStatic(item[0]);
     if (url.pathname === '/') {
-      body = body.toString('utf8').replace('<html lang="en">', `<html lang="en" class="${mica ? 'mica' : 'opaque'}">`);
+      const initialClass = [mica ? 'mica' : 'opaque', isSmoke ? '' : 'auth-locked'].filter(Boolean).join(' ');
+      body = body.toString('utf8').replace('<html lang="en">', `<html lang="en" class="${initialClass}">`);
     }
     return new Response(body, {
       headers: { 'Content-Type': item[1], 'Content-Security-Policy': csp, 'X-Content-Type-Options': 'nosniff' },
@@ -861,6 +868,7 @@ async function launch() {
   // batch; providers beyond the first batch may be the only ones carrying
   // this title, and a hard cap would silently hide them.
   handle('play:more', id => {
+    requireProfile();
     const viewing = active;
     if (viewing?.id !== id || !Array.isArray(viewing.registryAll)) return 0;
     const existing = new Set(viewing.sources.map(item => item.url));
@@ -879,6 +887,7 @@ async function launch() {
     return additions.length;
   });
   handle('play:select', async (id, index) => {
+    requireProfile();
     const viewing = active;
     if (viewing?.id !== id || !Number.isInteger(index) || !viewing.sources[index]) return null;
     selectionController?.abort();
@@ -928,6 +937,7 @@ async function launch() {
     return stream;
   });
   handle('subtitles:search', async (id, options = {}) => {
+    requireProfile();
     const viewing = active;
     if (!viewing || viewing.id !== id || !viewing.media) return { tracks: [] };
     const generation = viewing.selectionGeneration;
@@ -991,6 +1001,7 @@ async function launch() {
     return setFullscreenState('app', next, 'app');
   });
   handle('play:progress', (id, seconds, duration) => {
+    requireProfile();
     if (active?.id === id && currentUserId) catalog.progress(id, seconds, duration, currentUserId);
   });
   handle('play:close', () => {
@@ -1103,8 +1114,29 @@ async function launch() {
     },
   });
   if (initialBounds.maximized && !isSmoke) win.maximize();
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', event => event.preventDefault());
+  const isAppUrl = value => {
+    try {
+      const parsed = new URL(value);
+      return parsed.protocol === `${APP_SCHEME}:` && parsed.host === APP_HOST
+        && (parsed.pathname === '/' || parsed.pathname === '');
+    } catch {
+      return false;
+    }
+  };
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (publicHttps(url)) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (event, navUrl) => {
+    const target = typeof event.url === 'string' ? event.url : navUrl;
+    if (isAppUrl(target)) return;
+    event.preventDefault();
+    if (publicHttps(target)) void shell.openExternal(target);
+  });
+  win.webContents.on('will-redirect', (event, navUrl) => {
+    const target = typeof event.url === 'string' ? event.url : navUrl;
+    if (event.isMainFrame && !isAppUrl(target)) event.preventDefault();
+  });
   win.webContents.on('will-attach-webview', event => event.preventDefault());
   win.webContents.on('before-input-event', (event, input) => {
     if (input.type === 'keyDown' && input.key === 'F11') {

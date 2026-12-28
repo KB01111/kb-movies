@@ -134,6 +134,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.value }}
           RELEASED: ${{ steps.released.outputs.exists }}
           CLERK_PUBLISHABLE_KEY: ${{ secrets.CLERK_PUBLISHABLE_KEY || vars.CLERK_PUBLISHABLE_KEY }}
+          CLERK_FRONTEND_API_HOST: ${{ secrets.CLERK_FRONTEND_API_HOST || vars.CLERK_FRONTEND_API_HOST }}
         run: |
           npm run prepare:release
           if [ "$RELEASED" = "true" ]; then
