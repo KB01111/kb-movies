@@ -140,6 +140,7 @@ function AuthGate() {
   const { isLoaded, isSignedIn, userId, getToken } = useAuth();
   const clerk = useClerk();
   const started = useRef(false);
+  const playerUi = useRef(null);
   const activeUser = useRef(null);
   const unlockedRef = useRef(false);
   const [unlocked, setUnlocked] = useState(false);
@@ -171,6 +172,7 @@ function AuthGate() {
         // Cover the previous account's library while the new session is verified.
         unlockedRef.current = false;
         setUnlocked(false);
+        playerUi.current?.stopPlayback();
       }
       setAuthError('');
       void (async () => {
@@ -187,7 +189,7 @@ function AuthGate() {
           }
           if (!started.current) {
             started.current = true;
-            await import('./ui.js');
+            playerUi.current = await import('./ui.js');
           }
           if (cancelled) return;
           activeUser.current = userId;

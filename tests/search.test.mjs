@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Catalog, settleWithin } from '../src/catalog.mjs';
+import { normalizeEpisodes } from '../src/episodes.mjs';
 import { canonicalGenre, canonicalGenres } from '../src/genres.mjs';
 import { isIndianOrigin } from '../src/region.mjs';
 import { bingebangAdapter } from '../src/providers/bingebang.mjs';
@@ -394,19 +398,58 @@ test('The Continental is added once as a series with its full title and found ac
   assert.ok(series.providers.some(provider => provider.id === 'cno'));
 
   // Cinemeta may settle after the connector and ingest first; the same result applies.
-  const reverse = new Catalog(':memory:');
-  t.after(() => reverse.db.close());
+  const directory = mkdtempSync(join(tmpdir(), 'catalog-alias-'));
+  const dbPath = join(directory, 'catalog.db');
+  let reverse = new Catalog(dbPath);
+  t.after(() => {
+    reverse.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
   const ingested = reverse.ingestProviderItem({
     provider: 'cno', externalId: '72710', type: 'series', title: fullTitle, year: '2023',
     tmdbId: 72710, genres: ['Crime'], pageUrl: 'https://cno.to/show/72710',
   });
   assert.equal(ingested.id, 'src~cno~72710');
+  const episodes = normalizeEpisodes(ingested.id, [
+    { season: 1, episode: 1, title: 'Pilot' },
+    { season: 1, episode: 2, title: 'Second episode' },
+  ]);
+  reverse.writeCache.run(`series:${ingested.id}`, Date.now(), JSON.stringify({ title: ingested, episodes }));
+  const [first, second] = episodes.map(episode => episode.key);
+  reverse.progress(first, 120, 2700);
+  reverse.progress(second, 180, 2700, 'viewer');
+  reverse.save(ingested.id, true, 'viewer');
   const merged = await reverse.browseCatalog({ section: 'popular', query: fullTitle, type: 'series' });
   const mergedSeries = merged.items.find(item => item.id === 'tt6486762');
   assert.ok(mergedSeries);
   assert.equal(mergedSeries.title, fullTitle);
   assert.equal(mergedSeries.tmdbId, 72710);
   assert.ok(mergedSeries.providers.some(provider => provider.id === 'cno'));
+  assert.equal(reverse.findProviderByKey.get('cno', 'series', '72710').canonical_id, ingested.id);
+
+  reverse.db.close();
+  reverse = new Catalog(dbPath);
+  assert.equal(reverse.library().recent[0].resumeEpisode.key, 'tt6486762:1:1');
+  assert.equal(reverse.library('viewer').recent[0].resumeEpisode.key, 'tt6486762:1:2');
+  assert.deepEqual(reverse.library('viewer').saved[0].aliasIds, [ingested.id]);
+  assert.equal(reverse.position(second, 'viewer').seconds, 180);
+  assert.equal(reverse.position(second, 'other-viewer'), null);
+  const details = await reverse.seriesDetails(ingested.id, 'viewer');
+  assert.equal(details.suggestedKey, second);
+  assert.equal(details.episodes[1].position.seconds, 180);
+  assert.equal(reverse.save(ingested.id, false, 'viewer').saved.length, 0);
+  reverse.markWatched(first, true, 'viewer');
+  assert.equal(reverse.position('tt6486762:1:1', 'viewer').seconds, 2700);
+  reverse.clearPosition(ingested.id, 'viewer');
+  assert.equal(reverse.position(first, 'viewer'), null);
+  assert.equal(reverse.position(second, 'viewer'), null);
+  reverse.progress(first, 240, 2700);
+  assert.equal(reverse.position('tt6486762:1:1').seconds, 240);
+
+  const canonicalCache = reverse.readCache.get('series:tt6486762');
+  reverse.writeCache.run(`series:${ingested.id}`, Date.now(), JSON.stringify({ title: ingested, episodes: episodes.slice(0, 1) }));
+  await reverse.browseCatalog({ section: 'popular', query: fullTitle, type: 'series' });
+  assert.deepEqual(reverse.readCache.get('series:tt6486762'), canonicalCache);
 
   // Offline local search finds it from either spelling of the title, with no duplicate row.
   t.mock.restoreAll();

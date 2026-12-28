@@ -239,6 +239,8 @@ export class Catalog {
       CREATE INDEX IF NOT EXISTS movie_title_lower ON movie (lower(title));
       CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, refreshed INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS saved (id TEXT PRIMARY KEY, changed INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS library_alias (id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS library_alias_canonical ON library_alias (canonical_id);
       CREATE TABLE IF NOT EXISTS position (id TEXT PRIMARY KEY, seconds REAL NOT NULL, duration REAL NOT NULL, changed INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS position_changed ON position (changed DESC);
       CREATE TABLE IF NOT EXISTS user_saved (user_id TEXT NOT NULL, id TEXT NOT NULL, changed INTEGER NOT NULL, PRIMARY KEY (user_id, id));
@@ -397,6 +399,9 @@ export class Catalog {
       SELECT ?, id, seconds, duration, changed FROM position
     `);
     this.aliasSaved = this.db.prepare('SELECT changed FROM saved WHERE id = ?');
+    this.readLibraryAlias = this.db.prepare('SELECT canonical_id FROM library_alias WHERE id = ?');
+    this.writeLibraryAlias = this.db.prepare('INSERT INTO library_alias VALUES (?, ?) ON CONFLICT(id) DO NOTHING');
+    this.readLibraryAliases = this.db.prepare('SELECT id FROM library_alias WHERE canonical_id = ?');
     this.aliasUserSaved = this.db.prepare('SELECT user_id, changed FROM user_saved WHERE id = ?');
     this.aliasUserSavedOne = this.db.prepare('SELECT changed FROM user_saved WHERE user_id = ? AND id = ?');
     this.aliasPositions = this.db.prepare(
@@ -1337,11 +1342,15 @@ export class Catalog {
   // An alias record retired from search may still own watchlist and progress
   // rows from before it merged into its IMDb-backed canonical record.
   moveAliasReferences(fromId, toId) {
-    if (!fromId || !toId || fromId === toId) return;
+    if (!parseProviderTitleId(fromId) || !imdbId(toId)) return;
+    // Keep library identity stable if a later search suggests a different match.
+    toId = this.readLibraryAlias.get(fromId)?.canonical_id ?? toId;
     const prefixStart = `${fromId}:`;
     const prefixEnd = `${fromId}:\uffff`;
     this.db.exec('BEGIN');
     try {
+      this.writeLibraryAlias.run(fromId, toId);
+      this.copyAliasEpisodes(fromId, toId);
       const saved = this.aliasSaved.get(fromId);
       if (saved) {
         const existing = this.aliasSaved.get(toId);
@@ -1372,6 +1381,30 @@ export class Catalog {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  // Library identity is separate from provider routing, which still uses the
+  // original title and episode IDs until the provider verifies a match.
+  libraryKey(key) {
+    const id = playbackKey(key)?.id;
+    if (!id || !parseProviderTitleId(id)) return key;
+    const alias = this.readLibraryAlias.get(id);
+    return alias ? `${alias.canonical_id}${key.slice(id.length)}` : key;
+  }
+
+  copyAliasEpisodes(fromId, toId) {
+    const alias = this.readCache.get(`series:${fromId}`);
+    const canonical = this.readMovie.get(toId);
+    if (!alias || !canonical) return;
+    const key = `series:${toId}`;
+    const existing = this.readCache.get(key);
+    if (existing && JSON.parse(existing.data).episodes?.length) return;
+    const { episodes } = JSON.parse(alias.data);
+    if (!Array.isArray(episodes) || !episodes.length) return;
+    this.writeCache.run(key, alias.refreshed, JSON.stringify({
+      title: JSON.parse(canonical.data),
+      episodes: episodes.map(episode => ({ ...episode, key: `${toId}${episode.key.slice(fromId.length)}` })),
+    }));
   }
 
   overlayStoredTitle(title) {
@@ -1414,6 +1447,8 @@ export class Catalog {
     const nextRetryAt = result.stale ? Date.now() + 60_000 : null;
     if (result.stale) this.seriesRetryAt.set(cacheKey, nextRetryAt);
     else this.seriesRetryAt.delete(cacheKey);
+    const libraryId = this.libraryKey(id);
+    if (libraryId !== id) this.copyAliasEpisodes(id, libraryId);
     return { ...result.items, title: this.overlayStoredTitle(result.items?.title), stale: result.stale, retryAt: nextRetryAt };
   }
 
@@ -1553,9 +1588,11 @@ export class Catalog {
   async seriesDetails(id, userId = null) {
     const { title, episodes, stale, retryAt } = await this.series(id);
     const now = Date.now();
-    const positions = userId
-      ? this.seriesUserPositions.all(userId, `${id}:*`)
-      : this.seriesPositions.all(`${id}:*`);
+    const libraryId = this.libraryKey(id);
+    const positions = (userId
+      ? this.seriesUserPositions.all(userId, `${libraryId}:*`)
+      : this.seriesPositions.all(`${libraryId}:*`))
+      .map(position => libraryId === id ? position : { ...position, id: `${id}${position.id.slice(libraryId.length)}` });
     const byId = new Map(positions.map(position => [position.id, position]));
     const latest = positions.find(position => episodes.some(episode => episode.key === position.id && released(episode, now)));
     const last = latest && episodes.find(episode => episode.key === latest.id);
@@ -1640,12 +1677,17 @@ export class Catalog {
       if (entries.length >= 24) break;
     }
     return {
-      saved: saved.map(row => JSON.parse(row.data)),
+      saved: saved.map(row => {
+        const title = JSON.parse(row.data);
+        const aliasIds = this.readLibraryAliases.all(title.id).map(alias => alias.id);
+        return aliasIds.length ? { ...title, aliasIds } : title;
+      }),
       recent: entries,
     };
   }
 
   save(id, enabled, userId = null) {
+    id = this.libraryKey(id);
     if (!this.readMovie.get(id)) throw new Error('Movie is missing from the local catalog.');
     if (userId) {
       if (enabled) this.addUserSaved.run(userId, id, Date.now());
@@ -1662,17 +1704,20 @@ export class Catalog {
   }
 
   position(id, userId = null) {
+    id = this.libraryKey(id);
     return (userId ? this.selectUserPosition.get(userId, id) : this.selectPosition.get(id)) ?? null;
   }
 
   progress(id, seconds, duration, userId = null) {
     if (Number.isFinite(duration) && duration > 0 && Number.isFinite(seconds) && seconds >= 0 && seconds <= duration) {
+      id = this.libraryKey(id);
       if (userId) this.writeUserPosition.run(userId, id, seconds, duration, Date.now());
       else this.writePosition.run(id, seconds, duration, Date.now());
     }
   }
 
   clearPosition(id, userId = null) {
+    id = this.libraryKey(id);
     if (titleId(id)) {
       if (userId) this.deleteUserTitlePositions.run(userId, id, `${id}:*`);
       else this.deleteTitlePositions.run(id, `${id}:*`);
@@ -1684,6 +1729,7 @@ export class Catalog {
   }
 
   markWatched(key, isWatched = true, userId = null) {
+    key = this.libraryKey(key);
     const parsed = playbackKey(key);
     if (!parsed) throw new Error('Invalid title or episode.');
     if (!isWatched) {
