@@ -275,8 +275,9 @@ function AppRoot({ accountRoot }) {
   const [authError, setAuthError] = useState('');
   const [activeUserId, setActiveUserId] = useState(null);
   const [retry, setRetry] = useState(0);
-  const activeUserRef = useRef(null);
-  const profileAppliedRef = useRef(false);
+  const signInTriggerRef = useRef(null);
+  const appliedUserRef = useRef(null);
+  const profileQueueRef = useRef(Promise.resolve());
 
   useEffect(() => {
     if (!signInOpen) return undefined;
@@ -290,16 +291,41 @@ function AppRoot({ accountRoot }) {
       document.documentElement.classList.remove('auth-locked');
       setBackgroundInert(false);
       document.removeEventListener('keydown', onKeyDown);
+      const trigger = signInTriggerRef.current;
+      signInTriggerRef.current = null;
+      const returnTarget = trigger?.isConnected ? trigger : accountRoot?.querySelector('.account-trigger');
+      returnTarget?.focus();
     };
-  }, [signInOpen]);
+  }, [accountRoot, signInOpen]);
 
   useEffect(() => {
     if (!isLoaded) return undefined;
     let cancelled = false;
+    const commitProfile = (id, getSessionToken) => {
+      const commit = profileQueueRef.current.then(async () => {
+        if (cancelled) return;
+        if (appliedUserRef.current !== id) {
+          const token = await getSessionToken?.();
+          if (cancelled) return;
+          if (id && !token) throw new Error('Missing session token');
+          const { switchProfile } = await loadAppUi();
+          if (cancelled) return;
+          await switchProfile(async () => {
+            if (cancelled) return false;
+            await api.setUser(id, token);
+            appliedUserRef.current = id;
+            return true;
+          });
+        }
+        if (!cancelled) setActiveUserId(id);
+      });
+      // Subsequent auth changes still need to run if this commit fails.
+      profileQueueRef.current = commit.catch(() => {});
+      return commit;
+    };
     if (isSignedIn && userId) {
-      if (activeUserRef.current === userId) return undefined;
       const sessionToken = async () => {
-        for (let attempt = 0; attempt < 5; attempt += 1) {
+        for (let attempt = 0; attempt < 5 && !cancelled; attempt += 1) {
           const token = await getToken();
           if (token) return token;
           await new Promise(resolve => setTimeout(resolve, 200));
@@ -309,17 +335,7 @@ function AppRoot({ accountRoot }) {
       setAuthError('');
       void (async () => {
         try {
-          const token = await sessionToken();
-          if (cancelled) return;
-          if (!token) throw new Error('Missing session token');
-          await api.setUser(userId, token);
-          profileAppliedRef.current = true;
-          if (cancelled) return;
-          activeUserRef.current = userId;
-          setActiveUserId(userId);
-          const { reloadProfile } = await loadAppUi();
-          if (cancelled) return;
-          await reloadProfile();
+          await commitProfile(userId, sessionToken);
           if (cancelled) return;
           setSignInOpen(false);
         } catch (error) {
@@ -329,43 +345,22 @@ function AppRoot({ accountRoot }) {
           setAuthError(message.includes('Could not copy your existing library')
             ? 'Your existing library could not be copied to this account. Try again.'
             : 'Your session could not be verified. Try again or sign out.');
-          if (activeUserRef.current && activeUserRef.current !== userId) {
-            activeUserRef.current = null;
+          if (appliedUserRef.current && appliedUserRef.current !== userId) {
             setActiveUserId(null);
-            profileAppliedRef.current = false;
-            void (async () => {
-              try {
-                await api.setUser(null);
-                const { reloadProfile } = await loadAppUi();
-                await reloadProfile();
-              } catch (resetError) {
-                console.error('Could not switch to the local library:', resetError);
-              }
-            })();
+            void commitProfile(null).catch(resetError => {
+              console.error('Could not switch to the local library:', resetError);
+            });
           }
         }
       })();
       return () => { cancelled = true; };
     }
     setAuthError('');
-    const hadProfile = profileAppliedRef.current;
-    if (activeUserRef.current) {
-      activeUserRef.current = null;
-      setActiveUserId(null);
-    }
-    if (hadProfile) {
-      profileAppliedRef.current = false;
-      void (async () => {
-        try {
-          await api.setUser(null);
-          const { reloadProfile } = await loadAppUi();
-          await reloadProfile();
-        } catch (error) {
-          console.error('Could not switch to the local library:', error);
-        }
-      })();
-    }
-    return undefined;
+    setActiveUserId(null);
+    void commitProfile(null).catch(error => {
+      console.error('Could not switch to the local library:', error);
+    });
+    return () => { cancelled = true; };
   }, [isLoaded, isSignedIn, userId, retry, getToken]);
 
   const accountActive = Boolean(isSignedIn && userId && activeUserId === userId);
@@ -374,7 +369,10 @@ function AppRoot({ accountRoot }) {
       {accountRoot && createPortal(
         accountActive
           ? <AccountControl />
-          : <GuestAccountControl onSignIn={() => setSignInOpen(true)} />,
+          : <GuestAccountControl onSignIn={event => {
+            signInTriggerRef.current = event.currentTarget;
+            setSignInOpen(true);
+          }} />,
         accountRoot,
       )}
       {signInOpen && (

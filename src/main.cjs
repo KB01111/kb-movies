@@ -172,6 +172,9 @@ function allowClerkOrigin(targetSession, fapiHost, origin) {
     }
     callback({ requestHeaders: headers });
   });
+  targetSession.webRequest.onErrorOccurred(filter, ({ id }) => {
+    requestedHeaders.delete(id);
+  });
   targetSession.webRequest.onHeadersReceived(filter, (details, callback) => {
     const headers = {};
     for (const [key, value] of Object.entries(details.responseHeaders || {})) {
@@ -195,8 +198,8 @@ function allowClerkOrigin(targetSession, fapiHost, origin) {
     put('Access-Control-Allow-Credentials', 'true');
     put('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
     const requested = requestedHeaders.get(details.id);
+    requestedHeaders.delete(details.id);
     if (requested) {
-      requestedHeaders.delete(details.id);
       put('Access-Control-Allow-Headers', requested);
     } else {
       merge('Access-Control-Allow-Headers', 'authorization');
