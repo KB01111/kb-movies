@@ -12,7 +12,6 @@ function subscribe(channel, callback) {
 contextBridge.exposeInMainWorld('movies', {
   authConfig: () => ipcRenderer.invoke('auth:config'),
   setUser: (id, token) => ipcRenderer.invoke('auth:set-user', id, token),
-  reloadApp: () => ipcRenderer.invoke('auth:reload'),
   browse: (section, query, offset, type) => ipcRenderer.invoke('browse', section, query, offset, type),
   browseCatalog: opts => ipcRenderer.invoke('browse:catalog', opts),
   searchLocal: opts => ipcRenderer.invoke('search:local', opts),

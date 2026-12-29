@@ -65,6 +65,7 @@ let selectedMovieWatched = false;
 let episodeDetails;
 let library = { saved: [], recent: [] };
 let playback;
+let profileSwitching = false;
 let hls;
 let deadline;
 let osdTimer;
@@ -2239,6 +2240,7 @@ async function syncPlayerEpisodes(movie, episode) {
 }
 
 async function play(movie, episode = null, preferredProvider = null) {
+  if (profileSwitching) return;
   if (details.open) details.close();
   if (siteDialog.open) siteDialog.close();
   const state = {
@@ -2306,9 +2308,30 @@ async function playNext(state) {
   if (playback === state && player.open) await play(state.movie, state.next);
 }
 
-export function stopPlayback() {
-  if (player.open) player.close();
-  finishPlayback();
+export async function switchProfile(applyProfile) {
+  profileSwitching = true;
+  try {
+    const savedPosition = finishPlayback();
+    if (player.open) player.close();
+    await savedPosition;
+    if (!await applyProfile()) return false;
+    if (details.open) details.close();
+    if (siteDialog.open) siteDialog.close();
+    selected = undefined;
+    selectedEpisode = undefined;
+    episodeDetails = undefined;
+    library = { saved: [], recent: [] };
+    watchlistFilter = 'all';
+    query = '';
+    search.value = '';
+    clearTimeout(searchDelay);
+    clearTimeout(suggestDelay);
+    hideSuggestions();
+    await showPage(page);
+    return true;
+  } finally {
+    profileSwitching = false;
+  }
 }
 
 function finishPlayback() {
@@ -2323,10 +2346,11 @@ function finishPlayback() {
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   mainFullscreen = false;
   syncFullscreenUi();
-  void saveVideoPosition(state);
+  const savedPosition = saveVideoPosition(state);
   resetVideo();
   void api.close();
-  if ((page === 'popular' || page === 'series') && !query && state?.started) void showPage(page);
+  if (!profileSwitching && (page === 'popular' || page === 'series') && !query && state?.started) void showPage(page);
+  return savedPosition;
 }
 
 // Instant matches answered by this device's own index, before any network search.

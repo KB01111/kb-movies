@@ -7,6 +7,7 @@ const { createPublicKey, verify: verifySignature } = require('node:crypto');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
 const { createMediaDiscovery, DISCOVERY_FAILOVER_TIMEOUT } = require('./media-discovery.cjs');
+const { allowClerkOrigin } = require('./clerk-origin.cjs');
 const { MAX_VTT_BYTES, readVttBody } = require('./subtitle-limits.cjs');
 const { createSubtitleService } = require('./subtitles.cjs');
 
@@ -31,6 +32,7 @@ const STARTUP_MAINTENANCE_DELAY = 6000;
 // also what routes an OAuth callback from the system browser back to this window.
 const APP_SCHEME = 'kb-app';
 const APP_HOST = 'library';
+const APP_ORIGIN = `${APP_SCHEME}://${APP_HOST}`;
 const clerkBridge = createClerkBridge({
   storage: clerkStorage({ name: 'kb-movies-clerk-tokens' }),
   renderer: { scheme: APP_SCHEME, host: APP_HOST },
@@ -231,10 +233,6 @@ async function launch() {
   let active;
   let currentUserId = isSmoke ? 'user_smoke0001' : null;
   let authSequence = 0;
-  const requireProfile = () => {
-    if (!currentUserId) throw new Error('Sign in required');
-    return currentUserId;
-  };
   let updater = null;
   let requestSequence = 0;
   let findController = null;
@@ -467,6 +465,7 @@ async function launch() {
   }
 
   const fapi = clerkConfig.fapiHost;
+  allowClerkOrigin(session.defaultSession, fapi, APP_ORIGIN);
   const clerkScript = fapi ? ` https://${fapi} https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
   const clerkConnect = fapi ? ` https://${fapi} https://*.protect.clerk.com:* https://clerk-telemetry.com https://*.clerk-telemetry.com` : '';
   const clerkFrames = fapi ? ` https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
@@ -640,10 +639,6 @@ async function launch() {
     frontendApiHost: clerkConfig.fapiHost,
     smoke: isSmoke,
   }));
-  handle('auth:reload', () => {
-    if (win && !win.isDestroyed()) win.webContents.reloadIgnoringCache();
-    return true;
-  });
   handle('auth:set-user', async (id, token) => {
     if (id !== null && (typeof id !== 'string' || !/^user_[A-Za-z0-9]{6,}$/.test(id))) {
       throw new Error('Invalid user');
@@ -675,24 +670,24 @@ async function launch() {
   });
   handle('movie:details', id => {
     if (!titleId(id)) throw new Error('Invalid movie');
-    return catalog.movieDetails(id, requireProfile());
+    return catalog.movieDetails(id, currentUserId);
   });
   handle('series:details', id => {
     if (!titleId(id)) throw new Error('Invalid series');
-    return catalog.seriesDetails(id, requireProfile());
+    return catalog.seriesDetails(id, currentUserId);
   });
-  handle('library', () => catalog.library(requireProfile()));
+  handle('library', () => catalog.library(currentUserId));
   handle('library:save', (id, enabled) => {
     if (!titleId(id) || typeof enabled !== 'boolean') throw new Error('Invalid movie');
-    return catalog.save(id, enabled, requireProfile());
+    return catalog.save(id, enabled, currentUserId);
   });
   handle('library:clear-progress', id => {
     if (!titleId(id) && !playbackKey(id)) throw new Error('Invalid title or episode');
-    return catalog.clearPosition(id, requireProfile());
+    return catalog.clearPosition(id, currentUserId);
   });
   handle('library:mark-watched', (key, isWatched) => {
     if (!playbackKey(key) || typeof isWatched !== 'boolean') throw new Error('Invalid title or episode');
-    return catalog.markWatched(key, isWatched, requireProfile());
+    return catalog.markWatched(key, isWatched, currentUserId);
   });
   handle('app:info', () => ({
     version: app.getVersion(),
@@ -788,7 +783,7 @@ async function launch() {
 
   handle('play:find', async id => {
     if (!playbackKey(id)) throw new Error('Invalid title or episode');
-    const userId = requireProfile();
+    const userId = currentUserId;
     requestSequence += 1;
     const sequence = requestSequence;
     findController?.abort();
@@ -991,7 +986,7 @@ async function launch() {
     return setFullscreenState('app', next, 'app');
   });
   handle('play:progress', (id, seconds, duration) => {
-    if (active?.id === id && currentUserId) catalog.progress(id, seconds, duration, currentUserId);
+    if (active?.id === id) catalog.progress(id, seconds, duration, currentUserId);
   });
   handle('play:close', () => {
     requestSequence += 1;
