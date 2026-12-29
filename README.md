@@ -11,7 +11,7 @@ npm ci
 npm start
 ```
 
-`npm run dist` builds the Windows x64 NSIS installer (`release/KB-Movies-<version>-x64.exe`). Pushes to `master` build and publish it from CI; see [Releases](#releases). `npm test` checks directory parsing, source ranking, and local persistence. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` checks live movies, source fallback, and resume. `npm run smoke:series` checks series discovery, season selection, episode playback, seeking, resume, and playback of the next episode.
+`npm run dist` builds the Windows x64 NSIS installer (`release/KB-Movies-<version>-x64.exe`). Pushes to `master` build and publish it from CI; see [Releases](#releases). `npm test` checks directory parsing, source ranking, local persistence, and per-user profile isolation. `npm run smoke` starts a sandboxed native window. `npm run smoke:live` checks live movies, source fallback, and resume. `npm run smoke:series` checks series discovery, season selection, episode playback, seeking, resume, and playback of the next episode.
 
 If Electron reports that the workspace ACL prevents its sandbox from reading the development binary, grant read and execute access on that directory.
 
@@ -20,6 +20,27 @@ icacls node_modules\electron\dist /grant '*S-1-15-2-1:(OI)(CI)(RX)'
 ```
 
 On Windows 11 the window uses a translucent Mica title bar and sidebar with native caption buttons. Windows 10 falls back to an opaque dark frame.
+
+## Accounts and sign-in
+
+KB Movies requires a Clerk session before the catalog and player open. Each signed-in Clerk user gets their own local watchlist, Continue Watching rows, and per-title or per-episode playback progress in the device's SQLite database. Nothing is sent to a remote KB Movies service, and profiles do not sync between devices.
+
+Configure the Clerk instance before starting or packaging the app:
+
+- In the Clerk Dashboard, enable the **Native API**.
+- Add `kb-app://library` to the instance's allowed origins and `kb-app://library/` to the native SSO redirect allowlist.
+- Enable **Google** and **GitHub** as social connections for sign-in and sign-up. Disable any other methods (such as email/password) you do not want shown; the sign-in screen lists the methods enabled on the instance.
+- Set `CLERK_PUBLISHABLE_KEY` in `.env` (copy `.env.example`) or in the environment. `CLERK_FRONTEND_API_HOST` is derived from the publishable key when omitted. Never put a Clerk secret key in the app or repository.
+- For releases, add `CLERK_PUBLISHABLE_KEY` as a repository secret or variable; `.github/workflows/release.yml` passes it to `npm run prepare:release`.
+
+```powershell
+Copy-Item .env.example .env
+# set CLERK_PUBLISHABLE_KEY in .env
+npm ci
+npm start
+```
+
+The publishable key and Frontend API host are written to `app-build/config.json` during prepare. Google and GitHub sign-in return through the `kb-app://library/` deep link, so verify OAuth in a packaged build (`npm run dist`) rather than relying on an unpackaged launch. The first Clerk account to sign in on a database created by an older KB Movies version inherits that device's existing watchlist and playback progress once; later accounts start with empty profiles. Signing out returns to the sign-in gate.
 
 ## Catalog and playback
 

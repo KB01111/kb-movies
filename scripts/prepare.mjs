@@ -1,7 +1,23 @@
 import { build } from 'esbuild';
 import { FiltersEngine } from '@ghostery/adblocker';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { access, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+
+if (existsSync('.env')) process.loadEnvFile('.env');
+
+function frontendHostFromKey(key) {
+  const match = /^pk_(?:test|live)_([A-Za-z0-9_-]+)/.exec(String(key || '').trim());
+  if (!match) return '';
+  try {
+    const pad = match[1].length % 4 ? '='.repeat(4 - (match[1].length % 4)) : '';
+    const decoded = Buffer.from(`${match[1]}${pad}`.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const host = decoded.split('$')[0].trim().toLowerCase();
+    return /^[a-z0-9.-]+$/.test(host) && host.includes('.') ? host : '';
+  } catch {
+    return '';
+  }
+}
 
 await mkdir('app-build', { recursive: true });
 
@@ -35,9 +51,10 @@ async function fetchFilterText(url, options) {
 }
 
 const requireClerkKey = process.argv.includes('--release');
+const publishableKey = (process.env.CLERK_PUBLISHABLE_KEY || '').trim();
 const clerkConfig = {
-  clerkPublishableKey: (process.env.CLERK_PUBLISHABLE_KEY || '').trim(),
-  clerkFrontendApiHost: (process.env.CLERK_FRONTEND_API_HOST || '').trim(),
+  clerkPublishableKey: publishableKey,
+  clerkFrontendApiHost: (process.env.CLERK_FRONTEND_API_HOST || frontendHostFromKey(publishableKey)).trim().toLowerCase(),
 };
 if (requireClerkKey && !clerkConfig.clerkPublishableKey) {
   throw new Error('CLERK_PUBLISHABLE_KEY is required to build a release installer.');

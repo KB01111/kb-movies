@@ -570,7 +570,7 @@ html.player-fullscreen #site-browser .site-toolbar {
 
 /* Authentication gate & account */
 .auth-root { display: contents; }
-html.auth-locked body > header, html.auth-locked body > .shell { pointer-events: none; user-select: none; }
+html.auth-locked body > header, html.auth-locked body > .shell { pointer-events: none; user-select: none; visibility: hidden; }
 html.auth-locked body > header, html.auth-locked body > .shell { filter: blur(2px) saturate(.85); opacity: .72; transition: filter .35s ease, opacity .35s ease; }
 .auth-screen { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 28px; overflow-y: auto; background: radial-gradient(1200px 600px at 50% -10%, #f5a96b22, transparent 62%), #090b10; }
 .auth-card { width: min(460px, 100%); display: grid; gap: 20px; padding: 28px; border-radius: 18px; background: #14171ef5; border: 1px solid var(--line-strong); box-shadow: 0 32px 120px #000c, inset 0 1px 0 #ffffff0d; }
@@ -611,7 +611,9 @@ main { scrollbar-gutter: stable; }
 .hero-dots { padding: 5px 8px; border-radius: 99px; background: #0b0d12b8; border: 1px solid #ffffff17; backdrop-filter: blur(12px); }
 .hero-dots button { width: 24px; height: 24px; padding: 0; border: 0; background: transparent; display: grid; place-items: center; }
 .hero-dots button::before { content: ""; width: 7px; height: 7px; border-radius: 99px; background: currentColor; opacity: .45; }
-.hero-dots button[aria-current] { width: 24px; }
+.hero-dots button:hover { background: transparent; }
+.hero-dots button:hover::before { opacity: .85; }
+.hero-dots button[aria-current] { width: 24px; background: transparent; }
 .hero-dots button[aria-current]::before { width: 22px; opacity: 1; background: var(--accent); }
 .hero-dots button.hero-toggle { width: 24px; height: 24px; margin-left: 2px; background: #ffffff12; }
 .hero-dots button.hero-toggle::before { display: none; }
