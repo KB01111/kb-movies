@@ -78,8 +78,10 @@ async function readClerkConfig() {
   } catch {
     // The build config is optional; development can pass keys through the environment.
   }
-  const publishableKey = (process.env.CLERK_PUBLISHABLE_KEY || file.clerkPublishableKey || '').trim();
-  const fapiHost = (process.env.CLERK_FRONTEND_API_HOST || file.clerkFrontendApiHost || frontendHostFromKey(publishableKey)).trim().toLowerCase();
+  const runtimeKey = process.env.CLERK_PUBLISHABLE_KEY;
+  const publishableKey = (runtimeKey || file.clerkPublishableKey || '').trim();
+  const bundledHost = !runtimeKey || publishableKey === file.clerkPublishableKey ? file.clerkFrontendApiHost : '';
+  const fapiHost = (process.env.CLERK_FRONTEND_API_HOST || bundledHost || frontendHostFromKey(publishableKey)).trim().toLowerCase();
   return { publishableKey, fapiHost };
 }
 
