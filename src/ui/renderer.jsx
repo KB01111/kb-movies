@@ -182,6 +182,7 @@ function GuestAccountControl({ onSignIn }) {
         type="button"
         className="account-trigger"
         aria-label="Sign in to your account"
+        aria-haspopup="dialog"
         onClick={onSignIn}
       >
         <span className="account-avatar account-initials">KB</span>
@@ -313,6 +314,7 @@ function AppRoot({ accountRoot }) {
           await switchProfile(async () => {
             if (cancelled) return false;
             await api.setUser(id, token);
+            if (cancelled) return false;
             appliedUserRef.current = id;
             return true;
           });
@@ -345,6 +347,7 @@ function AppRoot({ accountRoot }) {
           setAuthError(message.includes('Could not copy your existing library')
             ? 'Your existing library could not be copied to this account. Try again.'
             : 'Your session could not be verified. Try again or sign out.');
+          if (appliedUserRef.current === userId) appliedUserRef.current = null;
           if (appliedUserRef.current && appliedUserRef.current !== userId) {
             setActiveUserId(null);
             void commitProfile(null).catch(resetError => {
@@ -387,6 +390,7 @@ function AppRoot({ accountRoot }) {
           }}
           onSignOut={() => {
             setAuthError('');
+            // A no-op callback stops Clerk from navigating the renderer after sign-out.
             void clerk.signOut(() => {}).catch(() => setAuthError('Could not sign out. Try again.'));
           }}
           onClose={() => setSignInOpen(false)}

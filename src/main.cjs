@@ -7,6 +7,7 @@ const { createPublicKey, verify: verifySignature } = require('node:crypto');
 const { join } = require('node:path');
 const { release, tmpdir } = require('node:os');
 const { createMediaDiscovery, DISCOVERY_FAILOVER_TIMEOUT } = require('./media-discovery.cjs');
+const { allowClerkOrigin } = require('./clerk-origin.cjs');
 const { MAX_VTT_BYTES, readVttBody } = require('./subtitle-limits.cjs');
 const { createSubtitleService } = require('./subtitles.cjs');
 
@@ -152,64 +153,6 @@ function stripFullscreenPolicy(headers) {
     }
   }
   return next;
-}
-
-// Clerk's native Electron client authenticates with an Authorization header, while
-// Chromium automatically adds the renderer's Origin header. Clerk rejects requests
-// that carry both unless the custom-scheme origin is allowlisted in the instance
-// settings. Treat the renderer as a native client instead: remove Origin on Clerk
-// FAPI requests and supply the CORS response headers the sandboxed renderer needs.
-function allowClerkOrigin(targetSession, fapiHost, origin) {
-  if (!fapiHost) return;
-  const filter = { urls: [`https://${fapiHost}/*`] };
-  const requestedHeaders = new Map();
-  targetSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
-    const headers = { ...details.requestHeaders };
-    for (const key of Object.keys(headers)) {
-      const lower = key.toLowerCase();
-      if (lower === 'origin') delete headers[key];
-      else if (lower === 'access-control-request-headers') requestedHeaders.set(details.id, String(headers[key]));
-    }
-    callback({ requestHeaders: headers });
-  });
-  targetSession.webRequest.onErrorOccurred(filter, ({ id }) => {
-    requestedHeaders.delete(id);
-  });
-  targetSession.webRequest.onHeadersReceived(filter, (details, callback) => {
-    const headers = {};
-    for (const [key, value] of Object.entries(details.responseHeaders || {})) {
-      headers[key] = Array.isArray(value) ? [...value] : [String(value)];
-    }
-    const put = (name, value) => {
-      for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() === name.toLowerCase()) delete headers[key];
-      }
-      headers[name] = [String(value)];
-    };
-    const merge = (name, value) => {
-      const existingKey = Object.keys(headers).find(key => key.toLowerCase() === name.toLowerCase());
-      const values = existingKey
-        ? headers[existingKey].flatMap(item => String(item).split(',')).map(item => item.trim()).filter(Boolean)
-        : [];
-      if (!values.some(item => item.toLowerCase() === value.toLowerCase())) values.push(value);
-      put(name, values.join(', '));
-    };
-    put('Access-Control-Allow-Origin', origin);
-    put('Access-Control-Allow-Credentials', 'true');
-    put('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
-    const requested = requestedHeaders.get(details.id);
-    requestedHeaders.delete(details.id);
-    if (requested) {
-      put('Access-Control-Allow-Headers', requested);
-    } else {
-      merge('Access-Control-Allow-Headers', 'authorization');
-      merge('Access-Control-Allow-Headers', 'content-type');
-      merge('Access-Control-Allow-Headers', 'clerk-db-jwt');
-    }
-    merge('Access-Control-Expose-Headers', 'Authorization');
-    merge('Access-Control-Expose-Headers', 'Clerk-Db-Jwt');
-    callback({ responseHeaders: headers });
-  });
 }
 
 async function launch() {

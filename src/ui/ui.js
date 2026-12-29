@@ -2311,8 +2311,9 @@ async function playNext(state) {
 export async function switchProfile(applyProfile) {
   profileSwitching = true;
   try {
+    const savedPosition = finishPlayback();
     if (player.open) player.close();
-    await finishPlayback();
+    await savedPosition;
     if (!await applyProfile()) return;
     if (details.open) details.close();
     if (siteDialog.open) siteDialog.close();
@@ -2321,6 +2322,7 @@ export async function switchProfile(applyProfile) {
     episodeDetails = undefined;
     library = { saved: [], recent: [] };
     watchlistFilter = 'all';
+    query = '';
     search.value = '';
     clearTimeout(searchDelay);
     clearTimeout(suggestDelay);
@@ -2346,7 +2348,7 @@ function finishPlayback() {
   const savedPosition = saveVideoPosition(state);
   resetVideo();
   void api.close();
-  if (!profileSwitching && (page === 'popular' || page === 'series') && !query && state.started) void showPage(page);
+  if (!profileSwitching && (page === 'popular' || page === 'series') && !query && state?.started) void showPage(page);
   return savedPosition;
 }
 
