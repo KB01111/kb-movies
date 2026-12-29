@@ -7,10 +7,14 @@ const DISCOVERY_TIMEOUT = 12_000;
 const DISCOVERY_FAILOVER_TIMEOUT = 7_000;
 const FEATURE_MIN_SECONDS = 90;
 const MAX_CANDIDATES = 8;
+const MAX_HOSTS = 64;
+const MAX_SUBTITLES = 16;
 const REPLAY_HEADERS = new Set(['origin', 'referer', 'user-agent']);
 const MEDIA_REQUESTS = new Set(['mainFrame', 'subFrame', 'media', 'xhr', 'other']);
 const FILE_EXTENSION = /\.(?:mp4|webm|ogv|mov)$/i;
 const HLS_EXTENSION = /\.m3u8$/i;
+const SUBTITLE_EXTENSION = /\.(vtt|srt)$/i;
+const THUMBNAIL_VTT = /(?:thumb(?:nail)?s?|sprite|storyboard|preview)\b/i;
 
 const readVideos = `(() => [...document.querySelectorAll('video')].flatMap(video => {
   if (!video.currentSrc) return [];
@@ -51,6 +55,56 @@ function mediaHeaders(headers) {
     .filter(([key, value]) => REPLAY_HEADERS.has(key) && typeof value === 'string'));
 }
 
+function embedRequestHeaders(requestHeaders, referer) {
+  const next = { ...(requestHeaders || {}) };
+  for (const key of Object.keys(next)) {
+    const lower = key.toLowerCase();
+    if (lower === 'sec-fetch-dest' || lower === 'sec-fetch-site') delete next[key];
+  }
+  next['Sec-Fetch-Dest'] = 'iframe';
+  next['Sec-Fetch-Site'] = 'cross-site';
+  const hasReferer = Object.keys(next).some(key => key.toLowerCase() === 'referer');
+  const safeReferer = publicHttpsUrl(referer);
+  if (!hasReferer && safeReferer) next.Referer = safeReferer;
+  return next;
+}
+
+function classifySubtitle(details) {
+  if (details.method !== 'GET' || details.statusCode !== 200 ||
+      !['xhr', 'other', 'subFrame'].includes(details.resourceType) || !publicHttpsUrl(details.url)) return null;
+  const mime = header(details.responseHeaders, 'content-type');
+  if (/^(?:text\/html|application\/(?:json|xml)|image\/|video\/|audio\/)/i.test(mime)) return null;
+  const { pathname } = new URL(details.url);
+  if (THUMBNAIL_VTT.test(pathname)) return null;
+  const ext = SUBTITLE_EXTENSION.exec(pathname)?.[1]?.toLowerCase() || '';
+  if (/text\/vtt/i.test(mime) || ext === 'vtt') return 'vtt';
+  if (/subrip|x-srt/i.test(mime) || ext === 'srt') return 'srt';
+  return null;
+}
+
+function subtitleLabelFromUrl(rawUrl, index) {
+  try {
+    const { pathname } = new URL(rawUrl);
+    const file = decodeURIComponent(pathname.split('/').pop() || '').replace(/\.(?:vtt|srt)$/i, '');
+    const cleaned = file.replace(/[_.-]+/g, ' ').trim();
+    if (/^[a-z]{2,3}$/i.test(cleaned)) return { label: cleaned.toUpperCase(), language: cleaned.toLowerCase() };
+    const langMatch = /\b(english|spanish|french|german|italian|portuguese|japanese|korean|chinese|arabic|russian|dutch|polish|turkish|swedish|norwegian|danish|finnish)\b/i.exec(cleaned);
+    if (langMatch) return { label: langMatch[1][0].toUpperCase() + langMatch[1].slice(1).toLowerCase(), language: langMatch[1].toLowerCase() };
+  } catch { /* fall back to generic label */ }
+  return { label: `Embed Subtitles ${index + 1}`, language: '' };
+}
+
+function embedRefererFor(source, url) {
+  const explicit = publicHttpsUrl(source?.referer);
+  if (explicit) return explicit;
+  const domain = typeof source?.domain === 'string' ? source.domain.trim().toLowerCase() : '';
+  if (domain) {
+    const fromDomain = publicHttpsUrl(`https://${domain}/`);
+    if (fromDomain) return fromDomain;
+  }
+  return `${url.origin}/`;
+}
+
 function createMediaDiscovery(session, matchesFilter, probePlaylist) {
   let probe;
   const requests = session.webRequest;
@@ -58,6 +112,15 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
   session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   session.setDevicePermissionHandler(() => false);
   session.on('will-download', event => event.preventDefault());
+
+  requests.onBeforeSendHeaders((details, callback) => {
+    const state = probe;
+    if (!state || details.webContentsId !== state.contents.id ||
+        details.resourceType !== 'mainFrame' || state.directLink) {
+      return callback({});
+    }
+    callback({ requestHeaders: embedRequestHeaders(details.requestHeaders, state.referer) });
+  });
 
   requests.onBeforeRequest((details, callback) => {
     const state = probe;
@@ -72,7 +135,7 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
     }
     let allowed = state.hosts.get(hostname);
     if (!allowed) {
-      if (state.hosts.size >= 45) return callback({ cancel: true });
+      if (state.hosts.size >= MAX_HOSTS) return callback({ cancel: true });
       allowed = session.resolveHost(hostname).then(({ endpoints }) =>
         endpoints.length > 0 && endpoints.every(({ address }) => !isPrivateIp(address)),
       ).catch(() => false);
@@ -107,6 +170,11 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
     }
     const headers = state.headers.get(details.id) || {};
     state.headers.delete(details.id);
+    const subFormat = classifySubtitle(details);
+    if (subFormat && state.subtitles.size < MAX_SUBTITLES && !state.subtitles.has(details.url)) {
+      const meta = subtitleLabelFromUrl(details.url, state.subtitles.size);
+      state.subtitles.set(details.url, { url: details.url, format: subFormat, ...meta });
+    }
     const type = classifyMedia(details);
     if (!type || state.candidates.size >= MAX_CANDIDATES || state.candidates.has(details.url)) return;
     if (!headers.referer && publicHttpsUrl(details.referrer)) headers.referer = details.referrer;
@@ -114,7 +182,10 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
     state.candidates.set(details.url, candidate);
     if (type === 'hls') {
       void probePlaylist(candidate.url, headers, state.signal).then(result => {
-        if (result?.valid) state.finish({ ...candidate, ...result });
+        if (result?.valid) {
+          const subtitles = state.subtitles.size ? [...state.subtitles.values()] : [];
+          state.finish({ ...candidate, ...result, ...(subtitles.length ? { subtitles } : {}) });
+        }
       }).catch(() => {});
     }
   });
@@ -136,8 +207,12 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
       const budget = Math.max(2_000, Math.min(Number(timeoutMs) || DISCOVERY_TIMEOUT, DISCOVERY_TIMEOUT));
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(budget)]);
       const checks = new AbortController();
+      const referer = embedRefererFor(source, url);
       const state = {
-        source, contents, signal: checks.signal, hosts: new Map(), headers: new Map(), candidates: new Map(),
+        // Hold a strong reference to `view` until finish() so V8 GC cannot
+        // finalize WebContentsView and destroy its webContents mid-discovery.
+        view, source, contents, signal: checks.signal, hosts: new Map(), headers: new Map(),
+        candidates: new Map(), subtitles: new Map(), referer,
         host: url.hostname.replace(/^www\./, ''), mainFrame: 'pending',
         directLink: FILE_EXTENSION.test(url.pathname) || HLS_EXTENSION.test(url.pathname),
         finish(result) {
@@ -147,6 +222,7 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
           clearInterval(poll);
           deadline.removeEventListener('abort', abort);
           if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+          state.view = null;
           // A page that loaded fine but had no playable media is a title miss,
           // not a dead host, so it must not count toward a global bench.
           resolve({
@@ -168,7 +244,8 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
             for (const { url, height, subtitles } of Array.isArray(videos) ? videos : []) {
               const candidate = state.candidates.get(url);
               if (candidate?.type === 'file') {
-                state.finish({ ...candidate, height, subtitles: subtitles.slice(0, 24) });
+                const mergedSubs = [...subtitles, ...state.subtitles.values()].slice(0, 24);
+                state.finish({ ...candidate, height, subtitles: mergedSubs });
                 break;
               }
             }
@@ -180,11 +257,14 @@ function createMediaDiscovery(session, matchesFilter, probePlaylist) {
       contents.once('render-process-gone', abort);
       contents.once('destroyed', abort);
       // Some direct media navigations terminate the initial load while the network probe is pending.
-      void contents.loadURL(source.url).catch(error => {
+      const loadOptions = !state.directLink && referer ? { httpReferrer: referer } : undefined;
+      void contents.loadURL(source.url, loadOptions).catch(error => {
         if (error.code !== 'ERR_ABORTED' && !state.candidates.size) state.finish(null);
       });
     });
   };
 }
 
-module.exports = { createMediaDiscovery, classifyMedia, mediaHeaders, DISCOVERY_FAILOVER_TIMEOUT };
+module.exports = {
+  createMediaDiscovery, classifyMedia, classifySubtitle, embedRequestHeaders, mediaHeaders, DISCOVERY_FAILOVER_TIMEOUT,
+};

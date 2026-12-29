@@ -1,6 +1,7 @@
 const https = require('node:https');
 const { lookup } = require('node:dns/promises');
 const { pipeline } = require('node:stream/promises');
+const { createBrotliDecompress, createGunzip, createInflate } = require('node:zlib');
 const { publicHttpsUrl, isPrivateIp, parseHlsMaster } = require('./providers/http.mjs');
 
 const agent = new https.Agent({ keepAlive: true, maxSockets: 8, maxTotalSockets: 48 });
@@ -50,13 +51,26 @@ function requestMedia(url, { method = 'GET', headers, signal, blocked }, hops = 
   });
 }
 
-async function readText(stream, limit) {
+function decodeStream(response) {
+  const encoding = String(response?.headers?.['content-encoding'] || '').trim().toLowerCase();
+  if (encoding === 'gzip' || encoding === 'x-gzip') return response.pipe(createGunzip());
+  if (encoding === 'deflate') return response.pipe(createInflate());
+  if (encoding === 'br') return response.pipe(createBrotliDecompress());
+  return response;
+}
+
+async function readText(response, limit) {
+  const stream = decodeStream(response);
   const chunks = [];
   let bytes = 0;
-  for await (const chunk of stream) {
-    bytes += chunk.length;
-    if (bytes > limit) throw new Error('Media metadata too large');
-    chunks.push(chunk);
+  try {
+    for await (const chunk of stream) {
+      bytes += chunk.length;
+      if (bytes > limit) throw new Error('Media metadata too large');
+      chunks.push(chunk);
+    }
+  } finally {
+    if (stream !== response) stream.destroy();
   }
   return Buffer.concat(chunks).toString('utf8');
 }
@@ -73,8 +87,11 @@ function rewritePlaylist(text, parent, relayUrl, format) {
     const url = new URL(uri, parent);
     if (!publicHttpsUrl(url.href)) throw new Error('Playlist contains a non-public media URL');
     if (kind === 'segment') {
-      const ext = /\.(aac|vtt|mp4|m4s|m4a)$/i.exec(url.pathname)?.[1]?.toLowerCase();
-      childFormat ??= ext === 'aac' || ext === 'vtt' || ext === 'm4a' ? ext : ext ? 'fmp4' : 'mpegts';
+      const ext = /\.(aac|vtt|webvtt|mp4|m4s|m4v|cmfv|m4a|cmfa)$/i.exec(url.pathname)?.[1]?.toLowerCase();
+      childFormat ??= ext === 'aac' ? 'aac'
+        : ext === 'vtt' || ext === 'webvtt' ? 'vtt'
+        : ext === 'm4a' || ext === 'cmfa' ? 'm4a'
+        : ext ? 'fmp4' : 'mpegts';
     }
     return relayUrl(url, childFormat ? { kind, format: childFormat } : { kind });
   };

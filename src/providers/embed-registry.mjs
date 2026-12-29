@@ -11,25 +11,25 @@ const BARE = { movie: '/movie/{tmdb}', tv: '/tv/{tmdb}/{season}/{episode}' };
 const EMBED = { movie: '/embed/movie/{tmdb}', tv: '/embed/tv/{tmdb}/{season}/{episode}' };
 
 export const EMBED_PROVIDERS = [
-  // Highest-uptime 4K / 1080p players first so the initial playback batch carries
-  // the fastest, most reliable hosts before failover pulls in subsequent batches.
-  { id: 'vidfast', name: 'VidFast', hosts: ['vidfast.vc', 'vidfast.pro', 'vidfast.xyz', 'vidfast.pm', 'vidfast.net', 'vidfast.me', 'vidfast.io', 'vidfast.in'], ...BARE, verified: true },
-  { id: 'videasy', name: 'Videasy', hosts: ['player.videasy.ws'], ...EMBED, verified: true },
-  { id: 'vidlink', name: 'VidLink', hosts: ['vidlink.pro'], ...BARE, verified: true },
+  // Fastest live-verified 4K / 1080p HLS players first so the initial playback
+  // batch connects in ~2-6s before failover pulls in subsequent batches.
   { id: 'vidnest', name: 'VidNest', hosts: ['vidnest.fun'], ...BARE, verified: true },
   { id: 'vidy', name: 'Vidy', hosts: ['www.vidy.st'], ...BARE, verified: true },
-  { id: 'vixsrc', name: 'VixSrc', hosts: ['vixsrc.to'], ...BARE, verified: true },
   { id: 'vidrock', name: 'Vidrock', hosts: ['vidrock.net'], ...BARE, verified: true },
-  { id: 'vidsrc', name: 'VidSrc', hosts: ['vidsrc.sh'], ...EMBED, verified: true },
-
-  // Additional verified /embed/movie/{id} and /embed/tv/{id}/{s}/{e} players
-  { id: 'atlantic', name: 'Atlantic', hosts: ['embed.atlantic.st'], ...EMBED, verified: true },
+  { id: 'vixsrc', name: 'VixSrc', hosts: ['vixsrc.to'], ...BARE, verified: true },
+  { id: 'vidzee', name: 'Vidzee', hosts: ['player.vidzee.wtf'], ...EMBED, verified: true },
+  { id: 'vidup', name: 'VidUP', hosts: ['vidup.to'], ...BARE, verified: true },
   { id: 'vidcore', name: 'VidCore', hosts: ['vidcore.org', 'vidcore.io'], ...EMBED, verified: true },
+  { id: 'vidfast', name: 'VidFast', hosts: ['vidfast.vc', 'vidfast.pro', 'vidfast.xyz', 'vidfast.pm', 'vidfast.net', 'vidfast.me', 'vidfast.io', 'vidfast.in'], ...BARE, verified: true },
+
+  // Additional verified embed players (pulled in by subsequent failover batches)
+  { id: 'videasy', name: 'Videasy', hosts: ['player.videasy.ws'], ...EMBED, verified: true },
+  { id: 'vidlink', name: 'VidLink', hosts: ['vidlink.pro'], ...BARE, verified: true },
+  { id: 'vidsrc', name: 'VidSrc', hosts: ['vidsrc.sh'], ...EMBED, verified: true },
+  { id: 'atlantic', name: 'Atlantic', hosts: ['embed.atlantic.st'], ...EMBED, verified: true },
   { id: 'vidbolt', name: 'VidBolt', hosts: ['vidbolt.pro', 'vidbolt.xyz'], ...EMBED, verified: true },
   { id: 'cinesrc', name: 'CineSRC', hosts: ['cinesrc.st'],
     movie: '/embed/movie/{tmdb}', tv: '/embed/tv/{tmdb}?s={season}&e={episode}', verified: true },
-  { id: 'vidzee', name: 'Vidzee', hosts: ['player.vidzee.wtf'], ...EMBED, verified: true },
-  { id: 'vidup', name: 'VidUP', hosts: ['vidup.to'], ...BARE, verified: true },
   { id: 'primesrc', name: 'PrimeSRC', hosts: ['primesrc.me'],
     movie: '/embed/movie?tmdb={tmdb}', tv: '/embed/tv?tmdb={tmdb}&season={season}&episode={episode}', verified: true },
   { id: 'cinelite', name: 'CineLite', hosts: ['embed.cinelite.st', 'embed.cinelite.wtf', 'embed.cinelite.xyz'], ...EMBED, verified: true },

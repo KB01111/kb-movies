@@ -239,8 +239,8 @@ export function audioMatchState(source, preferredLang) {
 // Seven-tier source ordering that respects the user's preferred audio language
 // without hiding playable streams or stalling behind unverified embeds:
 // 0: Direct stream + confirmed audio match
-// 1: Direct stream + unknown audio
-// 2: Embed + confirmed audio match
+// 1: Embed + confirmed audio match (e.g. explicit English Dub / Japanese Sub)
+// 2: Direct stream + unknown audio
 // 3: Direct stream + confirmed audio mismatch
 // 4: Embed + unknown audio
 // 5: Embed + confirmed audio mismatch
@@ -252,10 +252,28 @@ export function audioSourceTier(source, preferredLang) {
   const match = audioMatchState(source, preferredLang);
   if (!isEmbed) {
     if (match === 'match') return 0;
-    if (match === 'unknown') return 1;
+    if (match === 'unknown') return 2;
     return 3;
   }
-  if (match === 'match') return 2;
+  if (match === 'match') return 1;
   if (match === 'unknown') return 4;
   return 5;
+}
+
+// Generic FMHY aggregators (MovieNerds, CinemaOS, Cineruv) frequently echo a
+// default `lang=en` / "English" label onto single-track streams whose audio
+// track was never declared in the manifest (including Japanese-audio anime
+// mirrors such as kkphim). Only treat manifest-declared audio tracks as
+// confirmed English; keep explicit non-English labels so foreign dubs stay
+// identifiable without falsely outranking real English dub sources.
+export function webstreamAudioLanguages(probe, stream) {
+  const confirmed = [
+    ...(Array.isArray(probe?.audioLanguages) ? probe.audioLanguages : []),
+    ...(Array.isArray(stream?.audioLanguages) ? stream.audioLanguages : []),
+  ];
+  const normalized = normalizeSourceAudioLanguages(confirmed);
+  if (normalized.length) return normalized;
+  const declared = normalizeAudioLanguage(stream?.language);
+  if (!declared || declared === 'en') return [];
+  return [declared];
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyMedia, mediaHeaders, DISCOVERY_FAILOVER_TIMEOUT } from '../src/media-discovery.cjs';
+import { classifyMedia, classifySubtitle, embedRequestHeaders, mediaHeaders, DISCOVERY_FAILOVER_TIMEOUT } from '../src/media-discovery.cjs';
 import { rewritePlaylist } from '../src/media-relay.cjs';
 import { isPlayableSource } from '../src/playable.cjs';
 
@@ -80,4 +80,48 @@ video/index.m3u8`, upstream, relay);
     { url: 'https://cdn.example.com/show/chunk.bin', kind: 'segment', format: 'fmp4' },
   ]);
   assert.throws(() => rewritePlaylist('#EXTM3U\n#EXTINF:6,\nhttp://127.0.0.1/segment', upstream, relay), /non-public/);
+});
+
+test('embedRequestHeaders sends iframe fetch metadata and safe referer for embed discovery', () => {
+  const withRef = embedRequestHeaders({ 'Sec-Fetch-Dest': 'document', 'Sec-Fetch-Site': 'none' }, 'https://cno.to/');
+  assert.equal(withRef['Sec-Fetch-Dest'], 'iframe');
+  assert.equal(withRef['Sec-Fetch-Site'], 'cross-site');
+  assert.equal(withRef.Referer, 'https://cno.to/');
+
+  const preservesExisting = embedRequestHeaders({ Referer: 'https://existing.example/' }, 'https://cno.to/');
+  assert.equal(preservesExisting.Referer, 'https://existing.example/');
+
+  const rejectsUnsafeRef = embedRequestHeaders({}, 'http://127.0.0.1/internal');
+  assert.equal(rejectsUnsafeRef.Referer, undefined);
+});
+
+test('classifySubtitle captures public VTT/SRT tracks and ignores thumbnails and HTML', () => {
+  assert.equal(classifySubtitle({
+    method: 'GET', statusCode: 200, resourceType: 'xhr',
+    url: 'https://cdn.example.com/subs/english.vtt',
+    responseHeaders: { 'content-type': ['text/vtt; charset=utf-8'] },
+  }), 'vtt');
+  assert.equal(classifySubtitle({
+    method: 'GET', statusCode: 200, resourceType: 'xhr',
+    url: 'https://cdn.example.com/subs/en.srt',
+    responseHeaders: { 'content-type': ['text/plain'] },
+  }), 'srt');
+  assert.equal(classifySubtitle({
+    method: 'GET', statusCode: 200, resourceType: 'xhr',
+    url: 'https://cdn.example.com/static/thumbnails.vtt',
+    responseHeaders: { 'content-type': ['text/vtt'] },
+  }), null);
+  assert.equal(classifySubtitle({
+    method: 'GET', statusCode: 200, resourceType: 'xhr',
+    url: 'https://cdn.example.com/subs/en.vtt',
+    responseHeaders: { 'content-type': ['text/html'] },
+  }), null);
+});
+
+test('HLS relay recognizes modern CMAF and WebVTT segment extensions', () => {
+  const mapped = [];
+  rewritePlaylist('#EXTM3U\n#EXTINF:4.0,\nseg.cmfa\n#EXTINF:4.0,\nseg.cmfv\n#EXTINF:4.0,\nsub.webvtt',
+    new URL('https://cdn.example.com/play/index.m3u8'),
+    (url, resource) => { mapped.push({ url: url.href, ...resource }); return 'http://127.0.0.1/signed'; });
+  assert.deepEqual(mapped.map(m => m.format), ['m4a', 'fmp4', 'vtt']);
 });

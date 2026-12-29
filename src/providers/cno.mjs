@@ -3,6 +3,7 @@ import { detectAudioLanguageFromText, formatAudioLanguage, normalizeSourceAudioL
 
 const ORIGIN = 'https://cno.to';
 const HEADERS = { Referer: `${ORIGIN}/`, Origin: ORIGIN };
+const ANIPM_HOSTS = new Set(['ani.pm', 'anipm.pk']);
 const ANIPM_EMBED_RE = /^(\/embed\/ani\/[^/]+\/[^/]+\/)(sub|dub)\/?$/i;
 
 function cnoSourceAudio(source) {
@@ -23,7 +24,7 @@ function cnoSourceAudio(source) {
 function expandAnipmEmbed(safeUrl, source) {
   let parsed;
   try { parsed = new URL(safeUrl); } catch { return null; }
-  if (parsed.hostname.toLowerCase().replace(/^www\./, '') !== 'ani.pm') return null;
+  if (!ANIPM_HOSTS.has(parsed.hostname.toLowerCase().replace(/^www\./, ''))) return null;
   const match = ANIPM_EMBED_RE.exec(parsed.pathname);
   if (!match) return null;
   const baseLabel = source.label || 'Anime Player';
@@ -37,6 +38,7 @@ function expandAnipmEmbed(safeUrl, source) {
       source: `Cno.to (${baseLabel} · ${audioLabel})`,
       providerId: 'cno',
       domain: 'cno.to',
+      referer: `${ORIGIN}/`,
       tier: 'custom-dedicated',
       height: 0,
       qualityLabel: 'Embed',
@@ -232,7 +234,7 @@ export const cnoAdapter = {
         qualityLabel: probe.qualityLabel,
         codec: probe.codec,
         audioLanguages,
-...(hinted.audioLabel && audioLanguages.length === 1 ? { audioLabel: hinted.audioLabel } : {}),
+        ...(hinted.audioLabel && audioLanguages.length === 1 ? { audioLabel: hinted.audioLabel } : {}),
         headers: { ...HEADERS, 'User-Agent': BROWSER_UA },
         subtitles: [],
       };
@@ -255,6 +257,7 @@ export const cnoAdapter = {
         source: sourceLabel,
         providerId: 'cno',
         domain: 'cno.to',
+        referer: `${ORIGIN}/`,
         tier: 'custom-dedicated',
         height: 0,
         qualityLabel: 'Embed',

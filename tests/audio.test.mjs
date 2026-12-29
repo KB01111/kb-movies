@@ -12,6 +12,7 @@ import {
   normalizeSourceAudioLanguages,
   preferredAudioTrackIndex,
   trackAudioLanguage,
+  webstreamAudioLanguages,
 } from '../src/ui/audio.js';
 import { parseHlsMaster } from '../src/providers/http.mjs';
 import { cnoAdapter } from '../src/providers/cno.mjs';
@@ -129,6 +130,23 @@ test('rankSources prefers matching audio language without pushing foreign direct
   // Source default ('') keeps pure kind + quality ordering (higher-bitrate jaHls ahead of enHls)
   const defaultOrder = rankSources([enDubEmbed, enHls, jaHls], { preferredAudio: '' });
   assert.deepEqual(defaultOrder.map(s => s.url), [jaHls.url, enHls.url, enDubEmbed.url]);
+
+  // Confirmed preferred-audio dub embed beats an unknown-audio direct stream so
+  // unverified anime mirrors do not hijack English Dub playback.
+  const unknownDirect = { url: 'https://v7.kkphim.example/1080.m3u8', type: 'hls', height: 1080, bitrate: 4_000_000 };
+  const animeOrder = rankSources([unknownDirect, jaSubEmbed, enDubEmbed], { preferredAudio: 'en' });
+  assert.deepEqual(animeOrder.map(s => s.url), [enDubEmbed.url, unknownDirect.url, jaSubEmbed.url]);
+  // Without an audio preference, direct still beats embed.
+  assert.equal(rankSources([enDubEmbed, unknownDirect], { preferredAudio: '' })[0].url, unknownDirect.url);
+});
+
+test('webstreamAudioLanguages ignores unverified English aggregator defaults while preserving manifest and foreign audio', () => {
+  assert.deepEqual(webstreamAudioLanguages({ audioLanguages: [] }, { language: 'en' }), []);
+  assert.deepEqual(webstreamAudioLanguages({ audioLanguages: [] }, { language: 'English' }), []);
+  assert.deepEqual(webstreamAudioLanguages({ audioLanguages: ['eng'] }, { language: 'en' }), ['en']);
+  assert.deepEqual(webstreamAudioLanguages(null, { audioLanguages: ['ja', 'en'], language: 'en' }), ['ja', 'en']);
+  assert.deepEqual(webstreamAudioLanguages({ audioLanguages: [] }, { language: 'Hindi' }), ['hi']);
+  assert.deepEqual(webstreamAudioLanguages({ audioLanguages: [] }, { language: 'ja' }), ['ja']);
 });
 
 test('cnoAdapter expands ani.pm anime embeds into English Dub and Japanese variants and preserves server audio metadata', async t => {
@@ -177,11 +195,13 @@ test('cnoAdapter expands ani.pm anime embeds into English Dub and Japanese varia
   assert.ok(subEmbed, 'expected Japanese sub ani.pm embed variant');
   assert.deepEqual(dubEmbed.audioLanguages, ['en']);
   assert.equal(dubEmbed.audioLabel, 'English Dub');
+  assert.equal(dubEmbed.referer, 'https://cno.to/');
   assert.deepEqual(subEmbed.audioLanguages, ['ja']);
   assert.equal(subEmbed.audioLabel, 'Japanese');
   // Upstream returned /sub first, so Source default ('') preserves original Japanese first,
   // while preferredAudio: 'en' ranks English Dub first.
   const embeds = embedSources([], 289324, { season: 1, episode: 1 }, [subEmbed, dubEmbed]);
+  assert.equal(embeds.find(s => s.url === dubEmbed.url)?.referer, 'https://cno.to/');
   assert.equal(rankSources(embeds, { preferredAudio: '' })[0].url, subEmbed.url);
   assert.equal(rankSources(embeds, { preferredAudio: 'en' })[0].url, dubEmbed.url);
   assert.equal(rankSources(embeds, { preferredAudio: 'ja' })[0].url, subEmbed.url);
