@@ -25,12 +25,13 @@ function allowClerkOrigin(targetSession, fapiHost, origin) {
       }
     }
     if (matchedOrigin) tracked.set(details.id, requestedHeaders);
+    else tracked.delete(details.id);
     callback({ requestHeaders: headers });
   });
-  webRequest.onErrorOccurred(filter, ({ id }) => {
+  webRequest.onErrorOccurred(({ id }) => {
     tracked.delete(id);
   });
-  webRequest.onCompleted(filter, ({ id }) => {
+  webRequest.onCompleted(({ id }) => {
     tracked.delete(id);
   });
   webRequest.onHeadersReceived(filter, (details, callback) => {

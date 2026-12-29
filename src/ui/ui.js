@@ -2314,7 +2314,7 @@ export async function switchProfile(applyProfile) {
     const savedPosition = finishPlayback();
     if (player.open) player.close();
     await savedPosition;
-    if (!await applyProfile()) return;
+    if (!await applyProfile()) return false;
     if (details.open) details.close();
     if (siteDialog.open) siteDialog.close();
     selected = undefined;
@@ -2328,6 +2328,7 @@ export async function switchProfile(applyProfile) {
     clearTimeout(suggestDelay);
     hideSuggestions();
     await showPage(page);
+    return true;
   } finally {
     profileSwitching = false;
   }

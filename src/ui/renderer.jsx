@@ -278,6 +278,7 @@ function AppRoot({ accountRoot }) {
   const [retry, setRetry] = useState(0);
   const signInTriggerRef = useRef(null);
   const appliedUserRef = useRef(null);
+  const loadedUserRef = useRef(null);
   const profileQueueRef = useRef(Promise.resolve());
 
   useEffect(() => {
@@ -305,19 +306,27 @@ function AppRoot({ accountRoot }) {
     const commitProfile = (id, getSessionToken) => {
       const commit = profileQueueRef.current.then(async () => {
         if (cancelled) return;
-        if (appliedUserRef.current !== id) {
-          const token = await getSessionToken?.();
-          if (cancelled) return;
-          if (id && !token) throw new Error('Missing session token');
+        const needsCommit = appliedUserRef.current !== id;
+        const needsReload = needsCommit || loadedUserRef.current !== id;
+        if (needsReload) {
+          let token;
+          if (needsCommit) {
+            token = await getSessionToken?.();
+            if (cancelled) return;
+            if (id && !token) throw new Error('Missing session token');
+          }
           const { switchProfile } = await loadAppUi();
           if (cancelled) return;
-          await switchProfile(async () => {
+          const reloaded = await switchProfile(async () => {
             if (cancelled) return false;
-            await api.setUser(id, token);
-            if (cancelled) return false;
-            appliedUserRef.current = id;
+            if (needsCommit) {
+              await api.setUser(id, token);
+              appliedUserRef.current = id;
+              if (cancelled) return false;
+            }
             return true;
           });
+          if (reloaded) loadedUserRef.current = id;
         }
         if (!cancelled) setActiveUserId(id);
       });
@@ -347,7 +356,6 @@ function AppRoot({ accountRoot }) {
           setAuthError(message.includes('Could not copy your existing library')
             ? 'Your existing library could not be copied to this account. Try again.'
             : 'Your session could not be verified. Try again or sign out.');
-          if (appliedUserRef.current === userId) appliedUserRef.current = null;
           if (appliedUserRef.current && appliedUserRef.current !== userId) {
             setActiveUserId(null);
             void commitProfile(null).catch(resetError => {

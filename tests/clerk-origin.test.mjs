@@ -14,9 +14,17 @@ function createSession() {
     handlers,
     webRequest: {
       onBeforeSendHeaders(filter, listener) { handlers.filter = filter; handlers.beforeSend = listener; },
-      onErrorOccurred(filter, listener) { handlers.error = listener; },
-      onCompleted(filter, listener) { handlers.completed = listener; },
-      onHeadersReceived(filter, listener) { handlers.headers = listener; },
+      onErrorOccurred(filter, listener) {
+        if (!listener) { listener = filter; filter = undefined; }
+        handlers.errorFilter = filter;
+        handlers.error = listener;
+      },
+      onCompleted(filter, listener) {
+        if (!listener) { listener = filter; filter = undefined; }
+        handlers.completedFilter = filter;
+        handlers.completed = listener;
+      },
+      onHeadersReceived(filter, listener) { handlers.headersFilter = filter; handlers.headers = listener; },
     },
     before(id, requestHeaders) {
       let result;
@@ -48,6 +56,8 @@ test('allowClerkOrigin strips the renderer Origin and adds CORS headers only for
   const session = createSession();
   allowClerkOrigin(session, FAPI, ORIGIN);
   assert.deepEqual(session.handlers.filter, { urls: [`https://${FAPI}/*`] });
+  assert.equal(session.handlers.errorFilter, undefined);
+  assert.equal(session.handlers.completedFilter, undefined);
 
   const sent = session.before(1, {
     Origin: ORIGIN,
@@ -100,4 +110,39 @@ test('allowClerkOrigin leaves requests from other origins untouched', () => {
   const received = session.headers(4, { 'Content-Type': ['text/html'] });
   assert.equal(received.responseHeaders, undefined);
   session.completed(4);
+});
+
+test('allowClerkOrigin stops tracking a request whose redirect hop changes Origin', () => {
+  const session = createSession();
+  allowClerkOrigin(session, FAPI, ORIGIN);
+
+  session.before(5, { Origin: ORIGIN });
+  assert.notEqual(session.headers(5, {}).responseHeaders, undefined);
+
+  session.before(5, { Origin: 'https://other.example' });
+  assert.equal(session.headers(5, {}).responseHeaders, undefined);
+
+  session.before(5, { Origin: ORIGIN });
+  assert.notEqual(session.headers(5, {}).responseHeaders, undefined);
+  session.completed(5);
+});
+
+test('allowClerkOrigin merges and deduplicates existing CORS response headers', () => {
+  const session = createSession();
+  allowClerkOrigin(session, FAPI, ORIGIN);
+
+  session.before(6, { Origin: ORIGIN });
+  const received = session.headers(6, {
+    'Access-Control-Allow-Headers': ['Content-Type, X-Existing'],
+    'Access-Control-Expose-Headers': ['Clerk-Db-Jwt, X-Custom'],
+  });
+  assert.equal(
+    header(received.responseHeaders, 'access-control-allow-headers')[0],
+    'Content-Type, X-Existing, authorization, clerk-db-jwt',
+  );
+  assert.equal(
+    header(received.responseHeaders, 'access-control-expose-headers')[0],
+    'Clerk-Db-Jwt, X-Custom, Authorization',
+  );
+  session.completed(6);
 });
