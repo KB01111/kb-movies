@@ -46,13 +46,15 @@ On Windows 11 the window uses a translucent Mica title bar and sidebar with nati
 
 Provider coverage and the resolution available for a title depend on current upstream availability. The catalog loads on demand and does not use a remote KB Movies service.
 
+Account sign-in is optional. KB Movies keeps a local watchlist and playback progress on this device when nobody is signed in, and signing in switches to that account's private profile. The main process removes the renderer `Origin` header on Clerk Frontend API requests and supplies the matching CORS response headers, so the custom `kb-app://library` origin works without allowlisting it in Clerk.
+
 ## Updates
 
 The installed app updates itself from this repository's GitHub Releases. `electron-updater` checks about eight seconds after launch and every four hours after that, downloads a newer release in the background, and installs it on quit. The sidebar shows the running version with a **Check for updates** action, a banner reports download progress, and **Restart and update** installs a downloaded build immediately. A failed background check stays silent so an offline launch is not interrupted; a check you start yourself always reports its result.
 
 ## Releases
 
-`.github/workflows/release.yml` builds and publishes the installer for every push to `master`: it installs dependencies, runs `npm test`, moves to the next patch above the highest reserved version when `package.json` is at or below an existing tag or release (including drafts), tags that version at the pushed commit, and publishes the NSIS package with the `latest.yml` the updater verifies against. Releases are published rather than left as drafts, so installed copies pick them up on their next check. The workflow needs a `CLERK_PUBLISHABLE_KEY` repository secret or variable so account sign-in is configured in the installed build.
+`.github/workflows/release.yml` builds and publishes the installer for every push to `master`: it installs dependencies, runs `npm test`, moves to the next patch above the highest reserved version when `package.json` is at or below an existing tag or release (including drafts), tags that version at the pushed commit, and publishes the NSIS package with the `latest.yml` the updater verifies against. Releases are published rather than left as drafts, so installed copies pick them up on their next check. The workflow needs a `CLERK_PUBLISHABLE_KEY` repository secret or variable so optional account sign-in is configured in the installed build; without an account the app keeps the library on this device.
 
 A pull request can still bump `version` and `package-lock.json` to publish a deliberate minor or major release; the workflow uses that version as-is when it is higher than all reserved versions. Re-running the workflow for a tagged commit reuses its version and skips publishing if its release is already published. `npm run release` publishes the version currently in `package.json` from a local Windows checkout with `GH_TOKEN` set, and **Release** can also be started by hand from the Actions tab.
 

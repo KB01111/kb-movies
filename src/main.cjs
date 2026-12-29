@@ -31,6 +31,7 @@ const STARTUP_MAINTENANCE_DELAY = 6000;
 // also what routes an OAuth callback from the system browser back to this window.
 const APP_SCHEME = 'kb-app';
 const APP_HOST = 'library';
+const APP_ORIGIN = `${APP_SCHEME}://${APP_HOST}`;
 const clerkBridge = createClerkBridge({
   storage: clerkStorage({ name: 'kb-movies-clerk-tokens' }),
   renderer: { scheme: APP_SCHEME, host: APP_HOST },
@@ -153,6 +154,61 @@ function stripFullscreenPolicy(headers) {
   return next;
 }
 
+// Clerk's native Electron client authenticates with an Authorization header, while
+// Chromium automatically adds the renderer's Origin header. Clerk rejects requests
+// that carry both unless the custom-scheme origin is allowlisted in the instance
+// settings. Treat the renderer as a native client instead: remove Origin on Clerk
+// FAPI requests and supply the CORS response headers the sandboxed renderer needs.
+function allowClerkOrigin(targetSession, fapiHost, origin) {
+  if (!fapiHost) return;
+  const filter = { urls: [`https://${fapiHost}/*`] };
+  const requestedHeaders = new Map();
+  targetSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
+    const headers = { ...details.requestHeaders };
+    for (const key of Object.keys(headers)) {
+      const lower = key.toLowerCase();
+      if (lower === 'origin') delete headers[key];
+      else if (lower === 'access-control-request-headers') requestedHeaders.set(details.id, String(headers[key]));
+    }
+    callback({ requestHeaders: headers });
+  });
+  targetSession.webRequest.onHeadersReceived(filter, (details, callback) => {
+    const headers = {};
+    for (const [key, value] of Object.entries(details.responseHeaders || {})) {
+      headers[key] = Array.isArray(value) ? [...value] : [String(value)];
+    }
+    const put = (name, value) => {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === name.toLowerCase()) delete headers[key];
+      }
+      headers[name] = [String(value)];
+    };
+    const merge = (name, value) => {
+      const existingKey = Object.keys(headers).find(key => key.toLowerCase() === name.toLowerCase());
+      const values = existingKey
+        ? headers[existingKey].flatMap(item => String(item).split(',')).map(item => item.trim()).filter(Boolean)
+        : [];
+      if (!values.some(item => item.toLowerCase() === value.toLowerCase())) values.push(value);
+      put(name, values.join(', '));
+    };
+    put('Access-Control-Allow-Origin', origin);
+    put('Access-Control-Allow-Credentials', 'true');
+    put('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+    const requested = requestedHeaders.get(details.id);
+    if (requested) {
+      requestedHeaders.delete(details.id);
+      put('Access-Control-Allow-Headers', requested);
+    } else {
+      merge('Access-Control-Allow-Headers', 'authorization');
+      merge('Access-Control-Allow-Headers', 'content-type');
+      merge('Access-Control-Allow-Headers', 'clerk-db-jwt');
+    }
+    merge('Access-Control-Expose-Headers', 'Authorization');
+    merge('Access-Control-Expose-Headers', 'Clerk-Db-Jwt');
+    callback({ responseHeaders: headers });
+  });
+}
+
 async function launch() {
   const { Catalog } = await import('./catalog.mjs');
   const { titleId, playbackKey, watched } = await import('./episodes.mjs');
@@ -231,10 +287,6 @@ async function launch() {
   let active;
   let currentUserId = isSmoke ? 'user_smoke0001' : null;
   let authSequence = 0;
-  const requireProfile = () => {
-    if (!currentUserId) throw new Error('Sign in required');
-    return currentUserId;
-  };
   let updater = null;
   let requestSequence = 0;
   let findController = null;
@@ -467,6 +519,7 @@ async function launch() {
   }
 
   const fapi = clerkConfig.fapiHost;
+  allowClerkOrigin(session.defaultSession, fapi, APP_ORIGIN);
   const clerkScript = fapi ? ` https://${fapi} https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
   const clerkConnect = fapi ? ` https://${fapi} https://*.protect.clerk.com:* https://clerk-telemetry.com https://*.clerk-telemetry.com` : '';
   const clerkFrames = fapi ? ` https://challenges.cloudflare.com https://*.protect.clerk.com` : '';
@@ -640,10 +693,6 @@ async function launch() {
     frontendApiHost: clerkConfig.fapiHost,
     smoke: isSmoke,
   }));
-  handle('auth:reload', () => {
-    if (win && !win.isDestroyed()) win.webContents.reloadIgnoringCache();
-    return true;
-  });
   handle('auth:set-user', async (id, token) => {
     if (id !== null && (typeof id !== 'string' || !/^user_[A-Za-z0-9]{6,}$/.test(id))) {
       throw new Error('Invalid user');
@@ -675,24 +724,24 @@ async function launch() {
   });
   handle('movie:details', id => {
     if (!titleId(id)) throw new Error('Invalid movie');
-    return catalog.movieDetails(id, requireProfile());
+    return catalog.movieDetails(id, currentUserId);
   });
   handle('series:details', id => {
     if (!titleId(id)) throw new Error('Invalid series');
-    return catalog.seriesDetails(id, requireProfile());
+    return catalog.seriesDetails(id, currentUserId);
   });
-  handle('library', () => catalog.library(requireProfile()));
+  handle('library', () => catalog.library(currentUserId));
   handle('library:save', (id, enabled) => {
     if (!titleId(id) || typeof enabled !== 'boolean') throw new Error('Invalid movie');
-    return catalog.save(id, enabled, requireProfile());
+    return catalog.save(id, enabled, currentUserId);
   });
   handle('library:clear-progress', id => {
     if (!titleId(id) && !playbackKey(id)) throw new Error('Invalid title or episode');
-    return catalog.clearPosition(id, requireProfile());
+    return catalog.clearPosition(id, currentUserId);
   });
   handle('library:mark-watched', (key, isWatched) => {
     if (!playbackKey(key) || typeof isWatched !== 'boolean') throw new Error('Invalid title or episode');
-    return catalog.markWatched(key, isWatched, requireProfile());
+    return catalog.markWatched(key, isWatched, currentUserId);
   });
   handle('app:info', () => ({
     version: app.getVersion(),
@@ -788,7 +837,7 @@ async function launch() {
 
   handle('play:find', async id => {
     if (!playbackKey(id)) throw new Error('Invalid title or episode');
-    const userId = requireProfile();
+    const userId = currentUserId;
     requestSequence += 1;
     const sequence = requestSequence;
     findController?.abort();
@@ -991,7 +1040,7 @@ async function launch() {
     return setFullscreenState('app', next, 'app');
   });
   handle('play:progress', (id, seconds, duration) => {
-    if (active?.id === id && currentUserId) catalog.progress(id, seconds, duration, currentUserId);
+    if (active?.id === id) catalog.progress(id, seconds, duration, currentUserId);
   });
   handle('play:close', () => {
     requestSequence += 1;

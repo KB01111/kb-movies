@@ -2306,9 +2306,21 @@ async function playNext(state) {
   if (playback === state && player.open) await play(state.movie, state.next);
 }
 
-export function stopPlayback() {
+function stopPlayback() {
   if (player.open) player.close();
   finishPlayback();
+}
+
+export async function reloadProfile() {
+  stopPlayback();
+  if (details.open) details.close();
+  if (siteDialog.open) siteDialog.close();
+  selected = undefined;
+  selectedEpisode = undefined;
+  episodeDetails = undefined;
+  library = { saved: [], recent: [] };
+  watchlistFilter = 'all';
+  await showPage(page === 'saved' ? 'saved' : page);
 }
 
 function finishPlayback() {

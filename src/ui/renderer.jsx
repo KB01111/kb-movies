@@ -7,6 +7,12 @@ import { useEffect, useRef, useState } from 'react';
 
 const api = window.movies;
 
+let appUiPromise = null;
+function loadAppUi() {
+  if (!appUiPromise) appUiPromise = import('./ui.js');
+  return appUiPromise;
+}
+
 function setBackgroundInert(locked) {
   for (const element of document.querySelectorAll('body > header, body > .shell')) {
     element.toggleAttribute('inert', locked);
@@ -20,6 +26,34 @@ function initialsFor(user) {
   return source.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase();
 }
 
+const SIGN_IN_APPEARANCE = {
+  variables: {
+    colorPrimary: 'var(--accent)',
+    colorBackground: 'transparent',
+    colorText: 'var(--text)',
+    colorTextSecondary: 'var(--soft)',
+    colorInputBackground: 'var(--raised)',
+    colorInputText: 'var(--text)',
+    colorNeutral: 'var(--text)',
+    borderRadius: '10px',
+    fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
+  },
+  elements: {
+    card: { background: 'transparent', boxShadow: 'none', border: 'none', padding: 0 },
+    headerTitle: { color: 'var(--text)', fontSize: '22px', letterSpacing: '-0.03em' },
+    headerSubtitle: { color: 'var(--soft)' },
+    socialButtonsBlockButton: {
+      background: 'var(--line)', border: '1px solid var(--line-strong)', color: 'var(--text)',
+    },
+    dividerLine: { background: 'var(--line-strong)' },
+    dividerText: { color: 'var(--soft)' },
+    formFieldInput: { background: 'var(--raised)', border: '1px solid var(--line-strong)', color: 'var(--text)' },
+    footer: { background: 'transparent' },
+    footerActionText: { color: 'var(--soft)' },
+    footerActionLink: { color: 'var(--accent-strong)' },
+  },
+};
+
 function AccountControl() {
   const { user } = useUser();
   const clerk = useClerk();
@@ -30,6 +64,11 @@ function AccountControl() {
   const openFocusRef = useRef('first');
   const label = user?.fullName || user?.primaryEmailAddress?.emailAddress || 'Account';
   const menuItems = () => Array.from(menuRef.current?.querySelectorAll('[role="menuitem"]:not([disabled])') ?? []);
+  const signOut = () => {
+    setOpen(false);
+    // A no-op callback stops Clerk from navigating the renderer after sign-out.
+    void clerk.signOut(() => {}).catch(error => console.error('Sign-out failed:', error));
+  };
 
   useEffect(() => {
     if (!open) return undefined;
@@ -126,7 +165,7 @@ function AccountControl() {
             type="button"
             role="menuitem"
             className="account-signout"
-            onClick={() => { setOpen(false); void clerk.signOut(); }}
+            onClick={signOut}
           >
             Sign out
           </button>
@@ -136,44 +175,137 @@ function AccountControl() {
   );
 }
 
-function AuthGate() {
-  const { isLoaded, isSignedIn, userId, getToken } = useAuth();
-  const clerk = useClerk();
-  const started = useRef(false);
-  const playerUi = useRef(null);
-  const activeUser = useRef(null);
-  const unlockedRef = useRef(false);
-  const [unlocked, setUnlocked] = useState(false);
-  const [authError, setAuthError] = useState('');
-  const [retry, setRetry] = useState(0);
+function GuestAccountControl({ onSignIn }) {
+  return (
+    <div className="account">
+      <button
+        type="button"
+        className="account-trigger"
+        aria-label="Sign in to your account"
+        onClick={onSignIn}
+      >
+        <span className="account-avatar account-initials">KB</span>
+        <span className="account-name">Sign in</span>
+        <svg className="icon account-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+      </button>
+    </div>
+  );
+}
+
+function SignInOverlay({ isLoaded, isSignedIn, status, authError, onRetry, onSignOut, onClose }) {
+  const closeRef = useRef(null);
 
   useEffect(() => {
-    const locked = !unlocked;
-    document.documentElement.classList.toggle('auth-locked', locked);
-    setBackgroundInert(locked);
-  }, [unlocked]);
+    closeRef.current?.focus();
+  }, []);
+
+  const unavailable = !isLoaded && status === 'error';
+  let content;
+  if (isLoaded && isSignedIn) {
+    content = authError ? (
+      <div className="auth-panel" role="alert">
+        <p>We could not open your account.</p>
+        <p className="auth-error">{authError}</p>
+        <div className="auth-actions">
+          <button type="button" className="primary" onClick={onRetry}>Try again</button>
+          <button type="button" className="control" onClick={onSignOut}>Sign out</button>
+        </div>
+      </div>
+    ) : (
+      <div className="auth-panel" role="status">
+        <p>Opening your library…</p>
+      </div>
+    );
+  } else if (unavailable) {
+    content = (
+      <div className="auth-panel" role="alert">
+        <p>Sign-in is unavailable right now.</p>
+        <p className="auth-error">KB Movies still works without an account. You can try signing in again later.</p>
+      </div>
+    );
+  } else if (!isLoaded) {
+    content = (
+      <div className="auth-panel" role="status">
+        <p>Connecting to sign-in…</p>
+      </div>
+    );
+  } else {
+    content = (
+      <>
+        <SignIn routing="hash" appearance={SIGN_IN_APPEARANCE} />
+        <p className="auth-footnote">Sign in with Google or GitHub to keep your watchlist and progress private to your profile.</p>
+      </>
+    );
+  }
+
+  return (
+    <div className="auth-screen" role="dialog" aria-modal="true" aria-label="Sign in to KB Movies">
+      <div className="auth-card">
+        <div className="auth-header">
+          <div className="auth-brand">
+            <span className="auth-mark" aria-hidden="true">▶</span>
+            <div>
+              <strong>KB<span>Movies</span></strong>
+              <p>Your cinematic library, private to your profile on this device.</p>
+            </div>
+          </div>
+          <button
+            ref={closeRef}
+            type="button"
+            className="icon-button auth-close"
+            aria-label="Close sign in"
+            onClick={onClose}
+          >
+            <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+        {content}
+        <button type="button" className="control auth-continue" onClick={onClose}>
+          Continue without an account
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function AppRoot({ accountRoot }) {
+  const { isLoaded, isSignedIn, userId, getToken } = useAuth();
+  const clerk = useClerk();
+  const [signInOpen, setSignInOpen] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [activeUserId, setActiveUserId] = useState(null);
+  const [retry, setRetry] = useState(0);
+  const activeUserRef = useRef(null);
+  const profileAppliedRef = useRef(false);
+
+  useEffect(() => {
+    if (!signInOpen) return undefined;
+    document.documentElement.classList.add('auth-locked');
+    setBackgroundInert(true);
+    const onKeyDown = event => {
+      if (event.key === 'Escape') setSignInOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.documentElement.classList.remove('auth-locked');
+      setBackgroundInert(false);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [signInOpen]);
 
   useEffect(() => {
     if (!isLoaded) return undefined;
     let cancelled = false;
-    const sessionToken = async () => {
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const token = await getToken();
-        if (token) return token;
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
-      return null;
-    };
     if (isSignedIn && userId) {
-      if (unlockedRef.current && activeUser.current === userId) return undefined;
-      const switching = Boolean(activeUser.current && activeUser.current !== userId);
-      const needsReload = switching || started.current;
-      if (switching) {
-        // Cover the previous account's library while the new session is verified.
-        unlockedRef.current = false;
-        setUnlocked(false);
-        playerUi.current?.stopPlayback();
-      }
+      if (activeUserRef.current === userId) return undefined;
+      const sessionToken = async () => {
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const token = await getToken();
+          if (token) return token;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        return null;
+      };
       setAuthError('');
       void (async () => {
         try {
@@ -181,146 +313,92 @@ function AuthGate() {
           if (cancelled) return;
           if (!token) throw new Error('Missing session token');
           await api.setUser(userId, token);
+          profileAppliedRef.current = true;
           if (cancelled) return;
-          if (needsReload) {
-            activeUser.current = null;
-            await api.reloadApp();
-            return;
-          }
-          if (!started.current) {
-            started.current = true;
-            playerUi.current = await import('./ui.js');
-          }
+          activeUserRef.current = userId;
+          setActiveUserId(userId);
+          const { reloadProfile } = await loadAppUi();
           if (cancelled) return;
-          activeUser.current = userId;
-          unlockedRef.current = true;
-          setUnlocked(true);
+          await reloadProfile();
+          if (cancelled) return;
+          setSignInOpen(false);
         } catch (error) {
           if (cancelled) return;
           console.error('Sign-in could not be verified:', error);
-          unlockedRef.current = false;
-          setUnlocked(false);
           const message = String(error?.message || '');
           setAuthError(message.includes('Could not copy your existing library')
             ? 'Your existing library could not be copied to this account. Try again.'
             : 'Your session could not be verified. Try again or sign out.');
+          if (activeUserRef.current && activeUserRef.current !== userId) {
+            activeUserRef.current = null;
+            setActiveUserId(null);
+            profileAppliedRef.current = false;
+            void (async () => {
+              try {
+                await api.setUser(null);
+                const { reloadProfile } = await loadAppUi();
+                await reloadProfile();
+              } catch (resetError) {
+                console.error('Could not switch to the local library:', resetError);
+              }
+            })();
+          }
         }
       })();
       return () => { cancelled = true; };
     }
     setAuthError('');
-    unlockedRef.current = false;
-    setUnlocked(false);
-    if (activeUser.current || started.current) {
-      activeUser.current = null;
-      started.current = false;
-      void api.setUser(null).then(() => api.reloadApp()).catch(() => {});
+    const hadProfile = profileAppliedRef.current;
+    if (activeUserRef.current) {
+      activeUserRef.current = null;
+      setActiveUserId(null);
+    }
+    if (hadProfile) {
+      profileAppliedRef.current = false;
+      void (async () => {
+        try {
+          await api.setUser(null);
+          const { reloadProfile } = await loadAppUi();
+          await reloadProfile();
+        } catch (error) {
+          console.error('Could not switch to the local library:', error);
+        }
+      })();
     }
     return undefined;
-  }, [isLoaded, isSignedIn, userId, getToken, retry]);
+  }, [isLoaded, isSignedIn, userId, retry, getToken]);
 
-  if (!isLoaded || (isSignedIn && !unlocked)) {
-    return (
-      <div className="auth-screen" role={authError ? 'alert' : 'status'}>
-        <div className="auth-card auth-loading">
-          <span className="auth-mark" aria-hidden="true">▶</span>
-          <p>
-            {!isLoaded ? 'Checking your session…' : authError ? 'We could not open your library.' : 'Opening your library…'}
-          </p>
-          {isLoaded && authError && (
-            <>
-              <p className="auth-error">{authError}</p>
-              <div className="auth-actions">
-                <button type="button" className="primary" onClick={() => setRetry(value => value + 1)}>Try again</button>
-                <button
-                  type="button"
-                  className="control"
-                  onClick={() => {
-                    setAuthError('');
-                    void clerk.signOut().catch(() => setAuthError('Could not sign out. Try again.'));
-                  }}
-                >
-                  Sign out
-                </button>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  if (isSignedIn) return null;
-
+  const accountActive = Boolean(isSignedIn && userId && activeUserId === userId);
   return (
-    <div className="auth-screen">
-      <div className="auth-card">
-        <div className="auth-brand">
-          <span className="auth-mark" aria-hidden="true">▶</span>
-          <div>
-            <strong>KB<span>Movies</span></strong>
-            <p>Your cinematic library, private to your profile on this device.</p>
-          </div>
-        </div>
-        <SignIn
-          routing="hash"
-          appearance={{
-            variables: {
-              colorPrimary: 'var(--accent)',
-              colorBackground: 'transparent',
-              colorText: 'var(--text)',
-              colorTextSecondary: 'var(--soft)',
-              colorInputBackground: 'var(--raised)',
-              colorInputText: 'var(--text)',
-              colorNeutral: 'var(--text)',
-              borderRadius: '10px',
-              fontFamily: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
-            },
-            elements: {
-              card: { background: 'transparent', boxShadow: 'none', border: 'none', padding: 0 },
-              headerTitle: { color: 'var(--text)', fontSize: '22px', letterSpacing: '-0.03em' },
-              headerSubtitle: { color: 'var(--soft)' },
-              socialButtonsBlockButton: {
-                background: 'var(--line)', border: '1px solid var(--line-strong)', color: 'var(--text)',
-              },
-              dividerLine: { background: 'var(--line-strong)' },
-              dividerText: { color: 'var(--soft)' },
-              formFieldInput: { background: 'var(--raised)', border: '1px solid var(--line-strong)', color: 'var(--text)' },
-              footer: { background: 'transparent' },
-              footerActionText: { color: 'var(--soft)' },
-              footerActionLink: { color: 'var(--accent-strong)' },
-            },
+    <>
+      {accountRoot && createPortal(
+        accountActive
+          ? <AccountControl />
+          : <GuestAccountControl onSignIn={() => setSignInOpen(true)} />,
+        accountRoot,
+      )}
+      {signInOpen && (
+        <SignInOverlay
+          isLoaded={isLoaded}
+          isSignedIn={isSignedIn}
+          status={clerk.status}
+          authError={authError}
+          onRetry={() => {
+            setAuthError('');
+            setRetry(value => value + 1);
           }}
+          onSignOut={() => {
+            setAuthError('');
+            void clerk.signOut(() => {}).catch(() => setAuthError('Could not sign out. Try again.'));
+          }}
+          onClose={() => setSignInOpen(false)}
         />
-        <p className="auth-footnote">Sign in with Google or GitHub to keep your watchlist and progress private to your profile.</p>
-      </div>
-    </div>
-  );
-}
-
-function MissingConfig() {
-  return (
-    <div className="auth-screen">
-      <div className="auth-card">
-        <div className="auth-brand">
-          <span className="auth-mark" aria-hidden="true">▶</span>
-          <div>
-            <strong>KB<span>Movies</span></strong>
-            <p>Sign-in is not configured yet.</p>
-          </div>
-        </div>
-        <p className="auth-footnote">
-          Set CLERK_PUBLISHABLE_KEY before building, enable Google and GitHub in your Clerk
-          dashboard, and allowlist kb-app://library as an origin.
-        </p>
-      </div>
-    </div>
+      )}
+    </>
   );
 }
 
 async function bootstrap() {
-  document.documentElement.classList.add('auth-locked');
-  setBackgroundInert(true);
   const authRoot = document.getElementById('auth-root');
   const accountRoot = document.getElementById('account-root');
   if (!authRoot) return;
@@ -331,29 +409,16 @@ async function bootstrap() {
     config = null;
   }
   if (config?.smoke) {
-    document.documentElement.classList.remove('auth-locked');
-    setBackgroundInert(false);
-    void api.setUser('user_smoke0001').then(() => import('./ui.js'));
+    await api.setUser('user_smoke0001').catch(() => {});
+    await loadAppUi();
     return;
   }
-  if (!config?.publishableKey) {
-    createRoot(authRoot).render(<MissingConfig />);
-    return;
-  }
+  void loadAppUi();
+  if (!config?.publishableKey) return;
   createRoot(authRoot).render(
     <ClerkProvider publishableKey={config.publishableKey}>
       <AppRoot accountRoot={accountRoot} />
     </ClerkProvider>,
-  );
-}
-
-function AppRoot({ accountRoot }) {
-  const { isSignedIn } = useAuth();
-  return (
-    <>
-      <AuthGate />
-      {isSignedIn && accountRoot ? createPortal(<AccountControl />, accountRoot) : null}
-    </>
   );
 }
 
